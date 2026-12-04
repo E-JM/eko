@@ -3,7 +3,12 @@
 //!
 //! 顶层值绑定编译成零参数的 thunk：引用处发 `CallValue`。VM 在一次执行中缓存结果，
 //! 避免共享的纯值依赖被指数级重复求值。
+//!
+//! lambda 编译成独立的 chunk（排在所有顶层声明之后），捕获按 `LocalId` 顺序住在参数
+//! 之后的槽位；创建点发 `MakeClosure`。尾位置的直接 / 间接调用发 `TailCall` /
+//! `TailCallIndirect`，VM 复用当前帧；值绑定的 thunk 不发尾调用（帧要写着值缓存）。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
@@ -17,13 +22,16 @@ use crate::value::Value;
 
 pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
+    let mut lambdas: Vec<Chunk> = Vec::new();
     let mut functions = Vec::with_capacity(program.decls.len());
     for decl in &program.decls {
         let mut b = FuncBuilder::new(
             &decl.name.name,
+            program.decls.len(),
             &program.decls,
             resolution,
             &mut diagnostics,
+            &mut lambdas,
         );
         match &decl.kind {
             DeclKind::Func(f) => {
@@ -33,14 +41,16 @@ pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Ve
                         b.slot(local);
                     }
                 }
-                b.block(&f.body);
+                b.block(&f.body, true);
             }
-            DeclKind::Binding(binding) => b.block(&binding.init),
+            // 值 thunk 的帧返回时要写缓存，不用尾调用复用（见模块文档）。
+            DeclKind::Binding(binding) => b.block(&binding.init, false),
             DeclKind::Error => b.const_(Value::Unit, decl.span),
         }
         b.emit(Instr::Return, decl.span);
         functions.push(b.finish());
     }
+    functions.append(&mut lambdas);
     (
         BytecodeProgram {
             functions,
@@ -53,35 +63,45 @@ pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Ve
 struct FuncBuilder<'a> {
     name: String,
     n_params: u32,
+    n_captures: u32,
     code: Vec<Instr>,
     spans: Vec<Span>,
     constants: Vec<Value>,
-    /// `LocalId` → 本函数内的槽号；按首次出现顺序分配（参数最先）。
+    /// `LocalId` → 本函数内的槽号；按首次出现顺序分配（参数最先，捕获其次）。
     slots: Vec<Option<u32>>,
     next_slot: u32,
+    /// 顶层声明数：lambda chunk 排在它们之后，下标 = decl_count + lambdas 里的位置。
+    decl_count: usize,
     decls: &'a [Decl],
     resolution: &'a Resolution,
     diagnostics: &'a mut Vec<Diagnostic>,
+    /// 编译过程中发现的 lambda chunk，按完成顺序追加（嵌套的先于外层的完成）。
+    lambdas: &'a mut Vec<Chunk>,
 }
 
 impl<'a> FuncBuilder<'a> {
     fn new(
         name: &str,
+        decl_count: usize,
         decls: &'a [Decl],
         resolution: &'a Resolution,
         diagnostics: &'a mut Vec<Diagnostic>,
+        lambdas: &'a mut Vec<Chunk>,
     ) -> FuncBuilder<'a> {
         FuncBuilder {
             name: name.to_string(),
             n_params: 0,
+            n_captures: 0,
             code: Vec::new(),
             spans: Vec::new(),
             constants: Vec::new(),
             slots: vec![None; resolution.locals.len()],
             next_slot: 0,
+            decl_count,
             decls,
             resolution,
             diagnostics,
+            lambdas,
         }
     }
 
@@ -89,6 +109,7 @@ impl<'a> FuncBuilder<'a> {
         Chunk {
             name: self.name,
             params: self.n_params,
+            captures: self.n_captures,
             n_locals: self.next_slot,
             code: self.code,
             spans: self.spans,
@@ -160,7 +181,9 @@ impl<'a> FuncBuilder<'a> {
         }
     }
 
-    fn block(&mut self, block: &Block) {
+    /// 编译一个块。`tail` 表示块的值同时是整个函数的返回值：最后一个表达式在尾位置，
+    /// 其中的调用可以复用当前帧。
+    fn block(&mut self, block: &Block, tail: bool) {
         let last = block.items.len().checked_sub(1);
         for (i, item) in block.items.iter().enumerate() {
             match item {
@@ -178,8 +201,112 @@ impl<'a> FuncBuilder<'a> {
                     if Some(i) != last {
                         self.internal(e.span, "表达式语句不应进入代码生成");
                     }
-                    self.expr(e);
+                    if tail {
+                        self.tail_expr(e);
+                    } else {
+                        self.expr(e);
+                    }
                 }
+            }
+        }
+    }
+
+    /// 尾位置表达式：直接 / 间接调用发尾调用指令；if 与块把尾位置传进分支；
+    /// 其他表达式按普通方式求值后落到 `Return`。
+    fn tail_expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Call { callee, args } => self.call(e.span, callee, args, true),
+            ExprKind::If { cond, then, else_ } => {
+                self.expr(cond);
+                let to_else = self.emit_jump(Instr::JumpIfFalse(0), e.span);
+                self.block(then, true);
+                let to_end = self.emit_jump(Instr::Jump(0), e.span);
+                self.patch(to_else);
+                match else_ {
+                    Some(block) => self.block(block, true),
+                    None => self.const_(Value::Unit, e.span),
+                }
+                self.patch(to_end);
+            }
+            ExprKind::Block(inner) => self.block(inner, true),
+            _ => self.expr(e),
+        }
+    }
+
+    /// 编译 lambda 为独立 chunk，返回它在 `functions` 里的下标。捕获槽接在参数之后。
+    fn compile_lambda(
+        &mut self,
+        params: &[LambdaParam],
+        captures: &[LocalId],
+        body: &Block,
+    ) -> u32 {
+        let mut b = FuncBuilder::new(
+            &self.name,
+            self.decl_count,
+            self.decls,
+            self.resolution,
+            &mut *self.diagnostics,
+            &mut *self.lambdas,
+        );
+        b.n_params = params.len() as u32;
+        for p in params {
+            match p.local {
+                Some(local) => {
+                    b.slot(local);
+                }
+                None => b.internal(p.name.span, "lambda 参数没有经过名称解析"),
+            }
+        }
+        for capture in captures {
+            b.slot(*capture);
+        }
+        b.n_captures = captures.len() as u32;
+        b.block(body, true);
+        b.emit(Instr::Return, body.span);
+        let mut chunk = b.finish();
+        // 嵌套 lambda 在编译体时已经先完成并入列；下标与名字都在入列时确定。
+        let target = (self.decl_count + self.lambdas.len()) as u32;
+        chunk.name = format!("{}.lambda{}", self.name, self.lambdas.len());
+        self.lambdas.push(chunk);
+        target
+    }
+
+    /// 调用：顶层函数的直接调用发 `Call` / `TailCall`；其余（局部、lambda、表达式）
+    /// 先求出闭包值，发 `CallIndirect` / `TailCallIndirect`。
+    fn call(&mut self, span: Span, callee: &Expr, args: &[Expr], tail: bool) {
+        match callee.kind {
+            ExprKind::Var(Var::Top(def)) if matches!(self.decls[def.0].kind, DeclKind::Func(_)) => {
+                for arg in args {
+                    self.expr(arg);
+                }
+                let instr = if tail {
+                    Instr::TailCall {
+                        target: def.0 as u32,
+                        argc: args.len() as u32,
+                    }
+                } else {
+                    Instr::Call {
+                        target: def.0 as u32,
+                        argc: args.len() as u32,
+                    }
+                };
+                self.emit(instr, span);
+            }
+            _ => {
+                self.expr(callee);
+                for arg in args {
+                    self.expr(arg);
+                }
+                let instr = if tail {
+                    Instr::TailCallIndirect {
+                        argc: args.len() as u32,
+                    }
+                } else {
+                    Instr::CallIndirect {
+                        argc: args.len() as u32,
+                    }
+                };
+                self.emit(instr, span);
             }
         }
     }
@@ -217,9 +344,30 @@ impl<'a> FuncBuilder<'a> {
                         e.span,
                     );
                 } else {
-                    let name = self.decls[def.0].name.name.clone();
-                    self.internal(e.span, format!("函数 `{name}` 作为值不应进入代码生成"));
+                    // 顶层函数作为值：无捕获的闭包。
+                    self.emit(
+                        Instr::MakeClosure {
+                            target: def.0 as u32,
+                            n_captures: 0,
+                        },
+                        e.span,
+                    );
                 }
+            }
+            ExprKind::Lambda { params, body } => {
+                let captures = lambda_captures(params, body);
+                for capture in &captures {
+                    let slot = self.existing_slot(*capture, e.span);
+                    self.emit(Instr::LoadLocal(slot), e.span);
+                }
+                let target = self.compile_lambda(params, &captures, body);
+                self.emit(
+                    Instr::MakeClosure {
+                        target,
+                        n_captures: captures.len() as u32,
+                    },
+                    e.span,
+                );
             }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -229,36 +377,20 @@ impl<'a> FuncBuilder<'a> {
                 self.emit(Instr::Neg, e.span);
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(e.span, *op, lhs, rhs),
-            ExprKind::Call { callee, args } => match callee.kind {
-                ExprKind::Var(Var::Top(def))
-                    if matches!(self.decls[def.0].kind, DeclKind::Func(_)) =>
-                {
-                    for arg in args {
-                        self.expr(arg);
-                    }
-                    self.emit(
-                        Instr::Call {
-                            target: def.0 as u32,
-                            argc: args.len() as u32,
-                        },
-                        e.span,
-                    );
-                }
-                _ => self.internal(e.span, "只支持直接调用顶层函数"),
-            },
+            ExprKind::Call { callee, args } => self.call(e.span, callee, args, false),
             ExprKind::If { cond, then, else_ } => {
                 self.expr(cond);
                 let to_else = self.emit_jump(Instr::JumpIfFalse(0), e.span);
-                self.block(then);
+                self.block(then, false);
                 let to_end = self.emit_jump(Instr::Jump(0), e.span);
                 self.patch(to_else);
                 match else_ {
-                    Some(block) => self.block(block),
+                    Some(block) => self.block(block, false),
                     None => self.const_(Value::Unit, e.span),
                 }
                 self.patch(to_end);
             }
-            ExprKind::Block(inner) => self.block(inner),
+            ExprKind::Block(inner) => self.block(inner, false),
             ExprKind::Member { .. } => self.internal(e.span, "字段访问不应进入代码生成"),
             ExprKind::Error => self.internal(e.span, "错误节点不应进入代码生成"),
         }
@@ -305,6 +437,125 @@ impl<'a> FuncBuilder<'a> {
         self.expr(lhs);
         self.expr(rhs);
         self.emit(simple, span);
+    }
+}
+
+/// lambda 的捕获：体内用到、但在体内（参数、绑定，含嵌套块与 if 分支）没有声明的局部
+/// 变量。嵌套 lambda 的自由变量经由它自己的捕获传上来。结果按 `LocalId` 排序去重——
+/// 创建点（压捕获值）与 lambda chunk（捕获槽布局）用同一份计算，顺序必须一致。
+fn lambda_captures(params: &[LambdaParam], body: &Block) -> Vec<LocalId> {
+    let mut used = Vec::new();
+    collect_used_block(body, &mut used);
+    let mut declared = HashSet::new();
+    for p in params {
+        if let Some(local) = p.local {
+            declared.insert(local);
+        }
+    }
+    collect_declared_block(body, &mut declared);
+    let mut captures: Vec<LocalId> = used
+        .into_iter()
+        .filter(|id| !declared.contains(id))
+        .collect();
+    captures.sort_by_key(|id| id.0);
+    captures.dedup();
+    captures
+}
+
+fn collect_used_block(block: &Block, out: &mut Vec<LocalId>) {
+    for item in &block.items {
+        match item {
+            BlockItem::Let(l) => collect_used_expr(&l.init, out),
+            BlockItem::Expr(e) => collect_used_expr(e, out),
+        }
+    }
+}
+
+fn collect_used_expr(expr: &Expr, out: &mut Vec<LocalId>) {
+    match &expr.kind {
+        ExprKind::Var(Var::Local(id)) => out.push(*id),
+        ExprKind::Lambda { params, body } => out.extend(lambda_captures(params, body)),
+        ExprKind::Lit(Lit::Str(parts)) => {
+            for part in parts {
+                if let StrPart::Interp(inner) = part {
+                    collect_used_expr(inner, out);
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => collect_used_expr(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_used_expr(lhs, out);
+            collect_used_expr(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_used_expr(callee, out);
+            for arg in args {
+                collect_used_expr(arg, out);
+            }
+        }
+        ExprKind::If { cond, then, else_ } => {
+            collect_used_expr(cond, out);
+            collect_used_block(then, out);
+            if let Some(block) = else_ {
+                collect_used_block(block, out);
+            }
+        }
+        ExprKind::Block(inner) => collect_used_block(inner, out),
+        ExprKind::Member { obj, .. } => collect_used_expr(obj, out),
+        ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Top(_)) | ExprKind::Error => {}
+    }
+}
+
+/// 本 lambda 体内声明的绑定（含嵌套块与 if 分支；不进嵌套 lambda——那里的绑定归它自己）。
+fn collect_declared_block(block: &Block, out: &mut HashSet<LocalId>) {
+    for item in &block.items {
+        match item {
+            BlockItem::Let(l) => {
+                if let Some(local) = l.local {
+                    out.insert(local);
+                }
+                collect_declared_expr(&l.init, out);
+            }
+            BlockItem::Expr(e) => collect_declared_expr(e, out),
+        }
+    }
+}
+
+fn collect_declared_expr(expr: &Expr, out: &mut HashSet<LocalId>) {
+    match &expr.kind {
+        ExprKind::Block(inner) => collect_declared_block(inner, out),
+        ExprKind::If { cond, then, else_ } => {
+            collect_declared_expr(cond, out);
+            collect_declared_block(then, out);
+            if let Some(block) = else_ {
+                collect_declared_block(block, out);
+            }
+        }
+        ExprKind::Lit(Lit::Str(parts)) => {
+            for part in parts {
+                if let StrPart::Interp(inner) = part {
+                    collect_declared_expr(inner, out);
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => collect_declared_expr(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_declared_expr(lhs, out);
+            collect_declared_expr(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_declared_expr(callee, out);
+            for arg in args {
+                collect_declared_expr(arg, out);
+            }
+        }
+        ExprKind::Member { obj, .. } => collect_declared_expr(obj, out),
+        // 嵌套 lambda 的绑定归它自己的帧，这里不算。
+        ExprKind::Lambda { .. }
+        | ExprKind::Lit(_)
+        | ExprKind::Name(_)
+        | ExprKind::Var(_)
+        | ExprKind::Error => {}
     }
 }
 
@@ -385,6 +636,124 @@ mod tests {
         let bc = lower_ok("x: Int = 1\nf: () -> Int = x + x\n");
         assert_eq!(bc.functions[1].code[0], Instr::CallValue { target: 0 });
         assert_eq!(bc.functions[1].code[1], Instr::CallValue { target: 0 });
+    }
+
+    #[test]
+    fn lambdas_compile_to_make_closure_with_capture_layout() {
+        let bc =
+            lower_ok("make: (n: Int) -> (Int) -> Int = (x): x + n\nmain: () -> Int = make(1)(2)\n");
+        // make 的 chunk：压捕获（load n）后 MakeClosure；main 里 make(1) 是直接调用，
+        // 结果再被间接调用。
+        let make = &bc.functions[0];
+        assert_eq!(
+            make.code,
+            vec![
+                Instr::LoadLocal(0),
+                Instr::MakeClosure {
+                    target: 2,
+                    n_captures: 1
+                },
+                Instr::Return
+            ]
+        );
+        // lambda chunk 排在所有顶层声明之后：参数在槽 0，捕获在槽 1。
+        let lambda = &bc.functions[2];
+        assert_eq!((lambda.params, lambda.captures, lambda.n_locals), (1, 1, 2));
+        assert_eq!(
+            lambda.code,
+            vec![
+                Instr::LoadLocal(0),
+                Instr::LoadLocal(1),
+                Instr::Add,
+                Instr::Return
+            ]
+        );
+        // main：make(1) 是直接调用得闭包，结果再间接调用（尾位置）
+        let main = &bc.functions[1];
+        assert_eq!(
+            main.code,
+            vec![
+                Instr::Const(0),
+                Instr::Call { target: 0, argc: 1 },
+                Instr::Const(1),
+                Instr::TailCallIndirect { argc: 1 },
+                Instr::Return
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_functions_become_closures_when_used_as_values() {
+        let bc = lower_ok("double: (x: Int) -> Int = x * 2\napply: (f: (Int) -> Int, x: Int) -> Int = f(x)\nmain: () -> Int = apply(double, 21)\n");
+        let main = &bc.functions[2];
+        assert_eq!(
+            main.code,
+            vec![
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0
+                },
+                Instr::Const(0),
+                Instr::TailCall { target: 1, argc: 2 },
+                Instr::Return
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_lambdas_capture_through_the_outer_one() {
+        let bc = lower_ok("curry_add: (n: Int) -> (Int) -> (Int) -> Int =\n    (a): (b): n + a + b\nmain: () -> Int = curry_add(1)(2)(3)\n");
+        // 外层 lambda 自己不用 n，但嵌套 lambda 需要它：捕获经外层传下去。
+        let outer = bc
+            .functions
+            .iter()
+            .find(|c| c.name == "curry_add.lambda1")
+            .expect("外层 lambda");
+        assert_eq!((outer.params, outer.captures), (1, 1));
+        let inner = bc
+            .functions
+            .iter()
+            .find(|c| c.name == "curry_add.lambda0")
+            .expect("嵌套 lambda");
+        assert_eq!((inner.params, inner.captures), (1, 2));
+    }
+
+    #[test]
+    fn tail_positions_emit_tail_calls() {
+        // 函数体最后一个表达式、if 分支尾位置：直接调用发 TailCall。
+        let bc = lower_ok("count: (n: Int) -> Int = if n == 0: 0 else: count(n - 1)\nmain: () -> Int = count(3)\n");
+        assert!(
+            bc.functions[0]
+                .code
+                .contains(&Instr::TailCall { target: 0, argc: 1 }),
+            "{:?}",
+            bc.functions[0].code
+        );
+        // 非尾位置（实参、运算数）仍是普通 Call。
+        let bc = lower_ok(
+            "f: (n: Int) -> Int = n\ng: (n: Int) -> Int = f(n) + 1\nmain: () -> Int = f(g(1))\n",
+        );
+        assert!(
+            bc.functions[1]
+                .code
+                .contains(&Instr::Call { target: 0, argc: 1 }),
+            "{:?}",
+            bc.functions[1].code
+        );
+        assert!(
+            !bc.functions[1]
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::TailCall { .. })),
+            "{:?}",
+            bc.functions[1].code
+        );
+        // 值 thunk 不发尾调用（帧返回时要写缓存）。
+        let bc = lower_ok("f: () -> Int = 1\nx: Int = f()\nmain: () -> Int = x\n");
+        assert_eq!(
+            bc.functions[1].code,
+            vec![Instr::Call { target: 0, argc: 0 }, Instr::Return]
+        );
     }
 
     #[test]

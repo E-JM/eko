@@ -36,7 +36,11 @@ use value::Value;
 use vm::RunError;
 
 #[derive(Parser)]
-#[command(name = "eko", version, about = "eko 编译器：MVP 子集（PLAN.md M0–M2）")]
+#[command(
+    name = "eko",
+    version,
+    about = "eko 编译器：MVP 子集（PLAN.md M0–M3a）"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

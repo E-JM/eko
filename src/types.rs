@@ -43,7 +43,8 @@ pub enum Type {
     Bool,
     Str,
     Unit,
-    /// 函数类型：参数、返回类型、效应。MVP 只为顶层函数的签名构造它（没有函数值）。
+    /// 函数类型：参数、返回类型、效应。顶层函数签名、参数位与绑定注解里的纯函数类型、
+    /// lambda 的期望类型都是它；效应非纯的表面箭头在 resolve_type 就被拒绝（M4 / M7）。
     Fn {
         params: Vec<Type>,
         ret: Box<Type>,

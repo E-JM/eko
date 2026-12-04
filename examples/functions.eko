@@ -1,0 +1,32 @@
+// M3a：函数值、lambda、词法闭包与尾调用
+// 函数类型 (Int) -> Int 可以出现在参数与绑定注解里；lambda (x): body 的参数类型
+// 来自期望的函数类型；闭包只读捕获外层不可变绑定；尾位置调用复用帧。
+
+// 高阶函数：参数是函数值
+apply: (f: (Int) -> Int, x: Int) -> Int = f(x)
+
+double: (x: Int) -> Int = x * 2
+
+// 函数类型的值绑定（参数无名）：右边是 lambda
+square: (Int) -> Int = (x): x * x
+
+// 返回闭包：捕获外层参数 n
+make_adder: (n: Int) -> (Int) -> Int =
+    (x): x + n
+
+// 嵌套闭包：f、g 经外层 lambda 传给内层
+compose: (f: (Int) -> Int, g: (Int) -> Int) -> (Int) -> Int =
+    (x): f(g(x))
+
+// 真尾递归：一百万层不增长调用栈
+count_down: (n: Int, acc: Int) -> Int =
+    if n == 0: acc else: count_down(n - 1, acc + 1)
+
+main: () -> Int =
+    add2: (Int) -> Int = make_adder(2)
+    a: Int = apply((n): n * 2, 21)            // 42：lambda 作实参
+    b: Int = apply(double, a)                 // 84：顶层函数作值
+    c: Int = square(b)                        // 7056：函数类型值绑定被调用
+    d: Int = add2(compose(square, double)(3)) // 36 + 2 = 38
+    e: Int = count_down(1000000, 0)           // 1000000：尾调用优化
+    c + d + e - 7094

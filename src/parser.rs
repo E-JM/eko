@@ -63,6 +63,9 @@ fn expr_depth(expr: &Expr) -> u32 {
                 stack.push((callee, d + 1));
                 stack.extend(args.iter().map(|a| (a, d + 1)));
             }
+            ExprKind::Lambda { body, .. } => {
+                stack.extend(block_exprs(body).map(|e| (e, d + 1)));
+            }
             ExprKind::If { cond, then, else_ } => {
                 stack.push((cond, d + 1));
                 stack.extend(block_exprs(then).map(|e| (e, d + 1)));
@@ -101,8 +104,10 @@ struct Parser {
     nesting_limit: usize,
     /// 嵌套过深只报一次，避免几万个重复诊断。
     depth_reported: bool,
-    /// 正在解析 if 条件：这里的 `(…):` 是括号表达式 + if 的冒号，不是 lambda 参数表。
+    /// 正在解析 if 条件：条件根部的 `(x):` 是括号表达式 + if 的冒号，不是 lambda。
     in_if_cond: bool,
+    /// 条件内普通括号的相对深度；只有根部括号享有上面的歧义豁免。
+    if_cond_parens: usize,
 }
 
 fn error_decl(name: Ident, span: Span) -> Decl {
@@ -130,6 +135,7 @@ impl Parser {
             nesting_limit: MAX_NESTING_DEPTH,
             depth_reported: false,
             in_if_cond: false,
+            if_cond_parens: 0,
         }
     }
 
@@ -435,16 +441,22 @@ impl Parser {
         let body = self.parse_body();
         let span = name_tok.span.to(body.span);
         let arrow_text = arrow_symbol(&ty);
-        let kind = match ty.kind {
+        let kind = match &ty.kind {
             TypeKind::Fn {
                 params,
-                ret: Some(ret),
+                ret: Some(_),
                 arrow: Some(arrow),
-            } if arrow == ArrowKind::PURE => {
-                if params.iter().any(|p| p.name.is_none()) {
-                    self.unsupported(ty.span, "无名参数：MVP 要求写全 `名: 类型`");
-                    DeclKind::Error
-                } else {
+            } if *arrow == ArrowKind::PURE => {
+                if params.iter().all(|p| p.name.is_some()) {
+                    // 参数全部命名（或无参）：函数声明。
+                    let TypeKind::Fn {
+                        params,
+                        ret: Some(ret),
+                        ..
+                    } = ty.kind
+                    else {
+                        return Some(error_decl(name, decl_span));
+                    };
                     let params = params
                         .into_iter()
                         .map(|p| Param {
@@ -462,6 +474,15 @@ impl Parser {
                         ret: *ret,
                         body,
                     })
+                } else if !params.is_empty() && params.iter().all(|p| p.name.is_none()) {
+                    // 参数全部无名：`f: (Int) -> Int = (x): …` 是函数类型的值绑定。
+                    DeclKind::Binding(Binding { ty, init: body })
+                } else {
+                    self.unsupported(
+                        ty.span,
+                        "参数名混合命名与无名：函数声明写全 `名: 类型`，函数类型值绑定全部不写名",
+                    );
+                    DeclKind::Error
                 }
             }
             TypeKind::Fn { arrow: Some(_), .. } => {
@@ -955,25 +976,21 @@ impl Parser {
     /// 在 if 条件里 `(…)` 后面的 `:` 属于 if，不看 lambda。
     fn parse_paren(&mut self) -> Expr {
         let open = self.bump();
+        let condition_root = self.in_if_cond && self.if_cond_parens == 0;
+        if !condition_root && self.lambda_ahead() {
+            return self.parse_lambda(open.span);
+        }
         if self.at(&TokenKind::RParen) {
             let r = self.bump();
             return self.lit(Lit::Unit, open.span.to(r.span));
         }
-        if !self.in_if_cond && self.lambda_ahead() {
-            self.unsupported(open.span, "lambda（函数字面量）");
-            self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
-            if self.at(&TokenKind::Colon) {
-                self.bump();
-                if self.at(&TokenKind::Newline) {
-                    self.bump();
-                    let _ = self.parse_indented_block("lambda 体");
-                } else {
-                    let _ = self.parse_expr(0);
-                }
-            }
-            return self.error_expr(open.span);
+        if self.in_if_cond {
+            self.if_cond_parens += 1;
         }
         let inner = self.parse_expr(0);
+        if self.in_if_cond {
+            self.if_cond_parens -= 1;
+        }
         if self.at(&TokenKind::Comma) {
             self.unsupported(open.span, "元组");
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
@@ -988,6 +1005,100 @@ impl Parser {
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
         }
         inner
+    }
+
+    /// 已消费 `(` 且确认配对的 `)` 后面是 `:`：解析 lambda 参数表与函数体。
+    /// 参数只写名字（类型由期望的函数类型确定，M3a 不做 HM）；体是单行表达式或缩进块。
+    fn parse_lambda(&mut self, open: Span) -> Expr {
+        let mut params = Vec::new();
+        if !self.at(&TokenKind::RParen) {
+            loop {
+                if !matches!(self.peek(), TokenKind::Ident(_)) {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("lambda 参数是名字，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    self.eat_lambda_body_after_error();
+                    return self.error_expr(open);
+                }
+                let t = self.bump();
+                let TokenKind::Ident(s) = t.kind else {
+                    return self.error_expr(open);
+                };
+                if s == "_" {
+                    self.unsupported(t.span, "lambda 的 `_` 通配参数");
+                }
+                if self.at(&TokenKind::Colon) {
+                    let span = self.peek_span();
+                    self.unsupported(span, "lambda 参数的类型注解：参数类型由期望的函数类型确定");
+                    self.bump();
+                    let _ = self.parse_type();
+                }
+                params.push(LambdaParam {
+                    name: Ident {
+                        name: s,
+                        span: t.span,
+                    },
+                    local: None,
+                });
+                match self.peek() {
+                    TokenKind::Comma => {
+                        self.bump();
+                    }
+                    TokenKind::RParen => break,
+                    _ => {
+                        let span = self.peek_span();
+                        self.error(
+                            codes::SYNTAX,
+                            span,
+                            "lambda 参数之间要有 `,`，或以 `)` 结束",
+                        );
+                        self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        self.eat_lambda_body_after_error();
+                        return self.error_expr(open);
+                    }
+                }
+            }
+        }
+        self.bump(); // `)`
+        if self
+            .expect(&TokenKind::Colon, " lambda 参数表后的 `:`")
+            .is_none()
+        {
+            return self.error_expr(open);
+        }
+        let body = self.parse_lambda_body();
+        let span = open.to(body.span);
+        Expr {
+            kind: ExprKind::Lambda { params, body },
+            span,
+        }
+    }
+
+    /// lambda 参数表解析失败后的恢复：`:` 与函数体仍按 lambda 吃掉，避免一串级联错误。
+    fn eat_lambda_body_after_error(&mut self) {
+        if self.at(&TokenKind::Colon) {
+            self.bump();
+            let _ = self.parse_lambda_body();
+        }
+    }
+
+    /// lambda `:` 之后：同一行表达式，或换行后的缩进块（块体 lambda）。
+    fn parse_lambda_body(&mut self) -> Block {
+        if self.at(&TokenKind::Newline) {
+            self.bump();
+            return self.parse_indented_block("lambda 体");
+        }
+        let expr = self.parse_expr(0);
+        let span = expr.span;
+        Block {
+            items: vec![BlockItem::Expr(Box::new(expr))],
+            span,
+        }
     }
 
     /// 当前 token 是 `(` 之后的内容：若配对的 `)` 后面紧跟 `:`，就是 lambda 的参数表。
@@ -1039,11 +1150,13 @@ impl Parser {
 
     fn parse_if(&mut self) -> Expr {
         let if_tok = self.bump();
-        // 条件里 `(x):` 的冒号是 if 自己的，不是 lambda 参数表的。
-        let saved = self.in_if_cond;
+        // 条件根部的 `(x):` 的冒号是 if 自己的；更深层括号里的 lambda 仍正常解析。
+        let saved = (self.in_if_cond, self.if_cond_parens);
         self.in_if_cond = true;
+        self.if_cond_parens = 0;
         let cond = self.parse_expr(0);
-        self.in_if_cond = saved;
+        self.in_if_cond = saved.0;
+        self.if_cond_parens = saved.1;
         if self
             .expect(&TokenKind::Colon, " if 条件后面的 `:`")
             .is_none()
@@ -1391,6 +1504,15 @@ mod tests {
                     .map(block_shape)
                     .unwrap_or_else(|| "None".to_string())
             ),
+            ExprKind::Lambda { params, body } => format!(
+                "Lambda(({}): {})",
+                params
+                    .iter()
+                    .map(|p| p.name.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                block_shape(body)
+            ),
             ExprKind::Block(b) => format!("Block({})", block_shape(b)),
             ExprKind::Member { obj, name } => format!("{}.{}", shape(obj), name.name),
             ExprKind::Error => "Error".to_string(),
@@ -1577,12 +1699,81 @@ mod tests {
         );
 
         // 条件里的函数实参仍是独立表达式，真正的 lambda 不会被条件上下文吞掉。
-        let d = parse_diags("f: () -> Int = if f((x): x): 1 else: 2\n");
-        assert!(
-            d.iter()
-                .any(|d| d.code == codes::UNSUPPORTED && d.message.contains("lambda")),
-            "{d:#?}"
+        assert_eq!(
+            shape(&body_expr("if f((x): x): 1 else: 2")),
+            "If(Call(f, Lambda((x): [x])), [Int(1)], [Int(2)])"
         );
+        // 内层 `(x): x` 是 lambda，不是外层 if 的条件括号；语法阶段应正常接受。
+        let d = parse_diags("f: () -> Int = if ((x): x)(1) > 0: 1 else: 2\n");
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn lambda_shapes() {
+        assert_eq!(
+            shape(&body_expr("(x): x + 1")),
+            "Lambda((x): [Add(x, Int(1))])"
+        );
+        assert_eq!(
+            shape(&body_expr("(x, y): x * y")),
+            "Lambda((x, y): [Mul(x, y)])"
+        );
+        assert_eq!(shape(&body_expr("(): 1")), "Lambda((): [Int(1)])");
+        // lambda 吃掉整个右侧表达式，实参列表里的逗号与右括号除外
+        assert_eq!(
+            shape(&body_expr("f((n): n * 2, 21)")),
+            "Call(f, Lambda((n): [Mul(n, Int(2))]), Int(21))"
+        );
+        // 嵌套 lambda
+        assert_eq!(
+            shape(&body_expr("(x): (y): x + y")),
+            "Lambda((x): [Lambda((y): [Add(x, y)])])"
+        );
+        // 块体 lambda
+        assert_eq!(
+            shape(&body_expr("(x):\n        y: Int = x + 1\n        y * 2")),
+            "Lambda((x): [let y = Add(x, Int(1)); Mul(y, Int(2))])"
+        );
+        // lambda 是声明的值
+        let program = parse_ok("f: (Int) -> Int = (x): x + 1\n");
+        let DeclKind::Binding(b) = &program.decls[0].kind else {
+            panic!(
+                "无名参数的类型注解是函数类型的值绑定: {:?}",
+                program.decls[0].kind
+            )
+        };
+        assert!(matches!(b.ty.kind, TypeKind::Fn { .. }));
+        assert_eq!(block_shape(&b.init), "[Lambda((x): [Add(x, Int(1))])]");
+        // 参数全部命名仍是函数声明；无参也是
+        let program = parse_ok("f: (x: Int) -> Int = x\ng: () -> Int = 1\n");
+        assert!(matches!(program.decls[0].kind, DeclKind::Func(_)));
+        assert!(matches!(program.decls[1].kind, DeclKind::Func(_)));
+    }
+
+    #[test]
+    fn lambda_syntax_errors_recover() {
+        // 参数必须是名字
+        let d = parse_diags("f: () -> Int = (1): 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("lambda 参数是名字"), "{d:#?}");
+        // 参数类型注解未支持
+        let d = parse_diags("f: () -> Int = (x: Int): x\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED);
+        assert!(d[0].message.contains("类型注解"), "{d:#?}");
+        // 通配参数未支持
+        let d = parse_diags("f: () -> Int = (_): 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED, "{d:#?}");
+        // 混合命名与无名参数的顶层签名
+        let d = parse_diags("f: (x: Int, Int) -> Int = x\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED, "{d:#?}");
+        // 错误恢复后下一个声明不受影响
+        let (program, d) = parse(tokens("f: () -> Int = (1): 1\ng: () -> Int = 2\n"));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(program.decls.len(), 2);
     }
 
     #[test]
@@ -1621,11 +1812,10 @@ mod tests {
             (codes::BLOCK_END, Some(Span::new(19, 20)))
         );
 
-        // 缺参数类型：`(x)` 里的 x 被当作类型名，所以报的是“无名参数”，位置在参数表
+        // `(x)` 里的 x 被当作类型名：整条是函数类型的值绑定，parser 不再报错；
+        // `x` 未绑定 / 未知类型由名称解析与类型检查报告（见 check 测试）。
         let d = parse_diags("f: (x) -> Int = x\n");
-        assert_eq!(d.len(), 1);
-        assert_eq!(d[0].code, codes::UNSUPPORTED);
-        assert_eq!(d[0].span, Some(Span::new(3, 13)));
+        assert!(d.is_empty(), "{d:#?}");
 
         // 错误在块里不影响后面的声明
         let program = parse_ok("f: () -> Int = 1\n");
@@ -1639,13 +1829,11 @@ mod tests {
             ("x := 1\n", ":="),
             ("f: () -> Int =\n    var x: Int = 1\n    x\n", "var"),
             ("var n: Int = 1\n", "var"),
-            ("f: () -> Int =\n    (x): x + 1\n", "lambda"),
             ("f: () -> Int =\n    x, y: Int, _ = t\n", "元组解构"),
             ("f: () -> Int =\n    case x:\n        _ -> 1\n", "case"),
             ("f: () -> Int =\n    (1, 2)\n", "元组"),
             ("f: () -> Int =\n    [1]\n", "list"),
             ("f: () -> Int =\n    {x: 1}\n", "记录"),
-            ("f: (Int) -> Int = 1\n", "参数"),
             ("f: (x: Int) = x\n", "返回类型"),
             ("f: (x: Int) ~> Int = x\n", "效应"),
             ("f: (xs: [Int]) -> Int = 1\n", "list"),
@@ -1686,6 +1874,12 @@ mod tests {
             "f: () -> Int =\n    (",
             "f: () -> Int =\n    a.",
             "f: () -> Int =\n    f(1,\n",
+            "f: () -> Int = (x):",
+            "f: () -> Int = ():\n",
+            "f: () -> Int = (x,): x\n",
+            "f: () -> Int = ((x): x\n",
+            "f: () -> Int = (x): (y):\n",
+            "f: (Int) -> Int =\n    (x):\n",
         ];
         for src in inputs {
             let (tokens, _) = lex(src);

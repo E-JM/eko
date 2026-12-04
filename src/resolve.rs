@@ -15,7 +15,12 @@ use crate::span::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalKind {
-    Param { decl: DefId, index: usize },
+    Param {
+        decl: DefId,
+        index: usize,
+    },
+    /// lambda 的参数：类型来自期望的函数类型，不进顶层签名。
+    LambdaParam,
     Let,
 }
 
@@ -140,6 +145,7 @@ fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
                 expr_top_refs(arg, out);
             }
         }
+        ExprKind::Lambda { body, .. } => block_top_refs(body, out),
         ExprKind::If { cond, then, else_ } => {
             expr_top_refs(cond, out);
             block_top_refs(then, out);
@@ -332,6 +338,18 @@ impl Resolution {
                     self.resolve_expr(arg, scopes, ctx);
                 }
             }
+            ExprKind::Lambda { params, body } => {
+                // lambda 有自己的作用域；与函数内其他绑定一样，不允许遮蔽任何可见名字
+                //（MVP 编译器限制，见 spec/mvp.md）。外层不可变绑定对它可见，成为捕获。
+                scopes.push(HashMap::new());
+                for p in params.iter_mut() {
+                    let local = self.declare_local(&p.name, LocalKind::LambdaParam);
+                    p.local = Some(local);
+                    self.bind(scopes, &p.name, local);
+                }
+                self.resolve_block(body, scopes, ctx);
+                scopes.pop();
+            }
             ExprKind::If { cond, then, else_ } => {
                 self.resolve_expr(cond, scopes, ctx);
                 scopes.push(HashMap::new());
@@ -406,6 +424,7 @@ mod tests {
                     block_vars(b, out);
                 }
             }
+            ExprKind::Lambda { body, .. } => block_vars(body, out),
             ExprKind::Block(b) => block_vars(b, out),
             ExprKind::Member { obj, .. } => vars(obj, out),
             ExprKind::Name(_) => panic!("unresolved name left behind: {e:?}"),
@@ -560,6 +579,84 @@ mod tests {
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let (_, r) = resolved("a: Int = 1\nf: () -> Int = a + a\n");
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+    }
+
+    #[test]
+    fn lambda_params_and_captures_resolve_in_lexical_scope() {
+        let (program, r) = resolved(
+            "make: (n: Int) -> (Int) -> Int =\n    (x):\n        y: Int = n + x\n        y * 2\nmain: () -> Int = make(1)(2)\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let n = f.params[0].local.unwrap();
+        let [BlockItem::Expr(lambda)] = &f.body.items[..] else {
+            panic!()
+        };
+        let ExprKind::Lambda { params, body } = &lambda.kind else {
+            panic!()
+        };
+        let x = params[0].local.unwrap();
+        assert_eq!(r.locals[x.0].kind, LocalKind::LambdaParam);
+        let [BlockItem::Let(y), BlockItem::Expr(result)] = &body.items[..] else {
+            panic!()
+        };
+        // lambda 体同时看到参数 x、外层参数 n 与自己的绑定 y（词法作用域）
+        let mut found = Vec::new();
+        vars(&y.init, &mut found);
+        assert_eq!(found, vec![Var::Local(n), Var::Local(x)]);
+        let mut found = Vec::new();
+        vars(result, &mut found);
+        assert_eq!(found, vec![Var::Local(y.local.unwrap())]);
+    }
+
+    #[test]
+    fn lambda_does_not_shadow_visible_names() {
+        // MVP 限制：lambda 参数与体内绑定不能遮蔽任何可见名字（与嵌套块一致）
+        assert_eq!(
+            codes_of("f: (x: Int) -> Int = (x): x\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        assert_eq!(
+            codes_of("f: (x: Int) -> Int =\n    (y):\n        x: Int = 1\n        y\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        // lambda 的参数互相重名也不行
+        assert_eq!(
+            codes_of("f: (Int, Int) -> Int = (x, x): x\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        // 两个并列 lambda 的作用域互不影响
+        let (_, r) =
+            resolved("f: () -> (Int) -> Int =\n    g: (Int) -> Int = (x): x\n    (y): y\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+    }
+
+    #[test]
+    fn lambda_bodies_follow_top_level_rules() {
+        // lambda 体里的名字走同一套规则：未定义、顶层值前向引用都照样报
+        assert_eq!(
+            codes_of("f: () -> (Int) -> Int = (x): nope\n"),
+            vec![codes::UNDEFINED_NAME]
+        );
+        assert_eq!(
+            codes_of("f: () -> (Int) -> Int = (x): v\nv: Int = 1\n"),
+            vec![codes::FORWARD_REF]
+        );
+        // 顶层函数在 lambda 里作值：允许（函数可以前向引用）
+        assert!(codes_of("f: () -> (Int) -> Int = (x): g(x)\ng: (x: Int) -> Int = x\n").is_empty());
+        // lambda 体经顶层值形成的求值环也会被拒绝
+        let (_, r) = resolved("a: (Int) -> Int = (x): a(x)\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::FORWARD_REF);
+        // M3a 刻意保守：即使 lambda 延迟执行，也把它纳入值环分析；spec 记录了替代写法。
+        assert_eq!(
+            codes_of(
+                "f: (Int) -> Int = (x): if x == 0: 0 else: g(x - 1)\ng: (x: Int) -> Int = f(x)\n"
+            ),
+            vec![codes::FORWARD_REF]
+        );
     }
 
     #[test]

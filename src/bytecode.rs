@@ -36,6 +36,25 @@ pub enum Instr {
     CallValue {
         target: u32,
     },
+    /// 弹出 `n_captures` 个捕获值（先压的在下），与函数 `target` 组成闭包压栈。
+    MakeClosure {
+        target: u32,
+        n_captures: u32,
+    },
+    /// 间接调用：栈顶是实参，实参之下是闭包值。闭包的捕获接在实参后的槽位。
+    CallIndirect {
+        argc: u32,
+    },
+    /// 尾调用：实参已在栈顶，复用当前帧（不增长调用栈）。
+    /// 只出现在非 memoize 帧的尾位置（lower 保证；违反是编译器 bug）。
+    TailCall {
+        target: u32,
+        argc: u32,
+    },
+    /// 通过闭包值的尾调用：栈顶是实参，实参之下是闭包值；复用当前帧。
+    TailCallIndirect {
+        argc: u32,
+    },
     /// 弹出返回值，结束当前帧。
     Return,
 }
@@ -60,6 +79,12 @@ impl fmt::Display for Instr {
             Instr::JumpIfFalse(t) => write!(f, "jump_if_false {t}"),
             Instr::Call { target, argc } => write!(f, "call fn{target} argc={argc}"),
             Instr::CallValue { target } => write!(f, "call_value fn{target}"),
+            Instr::MakeClosure { target, n_captures } => {
+                write!(f, "make_closure fn{target} captures={n_captures}")
+            }
+            Instr::CallIndirect { argc } => write!(f, "call_indirect argc={argc}"),
+            Instr::TailCall { target, argc } => write!(f, "tail_call fn{target} argc={argc}"),
+            Instr::TailCallIndirect { argc } => write!(f, "tail_call_indirect argc={argc}"),
             Instr::Return => f.write_str("return"),
         }
     }
@@ -70,7 +95,9 @@ pub struct Chunk {
     pub name: String,
     /// 参数个数，调用时实参数必须等于它。
     pub params: u32,
-    /// 局部变量槽总数（含参数），帧建立时全部初始化为 `()`。
+    /// 闭包捕获个数；捕获住在参数之后的槽位。顶层声明的 chunk 恒为 0。
+    pub captures: u32,
+    /// 局部变量槽总数（含参数与捕获），帧建立时全部初始化为 `()`。
     pub n_locals: u32,
     pub code: Vec<Instr>,
     /// 与 `code` 平行，运行时错误回到源码用。

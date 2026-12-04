@@ -9,8 +9,8 @@ use crate::resolve::Resolution;
 use crate::span::Span;
 use crate::types::{Effect, Type};
 
-/// 顶层声明的类型；下标即 `DefId`。函数是 `Type::Fn`（参数、返回类型、效应——MVP 恒为纯），
-/// 值绑定是它的注解类型。
+/// 顶层声明的类型；下标即 `DefId`。函数是 `Type::Fn`（参数、返回类型、效应——M3a 恒为纯），
+/// 值绑定是它的注解类型（可以是函数类型）。
 struct Sig(Type);
 
 pub fn check(program: &Program, resolution: &Resolution) -> Vec<Diagnostic> {
@@ -105,8 +105,9 @@ impl Checker<'_> {
                 }
             },
             TypeKind::Unit => Type::Unit,
-            TypeKind::Fn { arrow, .. } => {
-                // 表面箭头先映射成统一效应，再决定怎么报：非纯箭头归 M4 / M7，纯函数类型归 M3。
+            TypeKind::Fn { params, ret, arrow } => {
+                // 表面箭头先映射成统一效应，再决定怎么报：非纯箭头归 M4 / M7。
+                // 纯函数类型是普通的值类型，可以出现在参数与绑定注解里（M3a）。
                 let effect = arrow.map(|a| a.effect()).unwrap_or(Effect::PURE);
                 if effect != Effect::PURE {
                     self.unsupported(
@@ -116,10 +117,17 @@ impl Checker<'_> {
                             arrow.map(|a| format!("{a}")).unwrap_or_default()
                         ),
                     );
-                } else {
-                    self.unsupported(ann.span, "函数类型 `(…) -> …`（MVP 没有函数值）");
+                    return Type::Error;
                 }
-                Type::Error
+                let Some(ret) = ret else {
+                    self.unsupported(ann.span, "缺少 `->` 与返回类型的函数类型");
+                    return Type::Error;
+                };
+                Type::Fn {
+                    params: params.iter().map(|p| self.resolve_type(&p.ty)).collect(),
+                    ret: Box::new(self.resolve_type(ret)),
+                    effect: Effect::PURE,
+                }
             }
             TypeKind::App { head, .. } => {
                 self.unsupported(ann.span, format!("泛型类型 `{}`", head.name));
@@ -170,11 +178,50 @@ impl Checker<'_> {
             ExprKind::Block(b) => {
                 self.block(b, Some(expected));
             }
+            ExprKind::Lambda { params, body } => {
+                self.check_lambda(expr.span, params, body, expected);
+            }
             _ => {
                 let actual = self.infer(expr);
                 self.expect_type(&actual, expected, expr.span, "这个表达式");
             }
         }
+    }
+
+    /// lambda 只在检查位有意义：参数类型逐个取自期望的函数类型（M3a 不做 HM，不猜类型）。
+    fn check_lambda(&mut self, span: Span, params: &[LambdaParam], body: &Block, expected: &Type) {
+        let Type::Fn {
+            params: expected_params,
+            ret,
+            ..
+        } = expected
+        else {
+            if *expected != Type::Error {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("lambda 需要函数类型，期望 `{expected}`"),
+                );
+            }
+            return;
+        };
+        if params.len() != expected_params.len() {
+            self.error(
+                codes::ARITY,
+                span,
+                format!(
+                    "lambda 有 {} 个参数，期望的函数类型 `{expected}` 需要 {} 个",
+                    params.len(),
+                    expected_params.len()
+                ),
+            );
+        }
+        for (param, ty) in params.iter().zip(expected_params) {
+            if let Some(local) = param.local {
+                self.local_types[local.0] = ty.clone();
+            }
+        }
+        self.block(body, Some(ret));
     }
 
     /// 两个分支先各按推断位检查并要求类型一致，再与期望类型比对（MVP 没有推断，
@@ -189,6 +236,17 @@ impl Checker<'_> {
     ) -> Type {
         let cond_ty = self.infer(cond);
         self.expect_type(&cond_ty, &Type::Bool, cond.span, "if 条件");
+        if matches!(expected, Type::Fn { .. }) {
+            // 期望是函数类型时，分支可能是 lambda（推断位不接受 lambda），两个分支都按期望类型检查。
+            self.block(then, Some(expected));
+            match else_ {
+                Some(else_block) => {
+                    self.block(else_block, Some(expected));
+                }
+                None => self.expect_type(&Type::Unit, expected, span, "没有 else 的 if 表达式"),
+            }
+            return expected.clone();
+        }
         let then_ty = self.block(then, None);
         let Some(else_block) = else_ else {
             // 没有 else：整个 if 是 `()`。
@@ -240,17 +298,19 @@ impl Checker<'_> {
                 Type::Error
             }
             ExprKind::Name(_) | ExprKind::Error => Type::Error,
-            ExprKind::Var(Var::Top(def)) => {
-                if let DeclKind::Func(_) = self.decls[def.0].kind {
-                    let name = self.decls[def.0].name.name.clone();
-                    self.unsupported(
-                        expr.span,
-                        format!("函数 `{name}` 作为值使用：MVP 只支持直接调用"),
-                    );
-                    Type::Error
-                } else {
-                    self.sigs[def.0].0.clone()
-                }
+            // 顶层函数与顶层值一样可以作为值使用（M3a）。
+            ExprKind::Var(Var::Top(def)) => self.sigs[def.0].0.clone(),
+            ExprKind::Lambda { .. } => {
+                let diag = Diagnostic::error(
+                    codes::LAMBDA_NO_TYPE,
+                    expr.span,
+                    "推断不出 lambda 的类型：参数类型只能来自期望的函数类型",
+                )
+                .with_help(
+                    "给绑定写函数类型注解（`f: (Int) -> Int = (x): …`），或把 lambda 传给参数类型已知的函数",
+                );
+                self.diagnostics.push(diag);
+                Type::Error
             }
             ExprKind::Var(Var::Local(id)) => self.local_types[id.0].clone(),
             ExprKind::Unary {
@@ -294,6 +354,11 @@ impl Checker<'_> {
                 let lt = self.infer(lhs);
                 let rt = self.infer(rhs);
                 self.same_operands(span, symbol, &lt, &rt);
+                if lt == rt && matches!(lt, Type::Fn { .. }) {
+                    // 只有两边同为函数类型才报函数相等未支持；Fn == Int 只报类型不同，
+                    // 避免同一位置同时产生 E3001 与 E4001。
+                    self.unsupported(span, "函数值的相等比较（设计未定义函数相等）");
+                }
                 Type::Bool
             }
             BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => {
@@ -331,54 +396,53 @@ impl Checker<'_> {
         }
     }
 
+    /// 调用：顶层函数的直接调用与函数值的间接调用用同一套参数检查；区别只在 lower
+    /// 发 `Call` 还是 `CallIndirect`。
     fn call(&mut self, span: Span, callee: &Expr, args: &[Expr]) -> Type {
-        if let ExprKind::Var(Var::Top(def)) = callee.kind {
-            if let DeclKind::Func(_) = self.decls[def.0].kind {
-                let name = self.decls[def.0].name.name.clone();
-                let sig = self.sigs[def.0].0.clone();
-                let Type::Fn { params, ret, .. } = &sig else {
-                    return Type::Error;
-                };
-                if args.len() != params.len() {
-                    let args_span = args
-                        .first()
-                        .map_or(span, |a| a.span)
-                        .to(args.last().map_or(span, |a| a.span));
-                    self.error(
-                        codes::ARITY,
-                        args_span,
-                        format!(
-                            "函数 `{name}` 需要 {} 个参数，得到 {} 个",
-                            params.len(),
-                            args.len()
-                        ),
-                    );
-                }
-                for (arg, param_ty) in args.iter().zip(params) {
-                    self.check(arg, param_ty);
-                }
-                // 多出来的实参没有参数类型可对，但里面的错误（未定义、类型不符）仍要报。
-                for extra in args.iter().skip(params.len()) {
-                    self.infer(extra);
-                }
-                return ret.as_ref().clone();
+        let direct_name = match callee.kind {
+            ExprKind::Var(Var::Top(def)) if matches!(self.decls[def.0].kind, DeclKind::Func(_)) => {
+                Some(self.decls[def.0].name.name.clone())
             }
-        }
-        match self.infer(callee) {
-            Type::Error => Type::Error,
-            Type::Fn { .. } => {
-                self.unsupported(span, "通过参数调用函数（MVP 没有函数值）");
-                Type::Error
-            }
-            other => {
+            _ => None,
+        };
+        let callee_ty = self.infer(callee);
+        let Type::Fn { params, ret, .. } = callee_ty else {
+            if callee_ty != Type::Error {
                 self.error(
                     codes::NOT_CALLABLE,
                     callee.span,
-                    format!("`{other}` 不是函数，不能调用"),
+                    format!("`{callee_ty}` 不是函数，不能调用"),
                 );
-                Type::Error
             }
+            return Type::Error;
+        };
+        if args.len() != params.len() {
+            let args_span = args
+                .first()
+                .map_or(span, |a| a.span)
+                .to(args.last().map_or(span, |a| a.span));
+            let what = match &direct_name {
+                Some(name) => format!("函数 `{name}`"),
+                None => "函数值".to_string(),
+            };
+            self.error(
+                codes::ARITY,
+                args_span,
+                format!(
+                    "{what} 需要 {} 个参数，得到 {} 个",
+                    params.len(),
+                    args.len()
+                ),
+            );
         }
+        for (arg, param_ty) in args.iter().zip(&params) {
+            self.check(arg, param_ty);
+        }
+        // 多出来的实参没有参数类型可对，但里面的错误（未定义、类型不符）仍要报。
+        for extra in args.iter().skip(params.len()) {
+            self.infer(extra);
+        }
+        *ret
     }
 
     fn expect_type(&mut self, actual: &Type, expected: &Type, span: Span, what: impl AsRef<str>) {
@@ -523,21 +587,21 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
             ("f: (a: Int) -> Int = a ^ 2\n", "^"),
             ("f: () -> Int = \"{f()}\"\n", "插值"),
             ("f: (s: String) -> Int = s.length()\n", "UFCS"),
-            (
-                "double: (x: Int) -> Int = x\nf: () -> Int = double\n",
-                "作为值",
-            ),
             ("f: () -> Int = 'a'\n", "Char"),
             ("f: (c: Char) -> Int = 1\n", "Char"),
             ("f: (o: Option Int) -> Int = 1\n", "Option"),
             ("f: (xs: [Int]) -> Int = 1\n", "list"),
             ("f: (p: Point) -> Int = 1\n", "未知类型 `Point`"),
-            ("f: (g: (Int) -> Int) -> Int = 1\n", "函数类型"),
             (
                 "f: () -> Int =\n    x: Int = 1\n    x\n    2\n",
                 "表达式语句",
             ),
-            ("f: () -> Int = (1): 1\n", "lambda"),
+            // 非纯函数箭头仍然拒绝（纯函数类型已支持，见 function_types_and_lambdas）
+            ("f: (g: (Int) ~> Int) -> Int = 1\n", "效应箭头"),
+            (
+                "f: (g: (Int) -> Int) -> Int = if g == g: 1 else: 2\n",
+                "函数值的相等比较",
+            ),
         ];
         for (src, needle) in cases {
             let diags = full_check(src);
@@ -556,6 +620,87 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
     }
 
     #[test]
+    fn function_types_and_lambdas() {
+        // 接受：函数类型出现在参数与绑定注解；lambda 以期望函数类型确定参数类型；
+        // 顶层函数作为值；函数值被调用；闭包捕获；返回闭包；嵌套闭包；if 分支里的 lambda。
+        let src = "\
+apply: (f: (Int) -> Int, x: Int) -> Int = f(x)
+double: (x: Int) -> Int = x * 2
+square: (Int) -> Int = (x): x * x
+make_adder: (n: Int) -> (Int) -> Int =
+    (x): x + n
+compose: (f: (Int) -> Int, g: (Int) -> Int) -> (Int) -> Int =
+    (x): f(g(x))
+twice: (f: (Int) -> Int) -> (Int) -> Int =
+    (x): f(f(x))
+choose: (b: Bool) -> (Int) -> Int =
+    if b: (x): x + 1 else: (x): x * 2
+main: () -> Int =
+    add2: (Int) -> Int = make_adder(2)
+    apply((n): n * 2, 21) + apply(double, 1) + square(3) + add2(compose(double, add2)(1)) + twice(square)(2) + choose(True)(1)
+";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:#?}", full_check(src));
+
+        // 拒绝：每种错误都有指定诊断，不猜类型、不静默
+        let cases: Vec<(&str, &str)> = vec![
+            // lambda 缺乏期望类型：推断位明确拒绝（E3006），不猜类型
+            ("f: () -> Int = if True: (x): x else: 1\n", "E3006"),
+            ("f: () -> Int = ((x): x)(1)\n", "E3006"),
+            ("f: () -> Int = if ((x): x)(1) > 0: 1 else: 2\n", "E3006"),
+            // 期望类型不是函数类型
+            ("f: () -> Int = (x): x + 1\n", "E3001"),
+            ("f: () -> Int =\n    g: Int = (x): x\n    1\n", "E3001"),
+            ("f: (x: Int) -> Int = (y): y\n", "E3001"),
+            // lambda 参数个数与期望函数类型不符
+            ("apply: (f: (Int) -> Int, x: Int) -> Int = f(x)\nmain: () -> Int = apply((a, b): a + b, 1)\n", "E3003"),
+            ("f: (Int) -> Int = (): 1\n", "E3003"),
+            // lambda 体按期望返回类型检查
+            ("f: (Int) -> Int = (x): \"s\"\n", "E3001"),
+            ("apply: (f: (Int) -> Int, x: Int) -> Int = f(x)\nmain: () -> Int = apply((n): n + True, 1)\n", "E3001"),
+            // 通过函数值调用：参数个数与类型
+            ("apply: (f: (Int) -> Int, x: Int) -> Int = f(x, 1)\n", "E3003"),
+            ("apply: (f: (Int) -> Int, x: Int) -> Int = f(\"s\")\n", "E3001"),
+            // 函数类型的值绑定右边不是函数
+            ("f: (Int) -> Int = 1\n", "E3001"),
+            // `(x)` 是类型位：x 未绑定（types.eko：`f: (x) -> Int = x + 1` 是错误）
+            ("f: (x) -> Int = x\n", "E3002"),
+            // 函数值不能比较相等（设计未定义）
+            ("f: (g: (Int) -> Int) -> Bool = g == g\n", "E4001"),
+            // 非纯函数箭头继续拒绝
+            ("f: (g: (Int) !-> Int) -> Int = 1\n", "E4001"),
+            ("f: ((Int) ?-> Int) -> Int = 1\n", "E4001"),
+        ];
+        for (src, code) in cases {
+            let diags = full_check(src);
+            assert!(
+                diags.iter().any(|d| d.code == code),
+                "{src}: 期望 {code}，得到 {diags:#?}"
+            );
+        }
+
+        // `f: (x) -> Int = x`：x 同时是未定义名字（E2002）与未知类型（E3002）
+        let diags = full_check("f: (x) -> Int = x\n");
+        assert!(
+            diags.iter().any(|d| d.code == "E2002") && diags.iter().any(|d| d.code == "E3002"),
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn function_type_value_binding_vs_function_declaration() {
+        // 无名参数 + 箭头 = 函数类型的值绑定；命名参数（或无参）= 函数声明。两者可以互相调用。
+        let src = "\
+f: (Int) -> Int = (x): x + 1
+g: (x: Int) -> Int = f(x)
+main: () -> Int = g(1) + f(1)
+";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:#?}", full_check(src));
+        // 绑定类型的函数值也可以作为 main 的返回（入口仍要求是函数声明，见 driver）
+        let src = "main: () -> (Int) -> Int = (x): x\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:#?}", full_check(src));
+    }
+
+    #[test]
     fn cascades_are_suppressed_after_an_error() {
         // 参数类型报错后，函数体里对它的运算不再重复报
         let diags = full_check("f: (x: Foo) -> Int = x + 1\n");
@@ -564,5 +709,12 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
         // 分支类型错误只报一次
         let diags = full_check("f: () -> Int = if True: 1 else: \"a\"\n");
         assert_eq!(diags.len(), 1);
+        // 函数与 Int 比较只报类型不同，不再级联“函数相等未支持”。
+        let diags = full_check("f: (g: (Int) -> Int) -> Bool = g == 1\n");
+        assert_eq!(
+            diags.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![codes::TYPE_MISMATCH],
+            "{diags:#?}"
+        );
     }
 }

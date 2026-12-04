@@ -225,6 +225,11 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// `(x, y): body`。参数类型不写，由期望的函数类型确定（M3a）。
+    Lambda {
+        params: Vec<LambdaParam>,
+        body: Block,
+    },
     If {
         cond: Box<Expr>,
         then: Block,
@@ -243,6 +248,13 @@ pub enum ExprKind {
 pub enum Var {
     Top(DefId),
     Local(LocalId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LambdaParam {
+    pub name: Ident,
+    /// 名称解析填入。
+    pub local: Option<LocalId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

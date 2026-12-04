@@ -1,13 +1,17 @@
 //! 栈式 VM。局部变量住在帧的底部（建立帧时全部初始化为 `()`），操作数压在它们上面；
-//! 调用不消耗 Rust 栈，递归深度只受 `MAX_CALL_DEPTH` 限制（MVP 没有尾调用优化，这是
-//! 编译器限制而不是语言承诺）。
+//! 调用不消耗 Rust 栈。尾调用（`TailCall` / `TailCallIndirect`）复用当前帧，真正的尾递归
+//! 不增长调用栈；非尾递归深度只受 `MAX_CALL_DEPTH` 限制（编译器限制，不是语言承诺）。
+//!
+//! 闭包是 `Value::Closure`（函数下标 + 捕获环境）；间接调用把捕获接在实参之后的槽位。
 //!
 //! 两种失败分开：`Runtime` 是类型正确的程序也可能碰到的（调用深度超限），渲染成普通诊断；
 //! `Internal` 是 VM 不变量被破坏，只可能来自编译器 bug。
 
+use std::rc::Rc;
+
 use crate::bytecode::{BytecodeProgram, Chunk, Instr};
 use crate::span::Span;
-use crate::value::Value;
+use crate::value::{Closure, Value};
 
 pub const MAX_CALL_DEPTH: usize = 100_000;
 
@@ -144,7 +148,7 @@ fn execute(
                 let callee = functions
                     .get(target as usize)
                     .ok_or_else(|| internal("函数索引越界", span))?;
-                if callee.params != argc {
+                if callee.params != argc || callee.captures != 0 {
                     return Err(internal(
                         format!(
                             "`{}` 需要 {} 个实参，得到 {argc}",
@@ -154,12 +158,7 @@ fn execute(
                     ));
                 }
                 if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(RunError::Runtime {
-                        message: format!(
-                            "调用深度超过 {MAX_CALL_DEPTH} 层：MVP 虚拟机没有尾调用优化，递归太深"
-                        ),
-                        span,
-                    });
+                    return Err(call_depth_error(span));
                 }
                 let base = stack
                     .len()
@@ -174,6 +173,77 @@ fn execute(
                     base,
                     memoize: false,
                 });
+            }
+            Instr::MakeClosure { target, n_captures } => {
+                if functions.get(target as usize).is_none() {
+                    return Err(internal("闭包函数索引越界", span));
+                }
+                let n = n_captures as usize;
+                if stack.len() < n {
+                    return Err(internal("闭包捕获值不足", span));
+                }
+                let captures = stack.split_off(stack.len() - n);
+                stack.push(Value::Closure(Rc::new(Closure {
+                    func: target as usize,
+                    captures,
+                })));
+            }
+            Instr::CallIndirect { argc } => {
+                let (closure, callee, args) = pop_closure_call(&mut stack, argc, functions, span)?;
+                if frames.len() >= MAX_CALL_DEPTH {
+                    return Err(call_depth_error(span));
+                }
+                let base = stack.len();
+                stack.extend(args);
+                stack.extend(closure.captures.iter().cloned());
+                for _ in (callee.params + callee.captures)..callee.n_locals {
+                    stack.push(Value::Unit);
+                }
+                frames.push(Frame {
+                    func: closure.func,
+                    pc: 0,
+                    base,
+                    memoize: false,
+                });
+            }
+            Instr::TailCall { target, argc } => {
+                let callee = functions
+                    .get(target as usize)
+                    .ok_or_else(|| internal("尾调用函数索引越界", span))?;
+                if callee.params != argc || callee.captures != 0 {
+                    return Err(internal(
+                        format!(
+                            "尾调用 `{}` 需要 {} 个实参，得到 {argc}",
+                            callee.name, callee.params
+                        ),
+                        span,
+                    ));
+                }
+                if frame.memoize {
+                    return Err(internal("值 thunk 里不应出现尾调用指令", span));
+                }
+                let args = pop_args(&mut stack, argc, span)?;
+                stack.truncate(frame.base);
+                stack.extend(args);
+                for _ in callee.params..callee.n_locals {
+                    stack.push(Value::Unit);
+                }
+                frame.func = target as usize;
+                frame.pc = 0;
+            }
+            Instr::TailCallIndirect { argc } => {
+                let (closure, callee, args) = pop_closure_call(&mut stack, argc, functions, span)?;
+                if frame.memoize {
+                    return Err(internal("值 thunk 里不应出现尾调用指令", span));
+                }
+                stack.truncate(frame.base);
+                stack.extend(args);
+                stack.extend(closure.captures.iter().cloned());
+                for _ in (callee.params + callee.captures)..callee.n_locals {
+                    stack.push(Value::Unit);
+                }
+                frame.func = closure.func;
+                frame.pc = 0;
             }
             Instr::CallValue { target } => {
                 let index = target as usize;
@@ -199,12 +269,7 @@ fn execute(
                     continue;
                 }
                 if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(RunError::Runtime {
-                        message: format!(
-                            "调用深度超过 {MAX_CALL_DEPTH} 层：MVP 虚拟机没有尾调用优化"
-                        ),
-                        span,
-                    });
+                    return Err(call_depth_error(span));
                 }
                 if let Some(counts) = eval_counts.as_deref_mut() {
                     counts[index] += 1;
@@ -245,6 +310,63 @@ fn execute(
     }
 }
 
+fn call_depth_error(span: Option<Span>) -> RunError {
+    RunError::Runtime {
+        message: format!(
+            "调用深度超过 {MAX_CALL_DEPTH} 层：非尾递归太深（尾调用不增长栈，不受此限制）"
+        ),
+        span,
+    }
+}
+
+/// 弹出栈顶 `argc` 个实参（保持顺序）。
+fn pop_args(stack: &mut Vec<Value>, argc: u32, span: Option<Span>) -> Result<Vec<Value>, RunError> {
+    let n = argc as usize;
+    if stack.len() < n {
+        return Err(internal("实参数量超过栈深", span));
+    }
+    Ok(stack.split_off(stack.len() - n))
+}
+
+/// 间接调用：栈布局是 [闭包, 实参…]。弹出并校验闭包与实参，返回闭包、它的 chunk 和实参。
+fn pop_closure_call<'a>(
+    stack: &mut Vec<Value>,
+    argc: u32,
+    functions: &'a [Chunk],
+    span: Option<Span>,
+) -> Result<(Rc<Closure>, &'a Chunk, Vec<Value>), RunError> {
+    let n = argc as usize;
+    if stack.len() < n + 1 {
+        return Err(internal("间接调用缺少闭包值或实参", span));
+    }
+    let args = stack.split_off(stack.len() - n);
+    let value = stack
+        .pop()
+        .ok_or_else(|| internal("间接调用缺少闭包值", span))?;
+    let Value::Closure(closure) = value else {
+        return Err(internal(
+            format!("间接调用需要函数值，得到 {value:?}"),
+            span,
+        ));
+    };
+    let callee = functions
+        .get(closure.func)
+        .ok_or_else(|| internal("闭包函数索引越界", span))?;
+    if callee.params as usize != n {
+        return Err(internal(
+            format!(
+                "闭包 `{}` 需要 {} 个实参，得到 {n}",
+                callee.name, callee.params
+            ),
+            span,
+        ));
+    }
+    if callee.captures as usize != closure.captures.len() {
+        return Err(internal("闭包捕获数量与函数不匹配", span));
+    }
+    Ok((closure, callee, args))
+}
+
 /// 类型检查保证过的运算；类型不对只可能是编译器 bug。
 fn binary(op: Instr, lhs: Value, rhs: Value) -> Result<Value, String> {
     use Instr::*;
@@ -253,6 +375,10 @@ fn binary(op: Instr, lhs: Value, rhs: Value) -> Result<Value, String> {
         (Add, Int(a), Int(b)) => Int(a + b),
         (Sub, Int(a), Int(b)) => Int(a - b),
         (Mul, Int(a), Int(b)) => Int(a * b),
+        // 函数相等设计未定义：类型检查拒绝（E4001），走到这里只能是编译器 bug。
+        (Eq | Ne, Closure(_), _) | (Eq | Ne, _, Closure(_)) => {
+            return Err("函数值不能比较相等".to_string())
+        }
         (Eq, a, b) => Bool(a == b),
         (Ne, a, b) => Bool(a != b),
         (Lt, Int(a), Int(b)) => Bool(a < b),
@@ -375,7 +501,8 @@ main: () -> Bool =
 
     #[test]
     fn call_depth_limit_is_a_runtime_error_not_internal() {
-        let src = "spin: (n: Int) -> Int = spin(n + 1)\nmain: () -> Int = spin(0)\n";
+        // 非尾递归（结果还要加 1）才受深度限制；尾递归自旋见 tco 测试。
+        let src = "spin: (n: Int) -> Int = 1 + spin(n + 1)\nmain: () -> Int = spin(0)\n";
         let (bytecode, entry) = driver::compile_source(src).unwrap();
         match run(&bytecode, entry) {
             Err(RunError::Runtime { message, span }) => {
@@ -384,10 +511,75 @@ main: () -> Bool =
             }
             other => panic!("expected runtime error, got {other:?}"),
         }
-        // 上限之内正常返回（不冒充 TCO：这里只是深度 50001 < 100000）
-        let src = "count: (n: Int, acc: Int) -> Int = if n == 0: acc else: count(n - 1, acc + 1)\nmain: () -> Int = count(50000, 0)\n";
+    }
+
+    #[test]
+    fn function_values_and_closures_end_to_end() {
+        // 任务书要求的用例：lambda 传给高阶函数
+        let src = "apply: (f: (Int) -> Int, x: Int) -> Int = f(x)\nmain: () -> Int = apply((n): n * 2, 21)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+        // 顶层函数作为值
+        let src = "apply: (f: (Int) -> Int, x: Int) -> Int = f(x)\ndouble: (x: Int) -> Int = x * 2\nmain: () -> Int = apply(double, 21)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+        // 函数类型值绑定（无名参数注解 + lambda），并被调用
+        let src = "square: (Int) -> Int = (x): x * x\nmain: () -> Int = square(9)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(81));
+        // 局部不可变绑定持有函数值
+        let src = "make_adder: (n: Int) -> (Int) -> Int = (x): x + n\nmain: () -> Int =\n    add2: (Int) -> Int = make_adder(2)\n    add2(40)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+    }
+
+    #[test]
+    fn closures_capture_immutably_and_lexically() {
+        // 捕获外层参数与局部绑定（多个捕获）
+        let src = "f: (a: Int) -> (Int) -> Int =\n    b: Int = a * 10\n    (x): a + b + x\nmain: () -> Int = f(1)(2)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(13));
+        // 返回闭包、嵌套闭包：每层捕获自己的与外层传下来的
+        let src = "curry_add: (n: Int) -> (Int) -> (Int) -> Int =\n    (a): (b): n + a + b\nmain: () -> Int = curry_add(1)(2)(3)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(6));
+        // 两个闭包捕获同一不可变值，互不影响
+        let src = "main: () -> Int =\n    n: Int = 5\n    f: (Int) -> Int = (x): x + n\n    g: (Int) -> Int = (x): x * n\n    f(1) + g(1)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(11));
+        // 词法作用域：闭包看到的是定义点的绑定
+        let src = "apply_twice: (f: (Int) -> Int, x: Int) -> Int = f(f(x))\nmain: () -> Int =\n    n: Int = 3\n    apply_twice((x): x + n, 0)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(6));
+        // if 分支返回闭包；块体 lambda
+        let src = "choose: (b: Bool) -> (Int) -> Int =\n    if b: (x): x + 1 else: (x): x * 2\nmain: () -> Int =\n    h: (Int) -> Int =\n        (x):\n            y: Int = x * 10\n            y + 1\n    choose(True)(h(4))\n";
+        // h(4) = 41，choose(True) 是 (x): x + 1 → 42
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+    }
+
+    #[test]
+    fn closures_are_immutable_values() {
+        // 闭包是值：可以传递、存储、多次调用，捕获不会被调用修改
+        let src = "counter: (f: (Int) -> Int) -> Int = f(1) + f(2) + f(3)\nmain: () -> Int =\n    n: Int = 10\n    counter((x): x + n)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(36));
+        // main 返回闭包：开发期工具打印占位（不是语言语义）
+        assert_eq!(
+            driver::run_source("main: () -> (Int) -> Int = (x): x\n")
+                .unwrap()
+                .to_string(),
+            "<closure>"
+        );
+    }
+
+    #[test]
+    fn tail_calls_reuse_the_frame() {
+        // 真正的 TCO：一百万层尾递归不增长调用栈（远低于 MAX_CALL_DEPTH 也远超它）。
+        let src = "count_down: (n: Int, acc: Int) -> Int = if n == 0: acc else: count_down(n - 1, acc + 1)\nmain: () -> Int = count_down(1000000, 0)\n";
         let (bytecode, entry) = driver::compile_source(src).unwrap();
-        assert_eq!(run(&bytecode, entry).unwrap(), int(50000));
+        assert_eq!(run(&bytecode, entry).unwrap(), int(1000000));
+
+        // 间接尾调用：通过函数值互相递归，直接 / 间接两种尾调用交替也不增长栈。
+        let src = "tail_apply: (f: (Int) -> Int, x: Int) -> Int = f(x)\ncount: (n: Int) -> Int = if n == 0: 0 else: tail_apply(count, n - 1)\nmain: () -> Int = count(100000)\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        assert_eq!(run(&bytecode, entry).unwrap(), int(0));
+
+        // 闭包尾调用函数值：loop2 的尾位置是 count_via（直接），count_via 的尾位置是
+        // 闭包值 f（间接），两种尾调用交替也不增长栈。
+        let src = "count_via: (f: (Int) -> Int, n: Int) -> Int = if n == 0: 0 else: f(n - 1)\nloop2: (n: Int) -> Int = count_via(loop2, n)\nmain: () -> Int = loop2(100000)\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        assert_eq!(run(&bytecode, entry).unwrap(), int(0));
     }
 
     #[test]
@@ -396,6 +588,7 @@ main: () -> Bool =
             functions: vec![Chunk {
                 name: "t".into(),
                 params: 0,
+                captures: 0,
                 n_locals: 0,
                 code,
                 spans: Vec::new(),
@@ -426,5 +619,50 @@ main: () -> Bool =
         // 即使 resolver 漏掉了值环，VM 也不能递归到栈上限。
         let cyclic = chunk(vec![Instr::CallValue { target: 0 }, Instr::Return], vec![]);
         assert!(matches!(run(&cyclic, 0), Err(RunError::Internal { .. })));
+        // 函数值相等：类型检查应已拒绝，VM 不偷偷按指针比较
+        let closure_eq = chunk(
+            vec![
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0,
+                },
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0,
+                },
+                Instr::Eq,
+                Instr::Return,
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            run(&closure_eq, 0),
+            Err(RunError::Internal { .. })
+        ));
+        // 间接调用非闭包值
+        let bad_indirect = chunk(
+            vec![
+                Instr::Const(0),
+                Instr::CallIndirect { argc: 0 },
+                Instr::Return,
+            ],
+            vec![Value::Unit],
+        );
+        assert!(matches!(
+            run(&bad_indirect, 0),
+            Err(RunError::Internal { .. })
+        ));
+        // memoize 帧里出现尾调用指令：lower 不应生成
+        let mut program = chunk(vec![Instr::CallValue { target: 1 }, Instr::Return], vec![]);
+        program.functions.push(Chunk {
+            name: "thunk".into(),
+            params: 0,
+            captures: 0,
+            n_locals: 0,
+            code: vec![Instr::TailCall { target: 0, argc: 0 }, Instr::Return],
+            spans: Vec::new(),
+            constants: Vec::new(),
+        });
+        assert!(matches!(run(&program, 0), Err(RunError::Internal { .. })));
     }
 }

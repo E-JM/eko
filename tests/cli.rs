@@ -44,8 +44,20 @@ fn run_big_int_example() {
 }
 
 #[test]
+fn run_functions_example_exercises_closures_and_tco() {
+    let out = eko(&["run", "examples/functions.eko"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "1000000\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
 fn check_accepts_examples_silently() {
-    for file in ["examples/mvp.eko", "examples/bignum.eko"] {
+    for file in [
+        "examples/mvp.eko",
+        "examples/bignum.eko",
+        "examples/functions.eko",
+    ] {
         let out = eko(&["check", file]);
         assert_eq!(out.status.code(), Some(0), "{file}: {}", stderr(&out));
         assert_eq!(stdout(&out), "");
@@ -115,6 +127,34 @@ fn run_without_main_or_with_params_is_an_error() {
 }
 
 #[test]
+fn lambda_without_expected_type_is_a_clear_diagnostic() {
+    let path = write_temp(
+        "bare-lambda",
+        b"main: () -> Int = if True: (x): x else: 1\n",
+    );
+    let out = eko(&["check", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("error[E3006]"), "{err}");
+    assert!(err.contains("help"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn closure_equality_is_rejected_not_compared_by_pointer() {
+    let path = write_temp(
+        "closure-eq",
+        b"f: (g: (Int) -> Int) -> Bool = g == g\nmain: () -> Int = 1\n",
+    );
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("error[E4001]"), "{err}");
+    assert!(err.contains("相等"), "{err}");
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
 fn unsupported_features_are_reported_not_reinterpreted() {
     let path = write_temp(
         "div",
@@ -149,9 +189,10 @@ fn indirect_top_level_value_cycle_is_a_compile_time_error() {
 
 #[test]
 fn runtime_stack_overflow_is_a_clean_error() {
+    // 非尾递归才受深度限制；`spin(n + 1)` 这种尾递归已被 TCO 复用帧，不会触发。
     let path = write_temp(
         "spin",
-        b"spin: (n: Int) -> Int = spin(n + 1)\nmain: () -> Int = spin(0)\n",
+        b"spin: (n: Int) -> Int = 1 + spin(n + 1)\nmain: () -> Int = spin(0)\n",
     );
     let out = eko(&["run", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
@@ -199,6 +240,7 @@ fn crlf_diagnostics_are_user_errors_not_internal_panics() {
 #[test]
 fn excessive_source_nesting_is_rejected_without_process_abort() {
     let deep_unary = format!("main: () -> Int = {}1\n", "-".repeat(10_000));
+    let deep_lambda = format!("main: () -> Int = {}1\n", "(x): ".repeat(10_000));
     let long_binary = format!("main: () -> Int = {}\n", vec!["1"; 10_000].join(" + "));
     let mut deep_bindings = "main: () -> Int =\n".to_string();
     for i in 0..3_000 {
@@ -217,6 +259,7 @@ fn excessive_source_nesting_is_rejected_without_process_abort() {
 
     for (name, source) in [
         ("deep-unary", deep_unary),
+        ("deep-lambda", deep_lambda),
         ("long-binary", long_binary),
         ("deep-bindings", deep_bindings),
         ("deep-interpolation", deep_interpolation),

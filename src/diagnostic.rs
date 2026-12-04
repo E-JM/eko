@@ -31,6 +31,7 @@ pub mod codes {
     pub const ARITY: &str = "E3003";
     pub const NOT_CALLABLE: &str = "E3004";
     pub const BRANCH_MISMATCH: &str = "E3005";
+    pub const LAMBDA_NO_TYPE: &str = "E3006";
     // 支持范围
     pub const UNSUPPORTED: &str = "E4001";
     // 运行时 / 内部

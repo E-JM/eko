@@ -28,15 +28,16 @@ eko 的语言设计草案。十一个 `.eko` 文件是十一个模块（文件 =
 - `NOTES.md` 记录未决项与提案，已决定的写回 `.eko`。引它用节标题（「推迟清单」「String 表示」），不用节号——节号随插入漂移。
 - 量纲的门槛：领域库（物理、货币、trip.eko）公开函数的参数类型写全，调用方照抄就能过，返回类型可省；只有 stdlib 和通用库写量纲变量 `u`（units.eko 用户泛型节）。不用量纲的代码不碰 `<>`——`Float` 就是 `Float<1>`。
 
-## 编译器（MVP，M0–M2）
+## 编译器（MVP，M0–M3a）
 
-`src/` 是 Rust 写的编译器，目前只接受一个小子集：`Int`（任意精度）、`Bool`、`String`、`()`，顶层不可变绑定，参数名、类型、`->` 与返回类型写全的函数，递归与调用，`+ - *`、比较、`&&`/`||`，带 `else` 的 `if` 表达式。范围、布局规则与明确的排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
+`src/` 是 Rust 写的编译器，目前只接受一个小子集：`Int`（任意精度）、`Bool`、`String`、`()` 与纯函数类型，顶层不可变绑定，参数名、类型、`->` 与返回类型写全的函数，递归与调用，`+ - *`、比较、`&&`/`||`，带 `else` 的 `if` 表达式；M3a 加入函数值、lambda `(x): body`、只读词法闭包与真尾调用优化。范围、布局规则与明确的排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
 
 ```bash
 cargo build
-cargo run -- check examples/mvp.eko      # 只检查，不执行
-cargo run -- run examples/mvp.eko        # double(21) → 42
-cargo test                               # 单元测试 + 端到端 CLI 测试
+cargo run -- check examples/mvp.eko       # 只检查，不执行
+cargo run -- run examples/mvp.eko         # double(21) → 42
+cargo run -- run examples/functions.eko   # 函数值 / 闭包 / TCO → 1000000
+cargo test                                # 单元测试 + 端到端 CLI 测试
 cargo fmt --check && cargo clippy -- -D warnings
 ```
 
