@@ -32,6 +32,10 @@ pub enum Instr {
         target: u32,
         argc: u32,
     },
+    /// 求值顶层值 thunk；一次 VM 执行中每个值只求值一次，后续引用读取缓存。
+    CallValue {
+        target: u32,
+    },
     /// 弹出返回值，结束当前帧。
     Return,
 }
@@ -55,6 +59,7 @@ impl fmt::Display for Instr {
             Instr::Jump(t) => write!(f, "jump {t}"),
             Instr::JumpIfFalse(t) => write!(f, "jump_if_false {t}"),
             Instr::Call { target, argc } => write!(f, "call fn{target} argc={argc}"),
+            Instr::CallValue { target } => write!(f, "call_value fn{target}"),
             Instr::Return => f.write_str("return"),
         }
     }
@@ -92,5 +97,6 @@ mod tests {
             "call fn7 argc=2"
         );
         assert_eq!(Instr::JumpIfFalse(12).to_string(), "jump_if_false 12");
+        assert_eq!(Instr::CallValue { target: 7 }.to_string(), "call_value fn7");
     }
 }

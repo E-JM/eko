@@ -133,6 +133,21 @@ fn unsupported_features_are_reported_not_reinterpreted() {
 }
 
 #[test]
+fn indirect_top_level_value_cycle_is_a_compile_time_error() {
+    let path = write_temp(
+        "value-cycle",
+        b"a: Int = f()\nf: () -> Int = a\nmain: () -> Int = a\n",
+    );
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("error[E2003]"), "{err}");
+    assert!(err.contains("a → f → a"), "{err}");
+    assert!(!err.contains("E5001"), "{err}");
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
 fn runtime_stack_overflow_is_a_clean_error() {
     let path = write_temp(
         "spin",

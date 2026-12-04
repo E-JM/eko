@@ -1,8 +1,8 @@
 //! 已检查的 AST → 字节码。只有在没有任何错误诊断时才会运行；这里若遇到不该出现的节点，
 //! 记一条 `Level::Internal` 诊断（编译器 bug），不 panic。
 //!
-//! 顶层值绑定编译成零参数的 thunk：引用处发 `Call`。`->` 函数是纯的，重复求值结果相同，
-//! MVP 不做记忆化（语义正确优先于性能）。
+//! 顶层值绑定编译成零参数的 thunk：引用处发 `CallValue`。VM 在一次执行中缓存结果，
+//! 避免共享的纯值依赖被指数级重复求值。
 
 use std::rc::Rc;
 
@@ -211,9 +211,8 @@ impl<'a> FuncBuilder<'a> {
             ExprKind::Var(Var::Top(def)) => {
                 if matches!(self.decls[def.0].kind, DeclKind::Binding(_)) {
                     self.emit(
-                        Instr::Call {
+                        Instr::CallValue {
                             target: def.0 as u32,
-                            argc: 0,
                         },
                         e.span,
                     );
@@ -379,6 +378,13 @@ mod tests {
             ]
         );
         assert_eq!(f.constants, vec![Value::Bool(false), Value::Bool(true)]);
+    }
+
+    #[test]
+    fn top_level_value_references_use_the_memoized_instruction() {
+        let bc = lower_ok("x: Int = 1\nf: () -> Int = x + x\n");
+        assert_eq!(bc.functions[1].code[0], Instr::CallValue { target: 0 });
+        assert_eq!(bc.functions[1].code[1], Instr::CallValue { target: 0 });
     }
 
     #[test]

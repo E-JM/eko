@@ -28,19 +28,45 @@ struct Frame {
     func: usize,
     pc: usize,
     base: usize,
+    /// 此帧返回时是否写入顶层值缓存。
+    memoize: bool,
 }
 
-/// 从 `entry` 开始执行，返回它的返回值。
+#[derive(Clone)]
+enum TopValueState {
+    Unevaluated,
+    Evaluating,
+    Evaluated(Value),
+}
+
+/// 从 `entry` 开始执行，返回它的返回值。每次执行都有独立的顶层值缓存。
 pub fn run(program: &BytecodeProgram, entry: u32) -> Result<Value, RunError> {
+    execute(program, entry, None)
+}
+
+#[cfg(test)]
+fn run_counting(program: &BytecodeProgram, entry: u32) -> (Result<Value, RunError>, Vec<usize>) {
+    let mut counts = vec![0; program.functions.len()];
+    let result = execute(program, entry, Some(&mut counts));
+    (result, counts)
+}
+
+fn execute(
+    program: &BytecodeProgram,
+    entry: u32,
+    mut eval_counts: Option<&mut [usize]>,
+) -> Result<Value, RunError> {
     let functions = &program.functions;
     let chunk = functions
         .get(entry as usize)
         .ok_or_else(|| internal("入口函数索引越界", None))?;
     let mut stack: Vec<Value> = vec![Value::Unit; chunk.n_locals as usize];
+    let mut top_values = vec![TopValueState::Unevaluated; functions.len()];
     let mut frames = vec![Frame {
         func: entry as usize,
         pc: 0,
         base: 0,
+        memoize: false,
     }];
 
     loop {
@@ -146,6 +172,53 @@ pub fn run(program: &BytecodeProgram, entry: u32) -> Result<Value, RunError> {
                     func: target as usize,
                     pc: 0,
                     base,
+                    memoize: false,
+                });
+            }
+            Instr::CallValue { target } => {
+                let index = target as usize;
+                let callee = functions
+                    .get(index)
+                    .ok_or_else(|| internal("顶层值函数索引越界", span))?;
+                if callee.params != 0 {
+                    return Err(internal("顶层值 thunk 不能有参数", span));
+                }
+                let cached = match top_values.get(index) {
+                    Some(TopValueState::Evaluated(value)) => Some(value.clone()),
+                    Some(TopValueState::Evaluating) => {
+                        return Err(internal(
+                            "顶层值缓存出现求值环：resolver 应在代码生成前拒绝它",
+                            span,
+                        ));
+                    }
+                    Some(TopValueState::Unevaluated) => None,
+                    None => return Err(internal("顶层值缓存索引越界", span)),
+                };
+                if let Some(value) = cached {
+                    stack.push(value);
+                    continue;
+                }
+                if frames.len() >= MAX_CALL_DEPTH {
+                    return Err(RunError::Runtime {
+                        message: format!(
+                            "调用深度超过 {MAX_CALL_DEPTH} 层：MVP 虚拟机没有尾调用优化"
+                        ),
+                        span,
+                    });
+                }
+                if let Some(counts) = eval_counts.as_deref_mut() {
+                    counts[index] += 1;
+                }
+                top_values[index] = TopValueState::Evaluating;
+                let base = stack.len();
+                for _ in 0..callee.n_locals {
+                    stack.push(Value::Unit);
+                }
+                frames.push(Frame {
+                    func: index,
+                    pc: 0,
+                    base,
+                    memoize: true,
                 });
             }
             Instr::Return => {
@@ -153,6 +226,15 @@ pub fn run(program: &BytecodeProgram, entry: u32) -> Result<Value, RunError> {
                 let frame = frames
                     .pop()
                     .ok_or_else(|| internal("返回时没有调用帧", None))?;
+                if frame.memoize {
+                    let slot = top_values
+                        .get_mut(frame.func)
+                        .ok_or_else(|| internal("返回时顶层值缓存索引越界", span))?;
+                    if !matches!(&*slot, TopValueState::Evaluating) {
+                        return Err(internal("顶层值返回时缓存不在求值状态", span));
+                    }
+                    *slot = TopValueState::Evaluated(value.clone());
+                }
                 if frames.is_empty() {
                     return Ok(value);
                 }
@@ -270,6 +352,28 @@ main: () -> Bool =
     }
 
     #[test]
+    fn top_level_values_are_evaluated_once_per_run() {
+        // 若每次引用都重新调用 thunk，这个程序会进行 2^40 次求值；缓存后每条链只跑一次。
+        let mut src = "a0: Int = 1\n".to_string();
+        for i in 1..=40 {
+            src.push_str(&format!("a{i}: Int = a{} + a{}\n", i - 1, i - 1));
+        }
+        src.push_str("main: () -> Int = a40\n");
+        let (bytecode, entry) = driver::compile_source(&src).unwrap();
+        let (result, counts) = run_counting(&bytecode, entry);
+        assert_eq!(
+            result.unwrap(),
+            Value::Int(BigInt::from(1u8) << 40),
+            "缓存不能改变顶层值"
+        );
+        assert!(
+            counts.iter().take(41).all(|count| *count == 1),
+            "每个顶层值恰好求值一次：{counts:?}"
+        );
+        assert_eq!(counts[41], 0, "main 是普通函数，不是值 thunk");
+    }
+
+    #[test]
     fn call_depth_limit_is_a_runtime_error_not_internal() {
         let src = "spin: (n: Int) -> Int = spin(n + 1)\nmain: () -> Int = spin(0)\n";
         let (bytecode, entry) = driver::compile_source(src).unwrap();
@@ -319,5 +423,8 @@ main: () -> Bool =
             run(&chunk(vec![Instr::Return], vec![]), 7),
             Err(RunError::Internal { .. })
         ));
+        // 即使 resolver 漏掉了值环，VM 也不能递归到栈上限。
+        let cyclic = chunk(vec![Instr::CallValue { target: 0 }, Instr::Return], vec![]);
+        assert!(matches!(run(&cyclic, 0), Err(RunError::Internal { .. })));
     }
 }

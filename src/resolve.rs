@@ -3,6 +3,7 @@
 //!
 //! - 函数可以前向引用（递归、互相调用都合法，json.eko 有先例）；
 //! - 顶层**值**不能前向引用（含函数体里引用后面的值）：NOTES.md 未决，先不开放；
+//! - 顶层值经函数形成的间接求值环也拒绝，并显示依赖路径；普通函数递归不受影响；
 //! - 同一函数内不允许重复定义（参数、局部绑定，含嵌套块）——这是 MVP 编译器限制，
 //!   设计里还没有局部遮蔽规则，见 spec/mvp.md。
 
@@ -94,6 +95,10 @@ pub fn resolve(program: &mut Program) -> Resolution {
             DeclKind::Error => {}
         }
     }
+    // 直接前向引用已经报错时先不追加依赖环，避免同一个根因级联出多条诊断。
+    if res.diagnostics.is_empty() {
+        res.reject_value_cycles(program);
+    }
     res
 }
 
@@ -105,7 +110,130 @@ fn lookup_local(scopes: &Scopes, name: &str) -> Option<LocalId> {
         .copied()
 }
 
+fn block_top_refs(block: &Block, out: &mut Vec<DefId>) {
+    for item in &block.items {
+        match item {
+            BlockItem::Let(l) => expr_top_refs(&l.init, out),
+            BlockItem::Expr(e) => expr_top_refs(e, out),
+        }
+    }
+}
+
+fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
+    match &expr.kind {
+        ExprKind::Var(Var::Top(def)) => out.push(*def),
+        ExprKind::Lit(Lit::Str(parts)) => {
+            for part in parts {
+                if let StrPart::Interp(inner) = part {
+                    expr_top_refs(inner, out);
+                }
+            }
+        }
+        ExprKind::Unary { operand, .. } => expr_top_refs(operand, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_top_refs(lhs, out);
+            expr_top_refs(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            expr_top_refs(callee, out);
+            for arg in args {
+                expr_top_refs(arg, out);
+            }
+        }
+        ExprKind::If { cond, then, else_ } => {
+            expr_top_refs(cond, out);
+            block_top_refs(then, out);
+            if let Some(block) = else_ {
+                block_top_refs(block, out);
+            }
+        }
+        ExprKind::Block(block) => block_top_refs(block, out),
+        ExprKind::Member { obj, .. } => expr_top_refs(obj, out),
+        ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Local(_)) | ExprKind::Error => {}
+    }
+}
+
+/// 迭代 DFS 寻找 `start → … → start`。只从值绑定调用；函数自己的递归不会进入这里。
+fn value_cycle(start: DefId, graph: &[Vec<DefId>]) -> Option<Vec<DefId>> {
+    let mut seen = vec![false; graph.len()];
+    let mut parents = vec![None; graph.len()];
+    let mut stack = Vec::new();
+    seen[start.0] = true;
+    for &dep in graph[start.0].iter().rev() {
+        if dep == start {
+            return Some(vec![start, start]);
+        }
+        if !seen[dep.0] {
+            seen[dep.0] = true;
+            parents[dep.0] = Some(start);
+            stack.push(dep);
+        }
+    }
+
+    while let Some(node) = stack.pop() {
+        for &dep in graph[node.0].iter().rev() {
+            if dep == start {
+                let mut path = vec![node];
+                let mut current = node;
+                while current != start {
+                    current = parents[current.0]?;
+                    path.push(current);
+                }
+                path.reverse();
+                path.push(start);
+                return Some(path);
+            }
+            if !seen[dep.0] {
+                seen[dep.0] = true;
+                parents[dep.0] = Some(node);
+                stack.push(dep);
+            }
+        }
+    }
+    None
+}
+
 impl Resolution {
+    /// 顶层值可以经函数间接依赖自己：`a = f()`、`f() = a`。纯函数自身的递归合法，
+    /// 但含值绑定的求值环没有有限的初始值，必须在进入代码生成前拒绝。
+    fn reject_value_cycles(&mut self, program: &Program) {
+        let dependencies: Vec<Vec<DefId>> = program
+            .decls
+            .iter()
+            .map(|decl| {
+                let mut deps = Vec::new();
+                match &decl.kind {
+                    DeclKind::Func(f) => block_top_refs(&f.body, &mut deps),
+                    DeclKind::Binding(b) => block_top_refs(&b.init, &mut deps),
+                    DeclKind::Error => {}
+                }
+                deps
+            })
+            .collect();
+
+        for (index, decl) in program.decls.iter().enumerate() {
+            if !matches!(decl.kind, DeclKind::Binding(_)) {
+                continue;
+            }
+            let start = DefId(index);
+            if let Some(cycle) = value_cycle(start, &dependencies) {
+                let path = cycle
+                    .iter()
+                    .map(|def| program.decls[def.0].name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                self.diagnostics.push(Diagnostic::error(
+                    codes::FORWARD_REF,
+                    decl.name.span,
+                    format!(
+                        "顶层值 `{}` 的求值依赖自身：{path}（顶层值不能有循环依赖）",
+                        decl.name.name
+                    ),
+                ));
+            }
+        }
+    }
+
     fn declare_local(&mut self, name: &Ident, kind: LocalKind) -> LocalId {
         let id = LocalId(self.locals.len());
         self.locals.push(LocalDecl {
@@ -414,6 +542,23 @@ mod tests {
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         // 局部名字遮蔽顶层函数是允许的（局部优先）
         let (_, r) = resolved("g: () -> Int = 1\nf: () -> Int =\n    g: Int = 2\n    g\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+    }
+
+    #[test]
+    fn indirect_top_level_value_cycles_are_rejected() {
+        let (_, r) = resolved("a: Int = f()\nf: () -> Int = a\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::FORWARD_REF);
+        assert!(r.diagnostics[0].message.contains("a → f → a"));
+
+        let (_, r) = resolved("a: Int = f()\nf: () -> Int = g()\ng: () -> Int = a\n");
+        assert!(r.diagnostics[0].message.contains("a → f → g → a"));
+
+        // 不含值绑定的函数递归不是初始化环，仍由正常运行时语义处理。
+        let (_, r) = resolved("f: () -> Int = g()\ng: () -> Int = f()\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let (_, r) = resolved("a: Int = 1\nf: () -> Int = a + a\n");
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
     }
 
