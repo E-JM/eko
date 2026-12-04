@@ -1,0 +1,133 @@
+// types.eko — 类型细则：参数位、签名省略、newtype 与上行图、协变、UFCS
+// tour.eko 讲有什么，这里讲底下的规则：一张上行图，一个约束机制，UFCS 与协变都查它
+// 结构：参数位 -> 签名省略 -> newtype -> 上行图与协变 -> UFCS -> 检查器会说 -> 入口 -> 测试
+// 错误 ADT 与 <- 跨错误类型见 errors.eko
+
+// ---- 参数位
+// 签名里类型必填、名字可选：(x: Int) 与 (Int) 等价；裸标识符按类型解析，(a) 的 a 是类型变量
+// 参数名只是文档，不参与类型相等：(x: Int) -> Int ≡ (Int) -> Int
+// 泛型在 type 头声明：OpDef: type a b = ...，使用点写 OpDef Expr Expr
+apply_to: (f: (Int) -> Int, x: Int) -> Int = f(x)       // 回调参数位可只写类型
+// 签名的 (x) 与 lambda 的 (x): 不混：lambda 必须以 ( 起，签名在类型位、lambda 在表达式位
+//   f: (x) -> Int = x + 1        错误：右边不是 lambda，x 未绑定
+//   f: (x) -> Int = (i): i + 1   参数名 i 由 lambda 引入；签名里的 x 仍是类型变量
+
+// ---- 签名省略
+// 返回类型可省；箭头可省 ⇔ 参数表含 : 且是 ->。效应符号不能单独出现，非纯函数写全箭头
+// () 和 (Int) 必须写箭头，括号不能去，unit 是 ()
+double: (x: Int) = x * 2                                // 纯，返回推断为 Int
+shout: (o: Out, s: String) !-> () = o.println("{s}!")   // 非纯：箭头和返回类型都写全
+
+// ---- newtype + 隐式上行：Name: type = T，无 |
+// Name v 是编译期牌子，运行时就是 v。Name <: T：进 T 位可直接用，出 T 位要重新打牌子；反向必须过构造器
+// 字面量是 T 的值，不过牌子：m: Meters = 3 错，写 Meters 3。量纲字面量是另一条：m: Float<Meters> = 3.0 过（units.eko 字面量节）
+// 应用吃一个原子（同 tour.eko 和类型）：单个字面量或名字免括号（Meters 3、Meters n）；带运算才括（Meters (0 - 3)），运算归外层
+// 相等看载荷，但要能上行到同一类型：Meters 3 == 3 可以（Meters <: Int），Meters 3 == Feet 3 错误（互不上行）
+// 牌子不做量纲代数：Meters (v * t * t) 照样过；要编译器验算 v * t，见 units.eko
+// with 保牌子；函数类型同理
+Meters: type = Int
+Feet: type = Int
+m: Meters = Meters (0 - 3)
+m_total: (ms: [Meters]) -> Meters = ms.fold(Meters 0, (acc, m): Meters (acc + m))
+
+// with 保牌子：结果仍是 Pt，不用再写 Pt (...)
+Pt: type = {x: Int, y: Int}
+shift: (p: Pt, dx: Int) -> Pt = p.with(x: p.x + dx)
+
+// 牌子打在 lambda 上；上行后直接调用
+Op: type = (Int, Int) -> Int
+add_op: Op = Op (a, b): a + b
+apply_op: (op: Op, a: Int, b: Int) -> Int = op(a, b)
+
+// ---- 上行图与协变
+// 一张图：节点是类型，边两种——newtype 的表示边（Meters → Int，恰一条）、和类型的裸变体边（IntErr → ParseErr → AppErr，可多条；errors.eko）
+// <: 是自反传递闭包；构造器标签全程序唯一（按限定名分配），上行在运行时是恒等
+// 查图的四处：<- 跨错误类型（errors.eko）、协变（本节）、UFCS 第 2 级、类型变量的约束（本节末）
+//
+// 协变：Meters <: Int ⇒ [Meters] <: [Int]；Pt <: {x: Int, y: Int} ⇒ [Pt] 进 [{x: Int, y: Int}]
+//   表示边的终点是 RHS 原样：Balance: type = Int<Cents> 的边指向 Int<Cents> 不是 Int，[Balance] 进 [Int<Cents>] 不进 [Int]（units.eko）
+//   靠两条已有事实：数据不可变（++ with 都产新值，没有写穿父类视图）、牌子编译期擦掉（出 T 位重新打牌子推广到元素）
+//   内建 [a] #{a} #{k: v} (a, b) Option a Result a e 参数全协变；箭头参数逆变、返回协变（效应已是子类型）
+//   用户 type a 按声明体推断方差：字段位协变，函数字段参数位逆变，两处都有不变，嵌套组合，按导入顺序一遍算完
+//     Cb: type a = {f: (a) -> Int} 逆变：Cb AppErr <: Cb ParseErr（能处理多的当处理少的用），反过来 f(Timeout) 漏匹配
+//   不透明类型不变（声明体看不见）：Join Meters 不是 Join Int（thread.eko），要混先 join 再装
+//
+// 上行只在检查位放宽，推断位照 HM。检查位：注解绑定、实参对参数、体对声明返回、case 分支、with 字段值、构造器实参、if/守卫对 Bool、== 两边任一方向
+// 实例化三步：期望类型能定的先定；其余实参从左到右、非 lambda 先；lambda 最后
+//   ys: [Int] = xs ++ [2] 过（由 [Int] 定 a := Int，xs: [Meters] 查 [Int]）；裸写 xs ++ [2] 错（a := Meters）——注解赢
+//   ps.map(norm)：由 ps 定 a := Point，norm 按 (Point) -> b 查（参数逆变）；不会先看 norm 把 a 定成 {x, y}
+// var 钉在声明：var xs := [Meters 1] 是 [Meters]，xs ++ [2] 装不回去；要混就 var xs: [Int]
+// 混合字面量报错要注解：[Meters 1, 2] 报"元素类型 Meters、Int 不同，注解列表类型"；xs: [Int] = [Meters 1, 2] 过
+// == 两边要有一边能上行到另一边：[Meters 3] == [3] 过，[Meters 3] == [Feet 3] 错
+//
+// 类型变量的约束：类型变量在检查位遇到具体类型，就记一条边——a 对 Int 记 a <: Int，Int 对 a 记 Int <: a
+//   推断得来、实例化时查、定义处报明显的矛盾（a 同时要 <: Int 和 <: Float）；运行时恒等，不要字典、不要单态化
+//   边的来源：<-（来源类型唯一）、具体类型的兄弟操作数（acc + x）、显式头（Int.abs(x)）、调具体函数（norm(p)）、方法 owner（self 位写裸类型变量的，UFCS 节）
+//   推不出的只有"两边都是 a 的运算"（x > m）：体里落一次具体头、运算当参数、或写固定签名靠协变
+// 写库的指引：要保 a 就让体里落一次具体头，否则写固定签名靠协变；协变真正的领地是泛型到不了的地方——记录字段、var 注解、固定签名
+x_sum: (ps: [{x: Int, y: Int}]) -> Int = ps.fold(0, (acc, p): acc + p.x)        // 固定签名 + 协变
+positives: (xs: [a]) -> [a] = xs.filter((x): Int.abs(x) == x)                 // Int.abs 落头：a <: Int，牌子在
+
+// ---- UFCS：x.f() 的三级查找
+// 1. 字段 x.f    2. TypeOf(x) 的上行闭包里的头    3. 同作用域的 f
+// 第 2 级：闭包 = TypeOf(x) 和它所有上行类型（上节），BFS 按深度；命中后 x 按普通实参规则查 f 的第一个参数（<:），与显式 T.f(x) 一样
+//   Meters <: Int：Int.abs(m) 过，m.abs() 也过——沿 Meters → Int 找到 Int.abs
+//   同深度恰一个 → 用它；同深度多个 → 错误"f 有多个候选：AppErr.f、OtherErr.f；写 AppErr.f(e)"。想覆盖就在更近的类型上声明：Meters.f 赢 Int.f
+//   类型变量没有闭包，除非有上界（体里落过具体头，见上节）：a <: Int 时 x.abs() 走 Int.abs，结果仍是 a
+//   泛型参数位不搜索：mv: Option Meters，mv.or(0) 推断位仍错（a := Meters），写 mv.or(Meters 0)；检查位 x: Int = mv.or(0) 靠协变过
+//   闭包里 T<u> 多一步到 owner T（不是 T<1>）：Float<Speed ^ 2> 走到 Float.sqrt，Balance → Int<Cents> → Int.abs。这步不是边，上行和协变都不走，只给这里用（units.eko）
+//     u 跟着接收者：沿表示边到 T<v>（自己就是 T<v> 则零步）给 u := v；签名里的 T<u> 和下面 owner 上界里的 u 都由它解
+// 第 3 级垫底。闭包命中 T.f 且作用域有能直接接 TypeOf(x) 的自由 f → 警告"m.f() 走了 Int.f，作用域的 f 被遮蔽，要用它写 f(m)"
+//
+// 一元保牌子、二元回表示：一元只有一个输入，身份带得过去；二元两个输入未必同身份，只能回表示
+//   一元保牌子：一元、进出同一个 T<u> 的，签名写 (a) -> a——stdlib 的 Int.abs / Float.abs 是；round 换载体、sqrt 换量纲，不在此列
+//     self 位是裸类型变量时 owner 是上界，不要新语法：声明处记 a <: Int<u>，与显式头 Int.abs(x) 同一条（上节），具体类型就是 owner
+//     m.abs() 的 a := Meters，结果 Meters，不用写 Meters (m.abs())；Balance 的 b.abs() 结果 Balance。with 保牌子是另一条，不在 UFCS 里
+//   二元不这么写：+ 写 (a, a) -> a 则 m + 5 死（字面量不过牌子）、Meters 1 + Feet 2 死（兄弟互不上行）；
+//     写 (a, Int<u>) -> a 则 b + t 是 Balance、t + b 是 Tax，交换律在类型上破
+//     所以二元回表示：m + 5 得 Int、Balance + Tax 得 Int<Cents>，要牌子打回（units.eko net）
+// 字段优先；强制走函数写 bump(p)
+Holder: type = {bump: (Int) -> Int}
+h: Holder = Holder {bump: (x): x * 100}
+bump: (x: Int) -> Int = x + 1
+
+// ---- 检查器会说
+// Meters 3 == Feet 3
+//   错误：== 两边互不上行，不能比
+// m_total([Feet 1])
+//   错误：Feet 不是 Meters
+// apply_op((a, b): a + b, 2, 3)
+//   错误：裸 lambda 不是 Op，要写 Op (...)
+// var xs := [Meters 1]; xs ++ [2]
+//   错误：xs 是 [Meters]，装不回 Int；var xs: [Int] 或 Meters 2
+// [Meters 1, 2]
+//   错误：元素类型 Meters、Int 不同，注解列表类型
+
+// ---- 入口
+main: (o: Out) !-> () =
+    shout(o, "eko")
+    o.println("{m_total([Meters 1, Meters 2])}, {m.abs()}")
+
+// ---- 测试
+
+test_param_pos: test = assert(apply_to((x): x + 1, 1) == 2)
+
+test_arrow_omit: test = assert(double(21) == 42)
+
+test_newtype: test =
+    assert(m_total([Meters 1, Meters 2]) == Meters 3)
+    assert(m_total([Meters 3]) == 3)                          // 相等看载荷：Meters 与 Int 可比
+    assert(shift(Pt {x: 1, y: 2}, 10) == Pt {x: 11, y: 2})     // with 保牌子
+    assert(apply_op(add_op, 2, 3) == 5)
+    assert(m.abs() == 3)                                       // 第 2 级沿 Meters → Int 找到 Int.abs
+    abs_m: Meters = m.abs()                                    // 一元保牌子：Int.abs 是 (a) -> a，a := Meters，注解接得住
+
+test_upcast: test =
+    assert(x_sum([Pt {x: 1, y: 2}, Pt {x: 3, y: 4}]) == 4)     // [Pt] <: [{x: Int, y: Int}]
+    assert(x_sum([{x: 1, y: 2}]) == 1)
+    assert(positives([-1, 2, -3]) == [2])
+    assert(positives([Meters (0 - 2), Meters 5]) == [Meters 5]) // a := Meters，Int.abs 落头给 a <: Int，牌子在
+
+test_ufcs: test =
+    assert(h.bump(5) == 500)                  // 字段
+    assert(bump(5) == 6)                      // 函数

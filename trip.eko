@@ -1,0 +1,130 @@
+// trip.eko — 量纲小程序：自驾行程账本。规则全部来自 units.eko，这里只是用
+// 结构：声明 -> 数据 -> 运算 -> 换算 -> 幂与几何 -> extern -> Int 族 -> 叠牌子 -> 检查器会说 -> 入口 -> 测试
+
+// ---- 声明
+// 同义处处展开：Float<Speed> ≡ Float<Km / Hours>
+Km: type = measure
+Hours: type = measure
+Liters: type = measure
+Mi: type = measure
+Eur: type = measure
+Speed: type = Km / Hours
+Economy: type = Liters / Km                      // 油耗：升 / 公里；0.0625 即 6.25 L / 100 km
+FuelPrice: type = Eur / Liters
+
+// ---- 数据
+// 注解过的字面量也是源（units.eko 源与汇）
+eco: Float<Economy> = 0.0625
+cruise: Float<Speed> = 100.0
+eur_per_l: Float<FuelPrice> = 1.55
+
+Leg: type = {name: String, km: Float<Km>}
+plan: [Leg] = [
+    Leg {name: "里昂",           km: 150.0},
+    Leg {name: "阿维尼翁",       km: 250.0},
+    Leg {name: "尼斯（山路）",   km: 124.0},
+]
+
+// ---- 运算
+// 签名即规则：km / v -> Hours；km * eco -> Liters；liters * 油价 -> Eur，除数消掉
+drive_time: (km: Float<Km>, v: Float<Speed>) -> Float<Hours> = km / v
+burn: (km: Float<Km>, eco: Float<Economy>) -> Float<Liters> = km * eco
+fuel_cost: (liters: Float<Liters>, p: Float<FuelPrice>) -> Float<Eur> = liters * p
+leg_avg: (legs: [Leg]) -> Float<Km> = legs.fold(0.0, (acc, leg): acc + leg.km) / Float.from_int(legs.length())    // length 是 Int，显式换载体
+
+// ---- 换算
+// 常数带量纲，乘一次；换算不做边：Float<Mi> 不因此 <: Float<Km>
+km_per_mi: Float<Km / Mi> = Km 1.609344 / Mi 1.0
+to_mi: (km: Float<Km>) -> Float<Mi> = km / km_per_mi
+mph_to_kmh: (s: Float<Mi / Hours>) -> Float<Speed> = s * km_per_mi        // (Mi/Hours) * (Km/Mi) = Km/Hours ≡ Speed
+
+// ---- 幂 ^ 与几何
+// 用户泛型：u 由实参推，使用点写 Pos<Km>；位移平方是 Km ^ 2，sqrt 要偶指数，正好开回 Km
+Pos: type u = {x: Float<u>, y: Float<u>}
+minus: (a: Pos<u>, b: Pos<u>) -> Pos<u> = Pos {x: a.x - b.x, y: a.y - b.y}
+length: (d: Pos<u>) -> Float<u> = (d.x ^ 2 + d.y ^ 2).sqrt()
+straight: (a: Pos<u>, b: Pos<u>) -> Float<u> = length(minus(a, b))
+lyon: Pos<Km> = Pos {x: 0.0, y: 0.0}
+nice: Pos<Km> = Pos {x: 60.0, y: 80.0}           // 直线 100 km：计划里程多绕 24 km
+
+// ---- extern
+// 签名带量纲，C 那边拿到裸 double；量纲变量不是不透明类型，pure 收（extern.eko）
+c_hypot: (a: Float<u>, b: Float<u>) -> Float<u> = extern "hypot" pure
+
+// ---- Int 族：现金预算
+// 和 Float 的 Eur 不连算：同是钱，两个底量纲分开记账（Hz / Baud 同款），载体不同就更是两本账
+Cents: type = measure
+Person: type = measure
+Budget: type = Cents / Person                    // 每人预算
+
+cash: Int<Cents> = 50000
+crew: Int<Person> = 4
+share: (c: Int<Cents>, n: Int<Person>) -> Result Int<Budget> IntErr = Int.div(c, n)    // u / v 定 Budget，孪生同形
+pool: (b: Int<Budget>, n: Int<Person>) -> Int<Cents> = b * n                             // Cents / Person * Person 归一成 Cents
+
+// ---- 叠牌子
+// Odo → Int<Km>（units.eko 叠牌子）
+Odo: type = Int<Km>
+odo_start := Odo 41207                         // 顶层 := 免注解；里程表只记整公里
+odo_end := Odo 41731
+odo_delta: (a: Odo, b: Odo) -> Int<Km> = b - a        // 出位是裸 Int<Km>：读数差就是里程，不打回牌子
+
+// ---- 检查器会说
+// km: Km = 150.0
+//   错误：Km 是量纲，不是值的类型；写 Float<Km>
+// hours: Float<Hours> = total_km                 total_km: Float<Km>
+//   错误：声明 Hours，得到 Km。距离当时间用：忘了除以速度
+// cheap: Float<Eur> = 1.55 * liters              liters: Float<Liters>
+//   错误：声明 Eur，得到 Liters。裸常数换不了单位，油价要带量纲
+// odo_end - odo_start == total_km
+//   错误：== 两边不同：Int<Km>、Float<Km>。同一量纲、不同载体，换载体只有 Float.from_int
+// cash + bill                                    bill: Float<Eur>
+//   错误：+ 两边单位不同：Cents、Eur。同是钱、两个底量纲
+// share(cash, n)                                 n: Int
+//   错误：share 要 Int<Person>，得 Int。字面量才取期望单位，变量不跟：写 Person n
+
+// ---- 入口
+main: (o: Out) !-> () =
+    total_km: Float<Km> = plan.fold(0.0, (acc, leg): acc + leg.km)
+    hours: Float<Hours> = drive_time(total_km, cruise)
+    liters: Float<Liters> = burn(total_km, eco)
+    bill: Float<Eur> = fuel_cost(liters, eur_per_l)
+    o.println("全程 {total_km} km（{to_mi(total_km)} mi），巡航 {cruise} km/h，要开 {hours} h")
+    o.println("用油 {liters} L，油费 {bill} Eur；里程表 {odo_delta(odo_start, odo_end)} km，对上了")
+    plan.each((leg):
+        o.println("  {leg.name}: {leg.km} km，{drive_time(leg.km, cruise)} h"))
+    o.println("平均每段 {leg_avg(plan)} km")
+    case liters.ceil():                                 // Float<Liters> → Int<Liters>
+        Some whole -> o.println("按整升买 {whole} L")
+        None       -> o.println("油耗不是数")
+    case plan.get(2):                                   // main 是 !->，不中止：走孪生 get（core.eko）
+        Some leg ->
+            direct: Float<Km> = straight(lyon, nice)
+            o.println("尼斯段计划 {leg.km} km，直线 {direct} km，多绕 {leg.km - direct} km")
+        None     -> ()
+    o.println("限速牌 64 mph = {mph_to_kmh(64.0)} km/h")
+    case share(cash, crew):
+        Ok b  -> o.println("现金 {cash} 分，四人各 {b} 分（发出 {pool(b, crew)} 分）")
+        Err e -> o.println("分不动：{e}")
+
+// ---- 测试
+test_drive: test =
+    assert(drive_time(150.0, 100.0) == 1.5)                   // 检查位定单位：150.0 进 Float<Km>，100.0 进 Float<Speed>
+    assert(burn(500.0, 0.0625) == 31.25)
+    assert(fuel_cost(2.0, 1.55) == 3.1)                       // Float<Liters> * Float<Eur / Liters> 归一成 Float<Eur>
+    assert(mph_to_kmh(64.0) == 102.998016)                    // (Mi/Hours) * (Km/Mi) 归一成 Speed
+    assert(odo_delta(odo_start, odo_end) == 524)              // 牌子在 Km 上算：41731 - 41207，正好对上计划
+    assert(leg_avg([Leg {name: "a", km: 100.0}, Leg {name: "b", km: 50.0}]) == 75.0)
+
+test_geom: test =
+    assert(straight(lyon, nice) == 100.0)                     // sqrt 让 Km ^ 2 回到 Km
+    assert(c_hypot(nice.x, nice.y) == 100.0)                  // extern 同一签名，量纲到 C 边界擦掉
+
+test_cash: test =
+    assert(pool(Cents 12000 / Person 4, Person 4) == 12000)          // 注入后相乘，归一成 Int<Cents>：12000 / 4 * 4
+    case share(cash, crew):
+        Ok b  -> assert(b == 12500)
+        Err _ -> abort("cash / crew 不该分不动")
+    case share(cash, Person 3):
+        Ok b  -> assert(b == 16666)                           // Int.div 截断：量纲对不等于数值除尽
+        Err _ -> abort("cash / 3 不该分不动")

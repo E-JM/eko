@@ -1,0 +1,105 @@
+// errors.eko — 错误：和类型、只平铺、按组匹配、stdlib 错误类型
+// 错误不是独立机制：普通和类型 + <- 的 early return + 上行图的吸收 + 协变的透传
+// 结构：错误 ADT -> 组合子 -> 按组匹配 -> 入口 -> 测试
+// <- 本身见 effects.eko，上行图见 types.eko
+
+// ---- 错误 ADT
+// 错误是普通和类型。<- 遇到 Err e（e: F）、外层错误类型 E：F <: E 则原样上行（运行时恒等），否则错误、自己 map_err
+// 唯一的吸收形式是平铺：E 声明 | F，就是 F <: E。| C T 是普通构造器，要包就 map_err(C)——包一层改数据形状，不自动
+// 只认和类型：String 不是，永远 map_err
+// IntErr FloatErr CharErr FsErr MsgErr 是 stdlib 类型（Int.parse / Int.div、Float.parse、Char.from_int、Fs.open 的错误），本章替 prelude 声明一遍，
+//   别的模块直接用、不再声明（tour.eko 模块节：stdlib 是 prelude）；ParseErr AppErr 是演示类型
+// HOF 自身出错 + 回调也出错：e 的下界从 <- 推断，签名不写，调用点实例化时查；两个泛型错误源时 e 定不出，调用点注解（完整例子见 effects.eko 资源节）
+IntErr: type =
+    | DivByZero
+    | RemByZero
+    | NotInt String                  // Int.parse
+
+FloatErr: type =
+    | NotFloat String                // Float.parse
+
+MsgErr: type =
+    | Msg String                     // 顶替 Result _ String：没有更具体类型时用
+
+CharErr: type =
+    | NotChar Int                    // Char.from_int：不是标量值的 Int（负数、孤代理、> 10FFFF），tour.eko Char 与 String 节
+
+FsErr: type =
+    | NotFound {path: String}
+    | Permission {path: String}
+    | Io {path: String, msg: String}
+    | BadUtf8 {path: String, at: Int}      // File.read：第一个坏字节的偏移。String 承诺标量值序列，坏字节是预期失败不是中止（extern.eko）；不并进 Io：可匹配
+
+ParseErr: type =
+    | IntErr                         // 平铺：IntErr <: ParseErr
+    | Negative Int
+
+AppErr: type =
+    | ParseErr                       // 平铺：ParseErr <: AppErr，经它也含 IntErr
+    | Timeout
+    | FsErr                          // 平铺：FsErr <: AppErr
+
+parse_age_typed: (s: String) -> Result Int ParseErr =
+    n <- Int.parse(s)                // IntErr → 平铺上行，不用 map_err
+    if n < 0: Err (Negative n) else: Ok n
+
+settings: #{String: String} = #{"age": "20", "bad": "-1"}
+read_setting: (path: String) -> Result String FsErr =         // 演示类型；真实实现走 Fs
+    case settings.get(path):
+        None   -> Err (NotFound {path: path})
+        Some s -> Ok s
+
+load_age: (path: String) -> Result Int AppErr =
+    s <- read_setting(path)          // FsErr <: AppErr
+    n <- parse_age_typed(s)          // ParseErr <: AppErr
+    Ok n
+
+// ---- 组合子（stdlib，纯 UFCS）
+//   Result.map_err: (r: Result a e, f: (e) -> e2) -> Result a e2
+//   Result.or:      (r: Result a e, fallback: a) -> a
+//   Option.or:      (o: Option a, fallback: a) -> a
+//   Option.ok_or:   (o: Option a, err: e) -> Result a e
+// map_err 补错误上下文；<- 只做上行，不加层
+parse_age: (s: String) -> Result Int MsgErr =
+    n <- Int.parse(s).map_err((e): Msg "age {s}: {e}")     // 要加上下文：map_err；IntErr 不是 MsgErr 的变体
+    if n < 0: Err (Msg "age {s}: negative") else: Ok n
+
+// ---- 按组匹配：类型模式 x: T
+// 覆盖 T 的全部构造器；T 必须是待匹配类型的子类型；_ 收尾照旧
+AppErr.group: (e: AppErr) -> String =
+    case e:
+        fe: FsErr    -> "fs"
+        pe: ParseErr -> "parse"
+        Timeout      -> "timeout"
+
+// ---- 入口
+main: (o: Out) !-> () =
+    o.println("{load_age("age")}, {load_age("bad")}, {load_age("")}")
+
+// ---- 测试
+
+test_combinators: test =
+    assert(parse_age("20") == Ok 20)
+    assert(parse_age("-1") == Err (Msg "age -1: negative"))
+    case parse_age("x"):
+        Ok _        -> abort("should be Err")
+        Err (Msg m) -> assert(m.length() > 0)       // 消息来自 Int.parse，只断言有
+
+test_err_adt: test =
+    assert(parse_age_typed("20") == Ok 20)
+    assert(parse_age_typed("-1") == Err (Negative 1))
+    case parse_age_typed("x"):
+        Err (NotInt _) -> assert(True)              // IntErr 经平铺进 ParseErr
+        _              -> abort("should be NotInt")
+
+test_cross_err: test =
+    assert(load_age("age") == Ok 20)
+    assert(load_age("bad") == Err (Negative 1))                 // 平铺：原样上行
+    assert(load_age("") == Err (NotFound {path: ""}))           // 平铺：不是 Err (Fs (…))
+    assert(Timeout.group() == "timeout")
+    case load_age(""):
+        Err e -> assert(e.group() == "fs")
+        Ok _  -> abort("should be Err")
+    case parse_age_typed("x"):
+        Err e -> assert(e.group() == "parse")                   // ParseErr 沿闭包找到 AppErr.group
+        Ok _  -> abort("should be Err")

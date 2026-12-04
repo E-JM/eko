@@ -1,0 +1,96 @@
+//! 字节码：每个顶层声明（函数或值绑定的 thunk）一个 `Chunk`。栈式 VM：局部变量住在
+//! 帧的底部，操作数压在它们上面。MVP 指令集只够 PLAN 5.6 列出的那些。
+
+use std::fmt;
+
+use crate::span::Span;
+use crate::value::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instr {
+    /// 压入常量池 `idx`。
+    Const(u32),
+    /// 压入当前帧的局部变量槽。
+    LoadLocal(u32),
+    /// 弹出栈顶存入局部变量槽。
+    StoreLocal(u32),
+    Add,
+    Sub,
+    Mul,
+    Neg,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Jump(u32),
+    /// 弹出条件；为 `False` 时跳转，否则顺序执行。
+    JumpIfFalse(u32),
+    /// 调用函数 `target`（按 `DefId`）；实参已在栈顶，数量必须等于 `Chunk.params`。
+    Call {
+        target: u32,
+        argc: u32,
+    },
+    /// 弹出返回值，结束当前帧。
+    Return,
+}
+
+impl fmt::Display for Instr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Instr::Const(i) => write!(f, "const #{i}"),
+            Instr::LoadLocal(s) => write!(f, "load {s}"),
+            Instr::StoreLocal(s) => write!(f, "store {s}"),
+            Instr::Add => f.write_str("add"),
+            Instr::Sub => f.write_str("sub"),
+            Instr::Mul => f.write_str("mul"),
+            Instr::Neg => f.write_str("neg"),
+            Instr::Eq => f.write_str("eq"),
+            Instr::Ne => f.write_str("ne"),
+            Instr::Lt => f.write_str("lt"),
+            Instr::Gt => f.write_str("gt"),
+            Instr::Le => f.write_str("le"),
+            Instr::Ge => f.write_str("ge"),
+            Instr::Jump(t) => write!(f, "jump {t}"),
+            Instr::JumpIfFalse(t) => write!(f, "jump_if_false {t}"),
+            Instr::Call { target, argc } => write!(f, "call fn{target} argc={argc}"),
+            Instr::Return => f.write_str("return"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub name: String,
+    /// 参数个数，调用时实参数必须等于它。
+    pub params: u32,
+    /// 局部变量槽总数（含参数），帧建立时全部初始化为 `()`。
+    pub n_locals: u32,
+    pub code: Vec<Instr>,
+    /// 与 `code` 平行，运行时错误回到源码用。
+    pub spans: Vec<Span>,
+    pub constants: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BytecodeProgram {
+    /// 下标即 `DefId`。
+    pub functions: Vec<Chunk>,
+    pub entry: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instr_display() {
+        assert_eq!(Instr::Const(3).to_string(), "const #3");
+        assert_eq!(
+            Instr::Call { target: 7, argc: 2 }.to_string(),
+            "call fn7 argc=2"
+        );
+        assert_eq!(Instr::JumpIfFalse(12).to_string(), "jump_if_false 12");
+    }
+}

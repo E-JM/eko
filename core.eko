@@ -1,0 +1,111 @@
+// core.eko — 语言保证与 stdlib 孪生
+// 结构：TCO -> Int -> 持久化 list -> String -> 内存 -> traverse -> 孪生 -> dict 序 -> 入口 -> 测试
+// 错误与 <- 见 errors.eko；上行图、UFCS 见 types.eko；String 语义见 tour.eko
+
+// ---- 尾递归保证
+// 没有 while；累加器当参数，递归调用在尾位置
+
+count_down: (n: Int, acc: Int) -> Int =
+    if n == 0: acc else: count_down(n - 1, acc + 1)
+
+sum_to_from: (i: Int, n: Int, acc: Int) -> Int =
+    if i > n: acc else: sum_to_from(i + 1, n, acc + i)
+sum_to: (n: Int) -> Int = sum_to_from(1, n, 0)
+
+// ---- Int 任意精度
+// 不溢出；+ - * 仍是纯的
+
+big: Int = 9223372036854775807                       // i64 最大值，在这里只是个普通数
+factorial: (n: Int) -> Int = if n <= 1: 1 else: n * factorial(n - 1)
+
+// ---- 持久化 list
+// [a] 是 RRB 式树（节点缓存子树大小），不是链表：xs[i] / xs.get(i) O(log n)，xs ++ [x] 均摊 O(1)，xs[a:b] O(log n)；从 n 往下 append，结果是降序
+build: (n: Int, acc: [Int]) -> [Int] =
+    if n == 0: acc else: build(n - 1, acc ++ [n])
+
+// ---- String
+// 语义在 tour.eko（标量值序列、按码点索引、== 按码点）；这里定表示与复杂度，与 [a] 同族
+// RRB 式树，叶是 UTF-8 字节；节点缓存字节数与码点数（[a] 只缓存元素数，多出一个字段）
+// 为什么是树：平铺下非 ASCII 的 get(i) 要从头扫，快慢看访问模式（实现可从平铺起步，NOTES.md「String 表示」）；u32 叶费内存、边界上要转码
+// 光标就是 (String, Int)，不另给光标类型：s[i] / s.get(i) 按码点数下行 O(log n)，叶内再扫常数个字节；json.eko 全程如此
+// s ++ t 复制一条脊 O(log n)；s ++ "{c}" 同 xs ++ [x] 均摊 O(1)；s.length() O(1)；s[a:b] O(log n)，是新串不是视图
+// == 先比根上两个数，再按字节锁步比（不逐叶 memcmp：多叶串的叶边界随构造史变）；UTF-8 字节相等 ⟺ 码点相等，< 按码点序白送
+// 短串（≤ 一个叶）就是头部 + 平铺 UTF-8：字面量、dict 键、REPL 的词全在这一档——零间接，hash / memcmp 走字节，过 FFI 就是给指针（extern.eko）
+// 实现注记：字面量驻留，== 先比指针，哈希编译期算好存常量池；dict / set 插入时算一次存键旁
+
+// ---- 内存
+// 引用计数，不移动：指针稳定，extern 借用期（extern.eko）内不失效；计数原子还是每线程缓冲是实现细节
+// 计数为 1 就地（take）不是承诺：复杂度只按持久化结构的上界算，不依赖调用方看不见的持有情况（String 节的 ++ 不靠它）
+// 不收环：闭包存进自己读的 var 是环，处置未定（NOTES.md「内存模型」）
+
+// ---- traverse
+// 一个失败整体 Err；效应跟随回调；错误类型就是回调的 e，透传靠协变（types.eko 上行节）
+traverse_from: (xs: [a], i: Int, acc: [b], f: (a) ?-> Result b e) ?-> Result [b] e =
+    case xs.get(i):
+        None   -> Ok acc
+        Some x ->
+            y <- f(x)
+            traverse_from(xs, i + 1, acc ++ [y], f)
+
+traverse: (xs: [a], f: (a) ?-> Result b e) ?-> Result [b] e = traverse_from(xs, 0, [], f)
+
+parse_all: (ss: [String]) -> Result [Int] IntErr = ss.traverse((s): Int.parse(s))    // IntErr 见 errors.eko
+
+// ---- 孪生
+// 规则：每个会中止的 stdlib 函数都有 total 孪生。abort 不在函数边界捕获（effects.eko），恢复只能走孪生
+//   /     ↔ Int.div     -> Result Int IntErr
+//   %     ↔ Int.rem     -> Result Int IntErr
+//   xs[i] ↔ xs.get(i)   -> Option a
+//   s[i]  ↔ s.get(i)    -> Option Char
+//   head  ↔ first       -> Option a
+// 切片不在表里：xs[a:b] / s[a:b] 两端 clamp，不中止；xs[a:b] 给所有 [a]，不是 String 专属
+// 负下标与 [] 一致：s.get(-1) 是倒数第一个（空串 None），xs.get(-1) 同；None 只落在 [] 会中止的地方
+
+string_twins: (s: String) -> String =
+    "{s[0:100]}, {s.get(0)}, {s.get(100)}, {s[-3:100]}"     // 全部 ->，可在纯函数里用
+
+// ---- dict 迭代序：插入序，保证
+scores: #{String: Int} = #{"b": 2, "a": 1, "c": 3}
+
+// ---- 入口
+main: (o: Out) !-> () =
+    o.println("{count_down(1000000, 0)}, {sum_to(100000)}, {factorial(25)}")
+    scores.each((k, v): o.println("{k}: {v}"))
+
+// ---- 测试
+
+test_tco: test =
+    assert(count_down(1000000, 0) == 1000000)
+    assert(sum_to(100000) == 5000050000)
+
+test_bignum: test =
+    assert(big + 1 == 9223372036854775808)
+    assert(factorial(25) == 15511210043330985984000000)
+
+test_list: test =
+    assert(build(100000, []).length() == 100000)
+    assert(build(5, []) == [5, 4, 3, 2, 1])
+
+test_traverse: test =
+    assert(parse_all(["1", "2", "3"]) == Ok [1, 2, 3])
+    case parse_all(["1", "x"]):
+        Ok _  -> abort("should be Err")
+        Err _ -> assert(True)
+
+test_twins: test =
+    assert(string_twins("eko") == "eko, Some e, None, eko")
+    assert("eko"[10:20] == "")
+    assert(Int.rem(7, 2) == Ok 1)
+    assert(Int.div(7, 0).or(0) == 0)
+    assert(Int.rem(7, 0).or(0) == 0)
+    assert([1, 2].first() == Some 1)                // head 的孪生
+    assert([1, 2, 3, 4][1:3] == [2, 3])             // 切片给所有 [a]
+    assert([1, 2, 3, 4][-2:100] == [3, 4])
+    assert("eko".get(-1) == Some 'o')                // 负下标与 [] 一致
+    assert([1, 2].get(-1) == Some 2)
+    assert("".get(-1) == None)
+
+test_dict_order: test =
+    var ks: [String] = []
+    scores.each((k, _): ks = ks ++ [k])            // 闭包写外层 var → !；test 允许
+    assert(ks == ["b", "a", "c"])

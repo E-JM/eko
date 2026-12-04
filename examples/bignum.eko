@@ -1,0 +1,6 @@
+// examples/bignum.eko — Int 任意精度（core.eko）：i64 最大值在这里只是个普通数。
+// 顶层值绑定在 MVP 里编译成零参数 thunk，引用处求值。
+
+big: Int = 9223372036854775807
+
+main: () -> Int = big + 1

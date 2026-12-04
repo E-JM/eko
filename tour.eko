@@ -1,0 +1,334 @@
+// tour.eko — 语言特性巡览
+// 结构：模块 -> 绑定 -> 类型（结构体 / 和类型 / 泛型）-> 函数 -> 样本数据 -> 容器函数 -> 运算与索引 -> Char 与 String -> 控制流与解构 -> 可变绑定与闭包 -> 入口 -> 测试
+// 效应符号与 <- 见 effects.eko；错误 ADT 见 errors.eko；类型细则见 types.eko
+
+// ---- 模块
+// 文件 = 模块，模块名 = 文件名，没有 module 关键字。模块只做三件事：命名空间、显式依赖、入口与测试的归属
+//   import core, effects     被导入模块的顶层名进作用域（裸名，供调用和 UFCS 第 3 级），core.Name 限定名同时可用
+//   两个导入带进同名裸名 → 用到时才报错："Name 来自 tour 与 core，写 tour.Name"
+//   顶层全部导出；main 与 test_* 不是导出。类型和方法必须同模块，跨模块扩展走 UFCS 第 3 级
+//   构造器随类型所在模块走；撞名写 core.NotInt，模式匹配里同样。stdlib 是 prelude，不用 import
+//   导入无环；编译入口文件的 main；test_* 从入口可达的所有模块收集；模块可带 main，不作入口时忽略
+//   同一链接名在所有模块签名必须一致（链接期检查）
+//   不做：重命名导入、选择性导入、嵌套模块、再导出
+
+// ---- 绑定
+name: String = "Alice"
+age: Int = 20
+height: Float = 1.68
+is_student: Bool = True
+nothing: Option Int = None
+// := 免注解，类型由右边自明：xs := [1, 2, 3]、n := 0；可变同形，var nums := [1, 2, 3]；顶层同样可用。None、#{} 给不全的仍要注解，var 只能活在函数里（effects.eko）
+
+// ---- 结构体
+// type = T 无 |：newtype + 隐式上行（Point <: {x: Float, y: Float}）
+Point: type = {x: Float, y: Float}
+
+// 结构位接受 Point 或裸记录；反向要写 Point {...}
+norm: (v: {x: Float, y: Float}) -> Float =
+    (v.x * v.x + v.y * v.y).sqrt()
+
+// ---- 和类型
+// 方法 = 带点的函数，s.area() ≡ Shape.area(s)（UFCS 见 types.eko）
+// 构造器应用吃一个原子：单个字面量或名字免括号（Some 5、Dog "rex"、Err e），含后缀链（Ok s.strip()）；实参带中缀运算或本身是应用才括起来（Some (n - 1)、Err (Negative n)），运算归外层
+Shape: type =
+    | Circle Float
+    | Rect {w: Float, h: Float}
+
+Shape.area: (s: Shape) -> Float =
+    case s:
+        Circle r    -> 3.14159 * r * r
+        Rect {w, h} -> w * h
+
+Animal: type =
+    | Dog String
+    | Cat String
+    | Horse
+
+Animal.speak: (a: Animal) -> String =
+    case a:
+        Dog _ -> "Woof"
+        Cat _ -> "Meow"
+        Horse -> "Neigh"
+
+// ---- 泛型
+Tree: type a =
+    | Leaf
+    | Node {left: Tree a, value: a, right: Tree a}
+
+Tree.size: (t: Tree a) -> Int =
+    // 记录模式字段要列全；_ 丢弃单个字段（.. 收尾见 effects.eko）
+    case t:
+        Leaf                  -> 0
+        Node {left, _, right} -> 1 + left.size() + right.size()
+
+// ---- 函数
+// 定义形式见 types.eko；lambda：(x): body
+
+// 可变参数：...args
+add: (x: Int, y: Int, ...args: [Int]) -> Int =
+    x + y + args.sum()
+
+// 参数表含 : 且是 -> 才可省箭头和返回类型；效应符号不能单独出现
+repeat: (n: Int, f: (i: Int) ?-> ()) ?-> () =
+    Range.each(0..n, f)
+
+// ---- 样本数据
+lst: [Int] = [1, 2, 3]
+tup: (Int, Int, Int) = (1, 2, 3)
+// #{K: V} 是 dict，#{T} 是 set；空 #{} 两可，必须注解（e: #{Int} = #{}），裸写报“空 #{} 需要注解”
+dct: #{String: String} = #{"name": "bob", "age": "18"}
+st: #{Int} = #{3, 1, 2, 1}
+p: Point = Point {x: 3.0, y: 4.0}
+sh: Shape = Rect {w: 3.0, h: 4.0}
+dog: Animal = Dog "Tom"
+t: Tree Int = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
+intro: String = "{name} is {age} years old"
+
+// ---- 容器函数
+// 名单（以本节用法为准）：
+//   [a]:      map / filter / fold / reverse / sum / max / min / contains / length / get / first / find / each；切片 xs[a:b]
+// sum / max / min 是 Int 族：sum: ([Int]) -> Int，max / min: ([Int]) -> Option Int（空表 None）；[Meters] [Id] 靠协变进，牌子掉了回打
+// Float 是另一个族：[Float] 用 fold(0.0, …) / max_by((a, b): a > b)；跨族比大小、排序，运算当参数（sort_by / max_by）
+//   String:   length / get / upper / lower / strip / split / has / chars    // 内建不是 [a]：map / filter / ++ [c] 都不接，见 Char 与 String 节
+//   #{K: V}:  get / with / remove / keys / values / contains / each    // 合并走 with，不走 ++
+//   #{T}:     contains / add / remove / ++（并集）/ length / each       // 字面量去重
+// 纯组合子返回新容器，原值不动（持久化见 core.eko）；each 是终结符，效应跟随回调（见 effects.eko）
+// keys / values 和 each 迭代都保插入序（见 core.eko）；remove 遇不存在的键 / 元素原样返回
+
+list_fns: (xs: [Int]) -> String =
+    "{xs.map((n): n * 2)}, {xs.filter((n): n % 2 == 0)}, {xs.reverse()}, {xs.contains(2)}, {xs[1:]}"
+
+string_fns: (s: String) -> String =
+    t: String = s.strip()
+    "{t.upper()}, {t.lower()}, {s.has("lo")}"
+
+// fold：累加器在左；sum 是它的特例
+total: (xs: [Int]) -> Int = xs.fold(0, (acc, n): acc + n)
+
+peaks: (xs: [Int]) -> (Option Int, Option Int) = (xs.max(), xs.min())
+
+dict_fns: (d: #{String: Int}) -> ([String], [Int], #{String: Int}) =
+    (d.keys(), d.values(), d.remove("b"))
+
+set_fns: (s: #{Int}) -> (#{Int}, #{Int}, #{Int}) =
+    (s.add(4), s.remove(1), s ++ #{8, 9})
+
+// ---- 运算与索引
+
+// / 与 % 可能中止，所以是弯箭头；a ^ b 的 b 是变量，负指数也中止（同款 ~>）
+arith: (a: Int, b: Int) ~> String =
+    "{a + b}, {a - b}, {a * b}, {a / b}, {a % b}, {a ^ b}"
+
+// ^ 幂：x ^ n ≡ x * … * x，x ^ 0 == 1；右结合，比 * 紧；指数是 Int（次数是计数，不是量），^ 不给 xor（以后是 Int.xor）
+//   变量指数负数运行时中止，孪生 Int.pow: (Int, Int) -> Result Int IntErr；字面量指数不中止，不用孪生；量纲桥见 units.eko
+
+compare: (a: Int, b: Int, flag: Bool) -> String =
+    "{a > b}, {a == b}, {a != b}, {flag.not()}"
+
+// s[i] 是 Char，越界中止；s[a:b] 是 String，两端 clamp，不中止；xs[a:b] 同形，给所有 [a]（core.eko 孪生节）
+string_index: (s: String) ~> String =
+    "{s[0]}, {s[-1]}, {s[0:5]}"
+
+// ---- Char 与 String
+// 字面量 ''：'a'、'\n'、'\t'、'\\'、'\''、'\u{4e2d}'；转义集和 String 共用（String 同样有 \u{…}）
+// Char 是 Unicode 标量值，内建，不是 Int 的牌子：'a' + 1 报错，桥只走 Char.to_int / Char.from_int
+//   Char.to_int: (Char) -> Int；to_upper / to_lower: (Char) -> Char，简单映射（ß 不变），不是全映射（ß → SS）
+//   Char.from_int: (Int) -> Result Char CharErr（errors.eko），与 Int.parse 同形：负数、孤代理（D800–DFFF）、> 10FFFF 给 Err (NotChar n)。它是 UTF-8 不变量的源头（core.eko String 节）
+//     不做 ~>：json.eko 的 hex_ch 调它，弯箭头会把整条 dump 染色；区间已验过的调用写 .or('\u{FFFD}')，units.eko round().or(0) 同款
+//
+// == < > <= >= 按码点序：'0' < '9' < 'A' < 'Z' < 'a' < 'z' < '中'；Char → String 只走插值 "{c}"，不隐式；s ++ [c] 报错
+//
+// 转换的命名：X.from_y / X.parse 挂目的地，限定调用（Char.from_int、Float.from_int、Int.parse / Float.parse、String.from）；x.to_y 挂源，接收者调用（c.to_int()）
+//   文本 → 值只叫 parse，不写 from_string：String 是唯一文本类型；数 → String 同 Char，只走插值 "{n}"（json.eko Json.num）
+//
+// String 内建，不是 [Char]，只有码点、没有字素簇：[Char] 语义全对，但 show / 插值、extern 参数位、字面量模式、叶子布局都得为一个泛型实例化特判，内建把特判关进一个类型
+//   代价是 String 与 [Char] 之间没有边，list 方法接不住（UFCS 第 3 级按第一位查，map 的第一位是 [a]）：所以是桥 + 原生函数
+//   桥：s.chars() -> [Char]（拷贝不是视图）、String.from: ([Char]) -> String
+//   原生函数是自由函数，UFCS 第 3 级接得住：upper / lower = map(Char.to_upper / to_lower)，长度不变；split() 只按空白
+//   has 是子串查找（"abc".has("bc")），不叫 contains——那是 list / dict / set 按元素的；Char 成员测试写 == 链（json.eko is_num_char）或 chars().contains(c)
+// 表示与复杂度见 core.eko String 节；要知道"到头没"用孪生 s.get(i) -> Option Char，EOF 是 None；json.eko 全程如此
+is_digit: (c: Char) -> Bool = c >= '0' && c <= '9'
+char_demo: (s: String) -> String =
+    c: Char = s[1]
+    zh: Char = '\u{4e2d}'
+    "{c}, {c.to_int()}, {zh}, {Char.from_int(20013)}, {'ß'.to_upper()}, {s.get(99)}"
+
+// ---- 控制流与解构
+// 元组解构：元数必须相等，_ 显式丢弃
+drop_third: (triple: (Int, Int, Int)) -> (Int, Int) =
+    x: Int, y: Int, _ = triple
+    (x, y)
+
+// if 是表达式：分支最后一行是值；无 else 时补 ()
+age_group: (years: Int) -> String =
+    if years >= 18: "adult" else: "kid"
+
+// 无被匹配值的 case：一排守卫，_ 保穷尽；没有 elif，链式条件就是它（json.eko any_digit / hex_digit 同款）
+classify: (years: Int, student: Bool) -> String =
+    case:
+        years >= 18 && student -> "adult student"
+        years >= 18           -> "adult"
+        _                     -> "not adult"
+
+// 守卫 + 绑定模式：n 把被匹配值绑定进来
+describe: (v: Int) -> String =
+    case v:
+        0          -> "zero"
+        n if n > 5 -> "big: {n}"
+        _          -> "other"
+
+// Option。穷尽性检查：变体必须全覆盖
+show_option: (mv: Option Int) -> String =
+    case mv:
+        None   -> "none"
+        Some v -> "some {v}"
+
+// Result。分支是多行块时，最后一行是分支的值
+div_or_log: (o: Out, a: Int, b: Int, fallback: Int) !-> Int =
+    case Int.div(a, b):
+        Err e ->
+            o.println("error: {e}")
+            fallback
+        Ok v -> v
+
+// ---- 可变绑定与闭包
+// 绑定可变、数据不可变；#{} 裸标识符是计算键
+rebind: (key: String) -> ([Int], #{String: String}) =
+    var nums := [1, 2, 3]
+    nums = nums ++ [4]
+    var person: #{String: String} = #{}
+    person = person.with(#{"name": "bob"})
+    person = person.with(#{key: "Beijing"})
+    (nums, person)
+
+// 闭包捕获可变绑定：lambda 里改外层的 var；创建即 bang
+counter_demo: (o: Out) !-> () =
+    var i := 0
+    Range.each(0..3, (_):
+        o.println("i: {i}")
+        i += 1)
+
+// ---- 入口：按节演示
+// 只留测试覆盖不到的：容器与变体的打印格式、块体 lambda、?-> 实参、Result 分支、闭包写 var
+main: (o: Out) !-> () =
+    o.println("{lst}, {tup[0]}, {tup[2]}, {dct}, {st}")
+    o.println("{Circle 1.0}, {dog}")
+
+    // 块体 lambda 是最后实参；0..3 半开，0..=3 闭
+    Range.each(0..3, (i):
+        if i != 1:
+            o.println("{i}"))
+    dct.each((k, v): o.println("{k}: {v}"))
+
+    repeat(2, (i): o.println("repeat {i}"))
+
+    o.println("{div_or_log(o, 1, 0, 0)}")
+
+    counter_demo(o)
+
+// ---- 测试：test 允许 !；能力从 t 拿（Test，见 thread.eko），本章不用
+
+// 函数 / 运算
+test_add: test =
+    assert(add(1, 2) == 3)
+    assert(add(1, 2, 3, 4) == 10)
+test_arith: test = assert(arith(7, 2) == "9, 5, 14, 3, 1, 49")
+test_pow: test =
+    assert(2 ^ 0 == 1)
+    assert(2 ^ 10 == 1024)                            // 任意精度
+    assert(2 ^ 3 ^ 2 == 512)                          // 右结合：2 ^ (3 ^ 2)
+test_compare: test = assert(compare(7, 2, True) == "True, False, True, False")
+
+// 字符串
+test_string_ops: test =
+    assert(intro.upper() == "ALICE IS 20 YEARS OLD")
+    assert(intro.length() == 21)
+    assert(intro.split().length() == 5)
+    assert(string_fns("  Hello  ") == "HELLO, hello, True")
+    assert("a b  c".split() == ["a", "b", "c"])
+    assert("hello".has("ell") && "hello".has("x").not())
+    assert("中文".chars() == ['中', '文'])
+    assert(String.from(['e', 'k', 'o']) == "eko")
+test_string_index: test = assert(string_index(intro) == "A, d, Alice")
+test_char: test =
+    assert(char_demo("abc") == "b, 98, 中, Ok 中, ß, None")
+    assert(Char.from_int(55296) == Err (NotChar 55296))              // 孤代理
+    assert(Char.from_int(1114112) == Err (NotChar 1114112))          // > 10FFFF
+    assert('a'.to_upper() == 'A' && 'ß'.to_upper() == 'ß')   // 简单映射
+    assert(is_digit('7'))
+    assert(is_digit('a').not())
+    assert('A' < 'a' && 'z' < '中')                  // 码点序
+    assert('\n'.to_int() == 10 && '\\'.to_int() == 92)
+
+// 可变绑定 / 元组
+test_rebind: test =
+    nums, person := rebind("city")
+    assert(nums == [1, 2, 3, 4])
+    assert(person.get("name") == Some "bob")
+    assert(person.get("city") == Some "Beijing")
+test_get: test =
+    assert(lst[1] == 2)                   // [] 中止，.get() 是 total 孪生（见 core.eko）
+    assert(lst.get(1) == Some 2)
+    assert(lst.get(10) == None)
+test_drop_third: test = assert(drop_third(tup) == (1, 2))
+
+// 容器函数
+test_list_fns: test = assert(list_fns(lst) == "[2, 4, 6], [2], [3, 2, 1], True, [2, 3]")
+test_total: test =
+    assert(total(lst) == 6)
+    assert(lst.sum() == 6)
+    assert(peaks(lst) == (Some 3, Some 1))
+    assert(peaks([]) == (None, None))         // [] 在检查位，由参数类型定
+test_dict_fns: test =
+    ks, vs, slim := dict_fns(#{"b": 2, "a": 1, "c": 3})
+    assert(ks == ["b", "a", "c"])
+    assert(vs == [2, 1, 3])
+    assert(slim == #{"a": 1, "c": 3})
+test_set_fns: test =
+    added, dropped, unioned := set_fns(st)
+    assert(added == #{3, 1, 2, 4})
+    assert(dropped == #{3, 2})
+    assert(unioned == #{3, 1, 2, 8, 9})
+    assert(st.length() == 3)              // 字面量去重：#{3, 1, 2, 1} 就是 #{3, 1, 2}
+test_contains: test =
+    assert(lst.contains(2))               // 元素
+    assert(dct.contains("name"))          // 键
+    assert(st.contains(2))                // 元素
+
+// 结构体 / 和类型 / 泛型
+test_norm: test =
+    assert(norm(p) == 5.0)
+    assert(p.norm() == 5.0)
+    assert(norm({x: 3.0, y: 4.0}) == 5.0)
+test_point_with: test =
+    assert(p.with(x: 5.0).x == 5.0)
+    assert(p.x == 3.0)   // 数据不可变：with 返回新值
+test_area: test =
+    assert(sh.area() == 12.0)
+    assert(Shape.area(Circle 1.0) == 3.14159)
+test_speak: test =
+    assert(dog.speak() == "Woof")
+    assert(Animal.speak(Cat "Kitty") == "Meow")
+    assert(Animal.speak(Horse) == "Neigh")
+test_tree_size: test = assert(t.size() == 2)
+
+// 控制流 / 容器查找 / Option / Result
+test_age_group: test =
+    assert(age_group(20) == "adult")
+    assert(age_group(17) == "kid")
+test_classify: test =
+    assert(classify(20, True) == "adult student")
+    assert(classify(20, False) == "adult")
+    assert(classify(7, True) == "not adult")
+test_describe: test =
+    assert(describe(0) == "zero")
+    assert(describe(7) == "big: 7")
+    assert(describe(5) == "other")
+test_find: test =
+    assert(lst.find((n): n > 1) == Some 2)
+    assert(lst.find((n): n > 9) == None)
+test_show_option: test =
+    assert(show_option(nothing) == "none")
+    assert(show_option(Some 3) == "some 3")
+test_int_div: test = assert(Int.div(7, 2) == Ok 3)   // 结构相等；Err 消息未知，不断言

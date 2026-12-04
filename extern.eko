@@ -1,0 +1,69 @@
+// extern.eko — FFI 与能力：! 从哪来，运行时给什么
+// 信任边界只有两处：语言原语（effects.eko）和 extern。效应在 extern 声明，不在别处推断。并发与测试能力见 thread.eko
+// 结构：extern -> 能力 -> 检查器会说 -> 入口 -> 测试
+
+// ---- extern
+//   Name: 签名 = extern "链接名" [pure] [noabort]；pure：结果只看参数、总返回、可重入、不保存参数；noabort：这段 C 不会崩
+//   箭头和属性必须一致：-> 配 pure，!-> 配 noabort，否则只能 !~>；!-> + pure 是警告（见检查器会说）
+//   带 ? 的 extern 先不要：回调效应可变时 C 代码接不住
+// 借用：C 拿到的 eko 值（String、list 节点、Int）只在调用期间有效；pure 承诺不保存，和可重入是同一件事
+//   要跨调用保存（回调注册、异步 IO）走运行时 retain/release + 签名标记，推迟（NOTES.md 推迟清单）
+// String 过边界：
+//   去程 (ptr, len)，不是 NUL 结尾——eko 串可含 U+0000；边界上顺手保证 ptr[len] == 0，只是给 C 串 API 行方便
+//     契约：收 (ptr, len) 的 extern 必须尊重 len（Out.println 不能走 printf("%s")）；NUL 是哨兵不是终止符
+//     把串交给 C 串 API 的 stdlib 包装（Fs.open、Env 同理）拒绝含 U+0000 的串：Err (Io)——否则 "a\u{0}b" 到 fopen 打开的是 "a"
+//   回程：C 还回的 char* 是 NUL 结尾，装不下 U+0000——C 的限制，不是 eko 的；运行时在调用期内拷贝并校验 UTF-8，所有权仍在 C
+//     坏字节是预期失败，走 Result：收字节的 extern 声明成 -> Result String e（File.read → BadUtf8，errors.eko）
+//     In.readline 是唯一例外：-> Option String + U+FFFD 替换，终端是对话不是数据，REPL 里看得见
+//   EOF 是 None，同 s.get（core.eko 孪生节）：到头是"没有"，不是空串——空行是 Some ""，分得开
+// 三条规则，缺一不成立：
+//   1. 非 pure extern 至少一个不透明类型参数（能力）
+//   2. pure extern 的签名不能出现不透明类型名（类型变量可以，-> 回调用不了它）
+//   3. extern 不能是值
+// 定理 ! 必有来源：不透明值只来自 main 的参数或这类 extern 的返回值；任何 IO 都经某个不透明值；test 没有不透明参数就没有 IO
+// 代价：stdlib 加 Clock Random Env 根能力；用户 FFI 要新根能力只能扩运行时能力表
+c_add: (Int, Int) -> Int = extern "add" pure
+
+// ---- 能力
+// 不透明类型由运行时声明，无构造、无模式匹配、不参与方差推断（不变）
+//   Out: type = extern          类型不链接，不要链接名
+//   Join: type a = extern       类型参数可以，a 幻影（thread.eko）
+// 根能力（Out、In、Fs、Spawn、Clock、Random、Env）只能由运行时交给 main
+// stdlib 的运行时 extern 全部 noabort，所以日常 IO 是直箭头 !->；!~> 的来源只有用户 FFI 和 / [] abort
+// main 的能力表 = 它声明的参数，按类型匹配、顺序任意：程序声明哪个有哪个，程序级最小权限
+Out: type = extern
+In: type = extern
+Fs: type = extern
+File: type = extern
+Out.println: (o: Out, s: String) !-> () = extern "eko_out_println" noabort
+In.readline: (i: In) !-> Option String = extern "eko_in_readline" noabort      // EOF 是 None；坏 UTF-8 替换成 U+FFFD，回程校验的唯一例外（借用段）
+Fs.open: (fs: Fs, path: String, mode: String) !-> Result File FsErr = extern "eko_fs_open" noabort     // FsErr 见 errors.eko；path 含 U+0000 → Err (Io)，不给 fopen 截断
+File.read: (f: File) !-> Result String FsErr = extern "eko_file_read" noabort     // 校验 UTF-8：坏字节 Err (BadUtf8)，预期失败不是中止
+File.write: (f: File, s: String) !-> Result () FsErr = extern "eko_file_write" noabort
+// with_open 是 stdlib 的 callback 包装（open + File.with），不是 extern；见 effects.eko 资源节
+
+// 持有不染色：创建闭包是 ->，调用才碰世界；能力也可以存进数据
+Cfg: type = {out: Out, verbose: Bool}
+run: (c: Cfg) !-> () = if c.verbose: c.out.println("cfg")    // 染色因为调用了 c.out，不是因为存了 Out
+
+// ---- 检查器会说
+// x: (Int, Int) -> Int = extern "c_div"
+//   错误：声明 ->，但 extern 没有 pure
+// y: (Int, Int) !-> Int = extern "add" pure
+//   警告：y 可以是 ->
+// z: (Int, Int) !-> Int = extern "c_div"
+//   错误：声明 !->（不中止），但 extern 没有 noabort。用户 FFI 只能是 !~>
+// now: () !-> Int = extern "clock_now" noabort
+//   错误：非 pure extern 没有不透明类型参数。IO 必有来源：Clock: type = extern，now: (c: Clock) !-> Int
+// hash: (o: Out) -> Int = extern "out_hash" pure
+//   错误：pure extern 的签名不能出现不透明类型 Out
+// stdout: Out = extern "stdout"
+//   错误：extern 不能是值
+
+// ---- 入口
+// 这里只要 Out
+main: (o: Out) !-> () =
+    run(Cfg {out: o, verbose: True})
+
+// ---- 测试
+test_extern: test = assert(c_add(2, 3) == 5)

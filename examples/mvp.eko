@@ -1,0 +1,26 @@
+// examples/mvp.eko — 编译器 MVP 子集能检查并运行的东西（范围见 spec/mvp.md）
+// 顶层不可变绑定；函数可以前向引用与递归，顶层值不能前向引用。
+
+big: Int = 9223372036854775807
+
+double: (x: Int) -> Int = x * 2
+
+// 单行 if / else: if 链；分支最后一行是值
+classify: (n: Int) -> String =
+    if n < 0: "negative" else: if n == 0: "zero" else: "positive"
+
+// 块形式的 if，else 换行缩进
+max: (a: Int, b: Int) -> Int =
+    if a > b:
+        a
+    else:
+        b
+
+// 递归（MVP 虚拟机没有尾调用优化，太深会碰到调用深度上限，见 spec/mvp.md）
+factorial: (n: Int) -> Int =
+    if n <= 1: 1 else: n * factorial(n - 1)
+
+// 局部绑定、一元负号、布尔运算短路、比较
+main: () -> Int =
+    ten: Int = max(factorial(3), -factorial(4))
+    double(21) + (if ten >= 6 && big > 0: 0 else: 1)

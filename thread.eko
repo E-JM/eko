@@ -1,0 +1,74 @@
+// thread.eko — 并发与测试能力：两层并行、结构化线程、Test
+// 第一层零语法；第二层靠能力隔离；abort 唯一的吸收点在这里；test 的能力也从这里来。extern 规则与能力见 extern.eko
+// 结构：第一层 -> 第二层 -> 检查器会说 -> 测试能力 -> 入口 -> 测试
+
+// ---- 第一层：纯并行求值，零语法
+// -> 表达式可按任意顺序、在任意核上求值，结果相同
+//   xs.par_map(f) == xs.map(f) 永远成立，所以 par_map 是 ->
+//   只收固定 -> 的回调：pure extern 可以收固定 -> 的回调，回调不逃逸、效应固定
+//   ! 回调并行 = 共享 cell = 竞争，走第二层
+par_map: (xs: [a], f: (a) -> b) -> [b] = extern "eko_par_map" pure
+
+// ---- 第二层：结构化线程 + 能力隔离
+Spawn: type = extern          // 能力：没它开不了线程
+Join: type a = extern         // a 幻影，不变（types.eko 协变）：要混装不同牌子的 Join，先 join 再装
+
+// 运行时给每个线程新鲜的 Out；body 返回 a，join 取
+// body 是 !~>：允许崩，崩在边界被吸收——abort 唯一的吸收点（effects.eko abort 处），主线程 abort 仍杀程序
+// 线程的 Out 缓冲，join 时按 join 顺序吐出：main 的输出与调度无关；未 join 的在退出时按 spawn 序吐
+// 每线程能力只有 Out，不给 Fs：IO 留主线程，线程算完经 Join 回值
+// spawn / join 是运行时原语，不是用户可声明的 extern；这里只列签名
+ThreadErr: type =
+    | Aborted {msg: String}   // 线程里 abort，join 得到
+
+spawn: (sp: Spawn, body: (Out) !~> a) !-> Join a
+join:  (j: Join a) !-> Result a ThreadErr
+
+// 三条规则，都是静态检查：
+//   1. body 不捕获不透明类型的值（能力、Join——封闭集合）
+//   2. body 不捕获 !-> / !~> 类型的值（潜在共享 cell）；~> 可以——没共享状态，只是可能崩
+//   3. 通信只走 Join（Ch 不要：共享 cell + 非确定性，等用例，NOTES.md 推迟清单）
+// 未决：body 直接捕获外层 var cell 不被“捕获值的类型”盖住；初版倾向禁捕获，见 NOTES.md「闭包捕获 var — 未决 · 纯性与 spawn」
+// 结果：线程间只能共享不可变数据，零拷贝；内存竞争为零
+// 调度不确定性不漏进 ->：并行只跑 ->，join 按序；任何"谁先完成谁赢"的原语必然带 bang
+// 先全 spawn 再 join：spawn 后立刻 join 会退化成串行
+// 要"捕获"一段同步代码就开线程：spawn(sp, (_): risky()).join() 得 Result，诚实地是 !->；函数边界不捕获
+
+parallel_sum: (sp: Spawn, a: [Int], b: [Int]) !-> Result Int ThreadErr =
+    ja: Join Int = spawn(sp, (_): a.sum())
+    jb: Join Int = spawn(sp, (_): b.sum())
+    x: Int <- join(ja)
+    y: Int <- join(jb)
+    Ok (x + y)
+
+// ---- 检查器会说
+// spawn(sp, (_): o.println(...))
+//   错误：spawn 的闭包捕获了能力 Out。每线程拿自己的 Out
+// c: () !-> Int = ...
+// spawn(sp, (): c())
+//   错误：spawn 的闭包捕获了 !-> 值 c（可能是共享状态）
+
+// ---- 测试能力：Test
+// test_x: test = body ≡ test_x: (t: Test) !~> () = body。Test 是运行时的不透明能力，满足 extern.eko 三条规则
+Test: type = extern
+Test.out:   (t: Test) !-> Out   = extern "eko_test_out" noabort      // 捕获输出
+Test.fs:    (t: Test) !-> Fs    = extern "eko_test_fs" noabort       // 内存实现
+Test.spawn: (t: Test) !-> Spawn = extern "eko_test_spawn" noabort    // 串行调度器
+// fake 是同一类型的另一个能力实例（另一张 vtable），Fs.open 的 extern 不变；没有 Ch 就没有可观察的非确定性
+// 不用 t 的测试一字不改。运行时把每个 test 放进线程边界：一个 assert 失败只杀那个测试
+
+// ---- 入口
+// 这里要 Out 和 Spawn
+main: (o: Out, sp: Spawn) !-> () =
+    case parallel_sum(sp, [1, 2, 3], [4, 5]):
+        Ok n  -> o.println("{n}")
+        Err e -> o.println("{e}")
+
+// ---- 测试
+test_par_map: test = assert([1, 2, 3].par_map((x): x * 2) == [2, 4, 6])   // 结果与调度无关
+
+test_spawn: test =
+    sp: Spawn = t.spawn()                       // 串行调度器
+    case parallel_sum(sp, [1, 2, 3], [4, 5]):
+        Ok n  -> assert(n == 15)
+        Err _ -> abort("should be Ok")
