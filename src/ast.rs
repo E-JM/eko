@@ -150,14 +150,24 @@ pub enum TypeKind {
         ret: Option<Box<Type>>,
         arrow: Option<ArrowKind>,
     },
-    /// `[T]`、`(A, B)`、`Head A B`：认识但不支持，类型检查报 `E4001`。
+    /// `[T]`：list 类型，元素类型具体（M3b）。
     List(Box<Type>),
+    /// `(A, B)`：元组类型，至少两个元素；`(A)` 是括号，不是元组。
     Tuple(Vec<Type>),
+    /// `{x: T, ...}`：结构记录类型；字段顺序不影响类型相等（M3b）。
+    Record(Vec<TypeRecordField>),
+    /// `Head A B`：泛型类型应用，类型检查报 `E4001`。
     App {
         head: Ident,
         args: Vec<Type>,
     },
     Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeRecordField {
+    pub name: Ident,
+    pub ty: Type,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +235,12 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// `(a, b, ...)`：元组字面量，至少两个元素；`(a)` 是括号表达式。
+    Tuple(Vec<Expr>),
+    /// `[a, b, ...]`：list 字面量；空 list `[]` 的类型由检查位确定（M3b）。
+    List(Vec<Expr>),
+    /// `{x: 1, ...}`：记录字面量，至少一个字段；字段顺序不影响结构相等。
+    Record(Vec<RecordField>),
     /// `(x, y): body`。参数类型不写，由期望的函数类型确定（M3a）。
     Lambda {
         params: Vec<LambdaParam>,
@@ -248,6 +264,12 @@ pub enum ExprKind {
 pub enum Var {
     Top(DefId),
     Local(LocalId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordField {
+    pub name: Ident,
+    pub value: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,6 +315,8 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    /// `++`：String 连接与持久化 list 连接共用（M3b）。
+    Concat,
 }
 
 impl BinaryOp {
@@ -312,6 +336,7 @@ impl BinaryOp {
             BinaryOp::Ge => ">=",
             BinaryOp::And => "&&",
             BinaryOp::Or => "||",
+            BinaryOp::Concat => "++",
         }
     }
 }

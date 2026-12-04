@@ -24,6 +24,19 @@ pub enum Instr {
     Gt,
     Le,
     Ge,
+    /// 持久化连接（`++`）：弹出两个 String 或两个 list，压入拼接结果；原值不动。
+    Concat,
+    /// 弹出 n 个元素（先压的在下），组成 tuple 压栈。
+    MakeTuple(u32),
+    /// 弹出 n 个元素（先压的在下），组成 list 压栈。
+    MakeList(u32),
+    /// 弹出 2n 个值（字段名 Str 常量与字段值交替，先压的在下），组成记录压栈；
+    /// 字段按名字排序，结构相等与字面量字段顺序无关。
+    MakeRecord(u32),
+    /// 弹出记录，压入字段的值；操作数是字段名（Str）在常量池里的下标。
+    GetField(u32),
+    /// 弹出 n 个值（先压的在下），按插值显示规则格式化成 String 并拼接。
+    MakeStr(u32),
     Jump(u32),
     /// 弹出条件；为 `False` 时跳转，否则顺序执行。
     JumpIfFalse(u32),
@@ -75,6 +88,12 @@ impl fmt::Display for Instr {
             Instr::Gt => f.write_str("gt"),
             Instr::Le => f.write_str("le"),
             Instr::Ge => f.write_str("ge"),
+            Instr::Concat => f.write_str("concat"),
+            Instr::MakeTuple(n) => write!(f, "make_tuple {n}"),
+            Instr::MakeList(n) => write!(f, "make_list {n}"),
+            Instr::MakeRecord(n) => write!(f, "make_record {n}"),
+            Instr::GetField(i) => write!(f, "get_field #{i}"),
+            Instr::MakeStr(n) => write!(f, "make_str {n}"),
             Instr::Jump(t) => write!(f, "jump {t}"),
             Instr::JumpIfFalse(t) => write!(f, "jump_if_false {t}"),
             Instr::Call { target, argc } => write!(f, "call fn{target} argc={argc}"),

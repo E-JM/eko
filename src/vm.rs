@@ -119,7 +119,8 @@ fn execute(
             | Instr::Lt
             | Instr::Gt
             | Instr::Le
-            | Instr::Ge => {
+            | Instr::Ge
+            | Instr::Concat => {
                 let rhs = stack
                     .pop()
                     .ok_or_else(|| internal("二元运算缺少右操作数", span))?;
@@ -128,6 +129,71 @@ fn execute(
                     .ok_or_else(|| internal("二元运算缺少左操作数", span))?;
                 let value = binary(instr, lhs, rhs).map_err(|m| internal(m, span))?;
                 stack.push(value);
+            }
+            Instr::MakeTuple(n) | Instr::MakeList(n) => {
+                let elems = pop_n(&mut stack, n, span)?;
+                let value = if matches!(instr, Instr::MakeTuple(_)) {
+                    Value::Tuple(Rc::new(elems))
+                } else {
+                    Value::List(Rc::new(elems))
+                };
+                stack.push(value);
+            }
+            Instr::MakeRecord(n) => {
+                // 栈布局：[字段名, 值, 字段名, 值, …]，先压的在下；lower 已按字段名排序。
+                let items = pop_n(&mut stack, n.saturating_mul(2), span)?;
+                let mut fields = Vec::with_capacity(n as usize);
+                let mut iter = items.into_iter();
+                while let Some(name) = iter.next() {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| internal("记录构造缺少字段值", span))?;
+                    let Value::Str(name) = name else {
+                        return Err(internal(format!("记录字段名不是 String：{name:?}"), span));
+                    };
+                    fields.push((name.to_string(), value));
+                }
+                // 字段顺序是结构相等的一部分：排序是 VM 不变量，不信任字节码。
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                stack.push(Value::Record(Rc::new(fields)));
+            }
+            Instr::GetField(idx) => {
+                let name = chunk
+                    .constants
+                    .get(idx as usize)
+                    .ok_or_else(|| internal("字段名常量索引越界", span))?;
+                let Value::Str(name) = name else {
+                    return Err(internal("字段名常量不是 String", span));
+                };
+                let record = stack
+                    .pop()
+                    .ok_or_else(|| internal("字段访问缺少记录值", span))?;
+                let Value::Record(fields) = record else {
+                    return Err(internal(format!("字段访问需要记录，得到 {record:?}"), span));
+                };
+                match fields.iter().find(|(n, _)| n == name.as_ref()) {
+                    Some((_, value)) => stack.push(value.clone()),
+                    None => {
+                        return Err(internal(
+                            format!("记录没有字段 `{name}`：检查器应已在代码生成前拒绝"),
+                            span,
+                        ))
+                    }
+                }
+            }
+            Instr::MakeStr(n) => {
+                let parts = pop_n(&mut stack, n, span)?;
+                let mut out = String::new();
+                for part in &parts {
+                    if part.contains_closure() {
+                        return Err(internal(
+                            "函数值不能插值：类型检查应已在代码生成前拒绝",
+                            span,
+                        ));
+                    }
+                    out.push_str(&part.to_string());
+                }
+                stack.push(Value::Str(Rc::from(out.as_str())));
             }
             Instr::Neg => {
                 let operand = stack
@@ -321,9 +387,14 @@ fn call_depth_error(span: Option<Span>) -> RunError {
 
 /// 弹出栈顶 `argc` 个实参（保持顺序）。
 fn pop_args(stack: &mut Vec<Value>, argc: u32, span: Option<Span>) -> Result<Vec<Value>, RunError> {
-    let n = argc as usize;
+    pop_n(stack, argc, span)
+}
+
+/// 弹出栈顶 `n` 个值（保持顺序）。
+fn pop_n(stack: &mut Vec<Value>, n: u32, span: Option<Span>) -> Result<Vec<Value>, RunError> {
+    let n = n as usize;
     if stack.len() < n {
-        return Err(internal("实参数量超过栈深", span));
+        return Err(internal("栈上的值数量不足", span));
     }
     Ok(stack.split_off(stack.len() - n))
 }
@@ -371,24 +442,42 @@ fn pop_closure_call<'a>(
 fn binary(op: Instr, lhs: Value, rhs: Value) -> Result<Value, String> {
     use Instr::*;
     use Value::*;
+    // 函数值不可比较：类型检查拒绝（E4001），容器里的闭包也不能偷偷按指针比较；
+    // 走到这里只能是编译器 bug。
+    if matches!(op, Eq | Ne) && (lhs.contains_closure() || rhs.contains_closure()) {
+        return Err("函数值（含容器里的闭包）不能比较相等".to_string());
+    }
     Ok(match (op, lhs, rhs) {
         (Add, Int(a), Int(b)) => Int(a + b),
         (Sub, Int(a), Int(b)) => Int(a - b),
         (Mul, Int(a), Int(b)) => Int(a * b),
-        // 函数相等设计未定义：类型检查拒绝（E4001），走到这里只能是编译器 bug。
-        (Eq | Ne, Closure(_), _) | (Eq | Ne, _, Closure(_)) => {
-            return Err("函数值不能比较相等".to_string())
+        // 持久化连接：原值不动，结果总是新值。
+        (Concat, Str(a), Str(b)) => {
+            let mut out = String::with_capacity(a.len() + b.len());
+            out.push_str(&a);
+            out.push_str(&b);
+            Str(Rc::from(out.as_str()))
+        }
+        (Concat, List(a), List(b)) => {
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            out.extend(a.iter().cloned());
+            out.extend(b.iter().cloned());
+            List(Rc::new(out))
         }
         (Eq, a, b) => Bool(a == b),
         (Ne, a, b) => Bool(a != b),
         (Lt, Int(a), Int(b)) => Bool(a < b),
         (Lt, Str(a), Str(b)) => Bool(a < b),
+        (Lt, Char(a), Char(b)) => Bool(a < b),
         (Gt, Int(a), Int(b)) => Bool(a > b),
         (Gt, Str(a), Str(b)) => Bool(a > b),
+        (Gt, Char(a), Char(b)) => Bool(a > b),
         (Le, Int(a), Int(b)) => Bool(a <= b),
         (Le, Str(a), Str(b)) => Bool(a <= b),
+        (Le, Char(a), Char(b)) => Bool(a <= b),
         (Ge, Int(a), Int(b)) => Bool(a >= b),
         (Ge, Str(a), Str(b)) => Bool(a >= b),
+        (Ge, Char(a), Char(b)) => Bool(a >= b),
         (op, a, b) => return Err(format!("{op:?} 的操作数类型不对：{a:?}、{b:?}")),
     })
 }
@@ -583,6 +672,178 @@ main: () -> Bool =
     }
 
     #[test]
+    fn tco_with_data_beyond_depth_limit_and_data_thunk_caches_once() {
+        // M3b 组合覆盖 1：每帧都构造新 record（含 tuple 与 list 字段）的尾递归，深度
+        // 1_000_000 远超 MAX_CALL_DEPTH(100_000) 仍正常完成并返回最后一帧的数据 ——
+        // 尾调用复用帧，`stack.truncate(base)` 之后新数据值照常传递；若是普通调用
+        //（push 帧），到 100_000 层就会提前失败（见下面的对照）。
+        let src = "step: (n: Int, acc: {k: Int, t: (Int, String), xs: [Int]}) -> {k: Int, t: (Int, String), xs: [Int]} =\n    if n == 0:\n        acc\n    else:\n        k1: Int = acc.k + 1\n        step(n - 1, {k: k1, t: (k1, \"go\"), xs: [k1]})\nmain: () -> {k: Int, t: (Int, String), xs: [Int]} = step(1000000, {k: 0, t: (0, \"go\"), xs: [0]})\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        let expected = Value::Record(Rc::new(vec![
+            ("k".into(), int(1_000_000)),
+            (
+                "t".into(),
+                Value::Tuple(Rc::new(vec![int(1_000_000), Value::Str("go".into())])),
+            ),
+            ("xs".into(), Value::List(Rc::new(vec![int(1_000_000)]))),
+        ]));
+        assert_eq!(run(&bytecode, entry).unwrap(), expected);
+
+        // 对照：同样的每帧建新 record，但调用不在尾位置 —— 帧不复用，超过
+        // MAX_CALL_DEPTH 报 Runtime（而非 Internal），反衬上面跑完只能靠帧复用。
+        let src = "rise: (n: Int, acc: {k: Int, xs: [Int]}) -> Int = 1 + rise(n - 1, {k: acc.k + 1, xs: [acc.k + 1]})\nmain: () -> Int = rise(1000000, {k: 0, xs: [0]})\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        match run(&bytecode, entry) {
+            Err(RunError::Runtime { message, .. }) => {
+                assert!(message.contains("调用深度"), "{message}");
+            }
+            other => panic!("expected runtime depth error, got {other:?}"),
+        }
+
+        // M3b 组合覆盖 2：含 list / record 的顶层值在多次引用、函数实参、闭包实参、
+        // 闭包体引用里都只求值一次（run_counting 计数），且缓存值的结构不变。
+        let src = "data: {xs: [Int], p: {a: Int, tag: String}} = {xs: [1, 2] ++ [3], p: {a: 40, tag: \"k\"}}\nread: (r: {xs: [Int], p: {a: Int, tag: String}}) -> Int = r.p.a + r.p.a\nmain: () -> {xs: [Int], p: {a: Int, tag: String}} =\n    direct: Int = data.p.a\n    viaFunc: Int = read(data)\n    viaClosure: Int =\n        f: ({xs: [Int], p: {a: Int, tag: String}}) -> Int = (r): r.p.a\n        g: (Int) -> Int = (x): x + data.p.a\n        f(data) + g(0)\n    gate: Bool = (direct + viaFunc + viaClosure) == 200 && data.xs == [1, 2, 3] && data.p.tag == \"k\"\n    if gate: data else: {xs: [0], p: {a: 0, tag: \"no\"}}\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        let (result, counts) = run_counting(&bytecode, entry);
+        let expected = Value::Record(Rc::new(vec![
+            (
+                "p".into(),
+                Value::Record(Rc::new(vec![
+                    ("a".into(), int(40)),
+                    ("tag".into(), Value::Str("k".into())),
+                ])),
+            ),
+            (
+                "xs".into(),
+                Value::List(Rc::new(vec![int(1), int(2), int(3)])),
+            ),
+        ]));
+        assert_eq!(result.unwrap(), expected, "缓存值结构不变");
+        let data_idx = bytecode
+            .functions
+            .iter()
+            .position(|c| c.name == "data")
+            .expect("data 的 thunk chunk");
+        assert_eq!(counts[data_idx], 1, "多次引用后 data 只求值一次");
+        assert_eq!(
+            counts.iter().sum::<usize>(),
+            1,
+            "缓存生效：整次运行只发生一次 thunk 求值"
+        );
+        let main_idx = bytecode
+            .functions
+            .iter()
+            .position(|c| c.name == "main")
+            .expect("main chunk");
+        assert_eq!(counts[main_idx], 0, "main 是普通函数，不是值 thunk");
+    }
+
+    #[test]
+    fn tuples_lists_and_records_end_to_end() {
+        // 字面量、字段访问、结构相等、作为参数与返回值
+        let src = "origin: {x: Int, y: Int} = {x: 0, y: 0}\npair: (Int, String) = (42, \"answer\")\nshift: (p: {x: Int, y: Int}) -> {x: Int, y: Int} = {x: p.x + 1, y: p.y + 1}\nnorm2: (p: {x: Int, y: Int}) -> Int = p.x * p.x + p.y * p.y\nmain: () -> Int = norm2(shift(origin)) + (if pair == (42, \"answer\"): 40 else: 0)\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+        // 记录字段顺序无关：字面量顺序不同也结构相等
+        assert_eq!(
+            driver::run_source("main: () -> Bool = {y: 2, x: 1} == {x: 1, y: 2}\n").unwrap(),
+            Value::Bool(true)
+        );
+        // 嵌套记录与嵌套 list
+        let src = "main: () -> Bool =\n    a: {p: {x: Int, y: Int}, xs: [Int]} = {p: {x: 1, y: 2}, xs: [3, 4]}\n    b: {p: {x: Int, y: Int}, xs: [Int]} = {xs: [3, 4], p: {y: 2, x: 1}}\n    a == b && a.p.y == 2 && [[1], []] == [[1], []] && [[1]] != [[2]]\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // 空 list 的比较与拼接
+        let src = "main: () -> Bool =\n    xs: [Int] = []\n    ys: [Int] = [1]\n    xs == [] && [] ++ ys == [1] && ys ++ [] == [1] && xs ++ xs == []\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // main 返回数据的显示（开发期工具行为，与插值一致）
+        assert_eq!(
+            driver::run_source("main: () -> [String] = [\"a\", \"b\"]\n")
+                .unwrap()
+                .to_string(),
+            "[\"a\", \"b\"]"
+        );
+        assert_eq!(
+            driver::run_source("main: () -> (Int, Char) = (1, '中')\n")
+                .unwrap()
+                .to_string(),
+            "(1, '中')"
+        );
+    }
+
+    #[test]
+    fn list_concat_is_persistent() {
+        // ++ 返回新 list，原值不动（core.eko 持久化语义；初期复制实现）
+        let src = "main: () -> Bool =\n    xs: [Int] = [1, 2]\n    ys: [Int] = xs ++ [3]\n    zs: [Int] = [0] ++ xs\n    xs == [1, 2] && ys == [1, 2, 3] && zs == [0, 1, 2] && ys ++ [4] == [1, 2, 3, 4]\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // 尾递归 append：core.eko 的 build；从 n 往下 append，结果是降序
+        let src = "build: (n: Int, acc: [Int]) -> [Int] = if n == 0: acc else: build(n - 1, acc ++ [n])\nmain: () -> Bool = build(5, []) == [5, 4, 3, 2, 1]\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // String ++
+        assert_eq!(
+            driver::run_source("main: () -> String = \"eko\" ++ \"-\" ++ \"lang\"\n").unwrap(),
+            Value::Str("eko-lang".into())
+        );
+    }
+
+    #[test]
+    fn chars_compare_by_code_point() {
+        let src = "main: () -> Bool = '0' < '9' && '9' < 'A' && 'A' < 'Z' && 'Z' < 'a' && 'a' < 'z' && 'z' < '中' && 'a' == 'a' && 'a' != 'b'\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // 转义字符与 Unicode 转义
+        let src =
+            "main: () -> Bool = '\\u{4e2d}' == '中' && '\\n' != ' ' && '\\u{10FFFF}' > '中'\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+    }
+
+    #[test]
+    fn interpolation_evaluates_expressions() {
+        // Int / Bool / String / Char / Unit 与数据值的显示
+        let src = "main: () -> String =\n    n: Int = 42\n    b: Bool = n > 40\n    c: Char = '中'\n    xs: [Int] = [1, 2]\n    p: {x: Int, y: String} = {y: \"why\", x: 7}\n    t: (Int, Char) = (n, c)\n    u: () = ()\n    \"n={n} b={b} c={c} xs={xs} p={p} t={t} u={u} expr={n + 1}\"\n";
+        assert_eq!(
+            driver::run_source(src).unwrap(),
+            Value::Str(
+                "n=42 b=True c=中 xs=[1, 2] p={x: 7, y: \"why\"} t=(42, '中') u=() expr=43".into()
+            )
+        );
+        // 插值里调用函数与闭包
+        let src = "double: (x: Int) -> Int = x * 2\nmake_adder: (n: Int) -> (Int) -> Int = (x): x + n\nmain: () -> String =\n    add2: (Int) -> Int = make_adder(2)\n    \"{double(21)} {add2(40)} {make_adder(1)(2)}\"\n";
+        assert_eq!(
+            driver::run_source(src).unwrap(),
+            Value::Str("42 42 3".into())
+        );
+        // 嵌套插值（插值以标识符开始，内层字符串再插值）
+        let src = "show: (s: String) -> String = s\nmain: () -> String =\n    x: Int = 2\n    \"a {show(\"b {x}\")} c\"\n";
+        assert_eq!(
+            driver::run_source(src).unwrap(),
+            Value::Str("a b 2 c".into())
+        );
+        // 无插值的字符串仍是常量
+        assert_eq!(
+            driver::run_source("main: () -> String = \"plain\"\n").unwrap(),
+            Value::Str("plain".into())
+        );
+    }
+
+    #[test]
+    fn data_flows_through_closures_and_tail_calls() {
+        // 数据被闭包捕获：记录与 list 作为捕获值
+        let src = "offsets: (base: {x: Int, y: Int}) -> ({x: Int, y: Int}) -> {x: Int, y: Int} =\n    (p): {x: p.x + base.x, y: p.y + base.y}\nmain: () -> Int =\n    base: {x: Int, y: Int} = {x: 40, y: 2}\n    add: ({x: Int, y: Int}) -> {x: Int, y: Int} = offsets(base)\n    moved: {x: Int, y: Int} = add({x: 0, y: 0})\n    moved.x + moved.y\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+        // 数据跨函数与尾调用传递：尾递归构造 list，累加器是 record。
+        //（++ 是复制实现，逐元素追加是 O(n²)，这里用能覆盖语义的小规模。）
+        let src = "build: (n: Int, acc: [Int]) -> [Int] = if n == 0: acc else: build(n - 1, acc ++ [n])\nstep: (n: Int, acc: {sum: Int, xs: [Int]}) -> {sum: Int, xs: [Int]} =\n    if n == 0: acc else: step(n - 1, {sum: acc.sum + n, xs: acc.xs ++ [n]})\nmain: () -> Int =\n    r: {sum: Int, xs: [Int]} = step(1000, {sum: 0, xs: []})\n    if build(3, []) == [3, 2, 1] && r.xs == build(1000, []): r.sum else: 0 - 1\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(500500));
+        // 闭包返回数据、数据再被闭包捕获（嵌套闭包经外层传捕获）
+        let src = "make: (xs: [Int]) -> (Int) -> [Int] =\n    (n): xs ++ [n]\nmain: () -> Bool =\n    f: (Int) -> [Int] = make([1])\n    f(2) == [1, 2] && f(3) == [1, 3]\n";
+        assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
+        // 记录字段里的闭包被调用，闭包捕获记录：80 - 41 + 3 = 42
+        let src = "adder: (n: Int) -> {add: (Int) -> Int, base: Int} =\n    {add: (x): x + n, base: n}\nmain: () -> Int =\n    r: {add: (Int) -> Int, base: Int} = adder(40)\n    r.add(r.base) - r.add(1) + 3\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+        // 数据在 if 分支与块之间流动（tuple 索引是 M4，这里用记录字段）
+        let src = "main: () -> Int =\n    xs: [Int] = if True: [1, 2] else: []\n    t: {first: Int, rest: [Int]} = {first: 1, rest: xs ++ [3]}\n    if t.rest == [1, 2, 3]: t.first + 41 else: 0\n";
+        assert_eq!(driver::run_source(src).unwrap(), int(42));
+    }
+
+    #[test]
     fn broken_bytecode_is_an_internal_error() {
         let chunk = |code: Vec<Instr>, constants: Vec<Value>| BytecodeProgram {
             functions: vec![Chunk {
@@ -639,6 +900,50 @@ main: () -> Bool =
             run(&closure_eq, 0),
             Err(RunError::Internal { .. })
         ));
+        // 容器里的闭包也不能偷偷按指针比较：list([closure]) == list([closure]) 是内部错误
+        let container_eq = chunk(
+            vec![
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0,
+                },
+                Instr::MakeList(1),
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0,
+                },
+                Instr::MakeList(1),
+                Instr::Eq,
+                Instr::Return,
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            run(&container_eq, 0),
+            Err(RunError::Internal { .. })
+        ));
+        // 函数值插值：类型检查应已拒绝
+        let closure_interp = chunk(
+            vec![
+                Instr::MakeClosure {
+                    target: 0,
+                    n_captures: 0,
+                },
+                Instr::MakeStr(1),
+                Instr::Return,
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            run(&closure_interp, 0),
+            Err(RunError::Internal { .. })
+        ));
+        // 字段访问作用在非记录值上
+        let bad_field = chunk(
+            vec![Instr::Const(0), Instr::GetField(1), Instr::Return],
+            vec![Value::Int(1.into()), Value::Str("x".into())],
+        );
+        assert!(matches!(run(&bad_field, 0), Err(RunError::Internal { .. })));
         // 间接调用非闭包值
         let bad_indirect = chunk(
             vec![

@@ -155,6 +155,16 @@ fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
         }
         ExprKind::Block(block) => block_top_refs(block, out),
         ExprKind::Member { obj, .. } => expr_top_refs(obj, out),
+        ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+            for e in elems {
+                expr_top_refs(e, out);
+            }
+        }
+        ExprKind::Record(fields) => {
+            for f in fields {
+                expr_top_refs(&f.value, out);
+            }
+        }
         ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Local(_)) | ExprKind::Error => {}
     }
 }
@@ -367,6 +377,16 @@ impl Resolution {
                 scopes.pop();
             }
             ExprKind::Member { obj, .. } => self.resolve_expr(obj, scopes, ctx),
+            ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+                for e in elems {
+                    self.resolve_expr(e, scopes, ctx);
+                }
+            }
+            ExprKind::Record(fields) => {
+                for f in fields {
+                    self.resolve_expr(&mut f.value, scopes, ctx);
+                }
+            }
             ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Error => {}
         }
     }
@@ -657,6 +677,48 @@ mod tests {
             ),
             vec![codes::FORWARD_REF]
         );
+    }
+
+    #[test]
+    fn names_inside_data_literals_resolve() {
+        // 名字解析递归进 tuple / list / record 字面量与插值；未定义名字照样报
+        assert_eq!(
+            codes_of("f: () -> (Int, Int) = (x, 1)\n"),
+            vec![codes::UNDEFINED_NAME]
+        );
+        assert_eq!(
+            codes_of("f: () -> [Int] = [1, x]\n"),
+            vec![codes::UNDEFINED_NAME]
+        );
+        assert_eq!(
+            codes_of("f: () -> {x: Int} = {x: nope}\n"),
+            vec![codes::UNDEFINED_NAME]
+        );
+        assert_eq!(
+            codes_of("f: () -> String = \"{nope}\"\n"),
+            vec![codes::UNDEFINED_NAME]
+        );
+        // 数据字面量里的绑定与捕获：lambda 捕获经 record 字段传递
+        let (program, r) = resolved(
+            "make: (n: Int) -> {f: (Int) -> Int} = {f: (x): x + n}\nmain: () -> Int = make(1).f(2)\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let n = f.params[0].local.unwrap();
+        let [BlockItem::Expr(record)] = &f.body.items[..] else {
+            panic!()
+        };
+        let ExprKind::Record(fields) = &record.kind else {
+            panic!()
+        };
+        let ExprKind::Lambda { body, .. } = &fields[0].value.kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Local(LocalId(1)), Var::Local(n)]);
     }
 
     #[test]

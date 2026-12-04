@@ -145,14 +145,19 @@ impl<'a> FuncBuilder<'a> {
         }
     }
 
-    fn const_(&mut self, value: Value, span: Span) {
-        let idx = match self.constants.iter().position(|c| *c == value) {
+    /// 常量池下标（去重）；不生成指令。
+    fn const_index(&mut self, value: Value) -> u32 {
+        match self.constants.iter().position(|c| *c == value) {
             Some(i) => i as u32,
             None => {
                 self.constants.push(value);
                 (self.constants.len() - 1) as u32
             }
-        };
+        }
+    }
+
+    fn const_(&mut self, value: Value, span: Span) {
+        let idx = self.const_index(value);
         self.emit(Instr::Const(idx), span);
     }
 
@@ -320,16 +325,29 @@ impl<'a> FuncBuilder<'a> {
             ExprKind::Lit(Lit::Bool(b)) => self.const_(Value::Bool(*b), e.span),
             ExprKind::Lit(Lit::Unit) => self.const_(Value::Unit, e.span),
             ExprKind::Lit(Lit::Str(parts)) => {
-                let mut text = String::new();
-                for part in parts {
-                    match part {
-                        StrPart::Text(s) => text.push_str(s),
-                        StrPart::Interp(_) => self.internal(e.span, "字符串插值不应进入代码生成"),
+                if parts.iter().all(|p| matches!(p, StrPart::Text(_))) {
+                    // 无插值：纯文本常量。
+                    let mut text = String::new();
+                    for part in parts {
+                        if let StrPart::Text(s) = part {
+                            text.push_str(s);
+                        }
                     }
+                    self.const_(Value::Str(Rc::from(text.as_str())), e.span);
+                } else {
+                    // 插值：文本段与表达式值交替压栈，MakeStr 按显示规则拼接。
+                    for part in parts {
+                        match part {
+                            StrPart::Text(s) => {
+                                self.const_(Value::Str(Rc::from(s.as_str())), e.span)
+                            }
+                            StrPart::Interp(inner) => self.expr(inner),
+                        }
+                    }
+                    self.emit(Instr::MakeStr(parts.len() as u32), e.span);
                 }
-                self.const_(Value::Str(Rc::from(text.as_str())), e.span)
             }
-            ExprKind::Lit(Lit::Char(_)) => self.internal(e.span, "Char 字面量不应进入代码生成"),
+            ExprKind::Lit(Lit::Char(c)) => self.const_(Value::Char(*c), e.span),
             ExprKind::Name(_) => self.internal(e.span, "名字没有经过名称解析"),
             ExprKind::Var(Var::Local(local)) => {
                 let slot = self.existing_slot(*local, e.span);
@@ -391,7 +409,38 @@ impl<'a> FuncBuilder<'a> {
                 self.patch(to_end);
             }
             ExprKind::Block(inner) => self.block(inner, false),
-            ExprKind::Member { .. } => self.internal(e.span, "字段访问不应进入代码生成"),
+            ExprKind::Tuple(elems) => {
+                for elem in elems {
+                    self.expr(elem);
+                }
+                self.emit(Instr::MakeTuple(elems.len() as u32), e.span);
+            }
+            ExprKind::List(elems) => {
+                for elem in elems {
+                    self.expr(elem);
+                }
+                self.emit(Instr::MakeList(elems.len() as u32), e.span);
+            }
+            ExprKind::Record(fields) => {
+                // 字段按名字排序压栈（字段名常量与值交替），与检查器的结构类型一致；
+                // 字面量的书写顺序不影响结构相等。
+                let mut sorted: Vec<&RecordField> = fields.iter().collect();
+                sorted.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+                for field in sorted {
+                    self.const_(
+                        Value::Str(Rc::from(field.name.name.as_str())),
+                        field.name.span,
+                    );
+                    self.expr(&field.value);
+                }
+                self.emit(Instr::MakeRecord(fields.len() as u32), e.span);
+            }
+            ExprKind::Member { obj, name } => {
+                // 检查器保证 obj 是记录且字段存在（其余 `.` 已在 E4001 拒绝）。
+                self.expr(obj);
+                let idx = self.const_index(Value::Str(Rc::from(name.name.as_str())));
+                self.emit(Instr::GetField(idx), e.span);
+            }
             ExprKind::Error => self.internal(e.span, "错误节点不应进入代码生成"),
         }
     }
@@ -429,6 +478,7 @@ impl<'a> FuncBuilder<'a> {
                 self.patch(to_end);
                 return;
             }
+            BinaryOp::Concat => Instr::Concat,
             BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
                 self.internal(span, format!("运算符 `{}` 不应进入代码生成", op.symbol()));
                 return;
@@ -502,6 +552,16 @@ fn collect_used_expr(expr: &Expr, out: &mut Vec<LocalId>) {
         }
         ExprKind::Block(inner) => collect_used_block(inner, out),
         ExprKind::Member { obj, .. } => collect_used_expr(obj, out),
+        ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+            for e in elems {
+                collect_used_expr(e, out);
+            }
+        }
+        ExprKind::Record(fields) => {
+            for f in fields {
+                collect_used_expr(&f.value, out);
+            }
+        }
         ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Top(_)) | ExprKind::Error => {}
     }
 }
@@ -550,6 +610,16 @@ fn collect_declared_expr(expr: &Expr, out: &mut HashSet<LocalId>) {
             }
         }
         ExprKind::Member { obj, .. } => collect_declared_expr(obj, out),
+        ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+            for e in elems {
+                collect_declared_expr(e, out);
+            }
+        }
+        ExprKind::Record(fields) => {
+            for f in fields {
+                collect_declared_expr(&f.value, out);
+            }
+        }
         // 嵌套 lambda 的绑定归它自己的帧，这里不算。
         ExprKind::Lambda { .. }
         | ExprKind::Lit(_)
@@ -754,6 +824,71 @@ mod tests {
             bc.functions[1].code,
             vec![Instr::Call { target: 0, argc: 0 }, Instr::Return]
         );
+    }
+
+    #[test]
+    fn data_literals_and_interpolation_compile_to_data_instructions() {
+        // 记录字面量：字段按名字排序压栈（名字常量与值交替）；字段访问用 GetField。
+        let bc = lower_ok("f: () -> Int =\n    r: {y: Int, x: Int} = {y: 2, x: 1}\n    r.x\n");
+        let chunk = &bc.functions[0];
+        assert_eq!(
+            chunk.code,
+            vec![
+                Instr::Const(0), // "x"
+                Instr::Const(1), // 1
+                Instr::Const(2), // "y"
+                Instr::Const(3), // 2
+                Instr::MakeRecord(2),
+                Instr::StoreLocal(0),
+                Instr::LoadLocal(0),
+                Instr::GetField(0),
+                Instr::Return,
+            ]
+        );
+        assert_eq!(
+            chunk.constants,
+            vec![
+                Value::Str("x".into()),
+                Value::Int(1.into()),
+                Value::Str("y".into()),
+                Value::Int(2.into())
+            ]
+        );
+        // tuple / list / ++
+        let bc = lower_ok("f: () -> (Int, [Int]) = (1, [2] ++ [])\n");
+        let chunk = &bc.functions[0];
+        assert_eq!(
+            chunk.code,
+            vec![
+                Instr::Const(0),
+                Instr::Const(1),
+                Instr::MakeList(1),
+                Instr::MakeList(0),
+                Instr::Concat,
+                Instr::MakeTuple(2),
+                Instr::Return,
+            ]
+        );
+        // 插值：文本段与表达式值交替压栈后 MakeStr；无插值仍是常量
+        let bc = lower_ok("f: (n: Int) -> String = \"a {n + 1} b\"\n");
+        let chunk = &bc.functions[0];
+        assert_eq!(
+            chunk.code,
+            vec![
+                Instr::Const(0), // "a "
+                Instr::LoadLocal(0),
+                Instr::Const(1), // 1
+                Instr::Add,
+                Instr::Const(2), // " b"
+                Instr::MakeStr(3),
+                Instr::Return,
+            ]
+        );
+        let bc = lower_ok("f: () -> String = \"plain\"\n");
+        assert_eq!(bc.functions[0].code, vec![Instr::Const(0), Instr::Return]);
+        // Char 是常量
+        let bc = lower_ok("f: () -> Char = '中'\n");
+        assert_eq!(bc.functions[0].constants, vec![Value::Char('中')]);
     }
 
     #[test]

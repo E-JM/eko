@@ -38,6 +38,8 @@ fn infix(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
         Ge => (BinaryOp::Ge, 5, 6),
         Plus => (BinaryOp::Add, 7, 8),
         Minus => (BinaryOp::Sub, 7, 8),
+        // `++` 与 `+` 同档，左结合（设计未定优先级，见 spec/grammar.md）。
+        PlusPlus => (BinaryOp::Concat, 7, 8),
         Star => (BinaryOp::Mul, 9, 10),
         Slash => (BinaryOp::Div, 9, 10),
         Percent => (BinaryOp::Rem, 9, 10),
@@ -75,6 +77,12 @@ fn expr_depth(expr: &Expr) -> u32 {
             }
             ExprKind::Block(b) => stack.extend(block_exprs(b).map(|e| (e, d + 1))),
             ExprKind::Member { obj, .. } => stack.push((obj, d + 1)),
+            ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+                stack.extend(elems.iter().map(|e| (e, d + 1)));
+            }
+            ExprKind::Record(fields) => {
+                stack.extend(fields.iter().map(|f| (&f.value, d + 1)));
+            }
             ExprKind::Lit(Lit::Str(parts)) => {
                 stack.extend(parts.iter().filter_map(|p| match p {
                     StrPart::Interp(inner) => Some((inner.as_ref(), d + 1)),
@@ -108,6 +116,8 @@ struct Parser {
     in_if_cond: bool,
     /// 条件内普通括号的相对深度；只有根部括号享有上面的歧义豁免。
     if_cond_parens: usize,
+    /// 最近一次 `bump` 是否消费了 `Dedent`（块体表达式已经随它结束）。
+    last_bump_was_dedent: bool,
 }
 
 fn error_decl(name: Ident, span: Span) -> Decl {
@@ -136,6 +146,7 @@ impl Parser {
             depth_reported: false,
             in_if_cond: false,
             if_cond_parens: 0,
+            last_bump_was_dedent: false,
         }
     }
 
@@ -171,6 +182,7 @@ impl Parser {
     /// 取走当前 token；停在 `Eof` 上重复调用只会得到 `Eof`。
     fn bump(&mut self) -> Token {
         let span = self.tokens[self.pos].span;
+        self.last_bump_was_dedent = self.tokens[self.pos].kind == TokenKind::Dedent;
         if self.tokens[self.pos].kind == TokenKind::Eof {
             return Token {
                 kind: TokenKind::Eof,
@@ -702,7 +714,11 @@ impl Parser {
             };
         }
         let expr = self.parse_expr(0);
-        self.end_of_line();
+        // 块体 lambda / if 已消费自己的 Dedent，当前 token 属于外层块的下一块项。
+        // 其他 RHS 仍要求显式行尾，不能把同一行的多余 token 放过去。
+        if !self.last_bump_was_dedent {
+            self.end_of_line();
+        }
         expr
     }
 
@@ -934,15 +950,11 @@ impl Parser {
             }
             TokenKind::LBracket => {
                 self.bump();
-                self.unsupported(span, "list 字面量");
-                self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
-                self.error_expr(span)
+                self.parse_list_lit(span)
             }
             TokenKind::LBrace => {
                 self.bump();
-                self.unsupported(span, "记录字面量");
-                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
-                self.error_expr(span)
+                self.parse_record_lit(span)
             }
             TokenKind::HashBrace => {
                 self.bump();
@@ -972,7 +984,103 @@ impl Parser {
         matches!(self.peek(), TokenKind::Ident(s) if s == name)
     }
 
-    /// 已消费 `(`：`()` 单元、括号表达式、lambda `(x): body`、元组。
+    /// 已消费 `[`：list 字面量；`[]` 是空 list，元素类型由检查位确定（M3b）。
+    fn parse_list_lit(&mut self, open: Span) -> Expr {
+        let mut elems = Vec::new();
+        if self.at(&TokenKind::RBracket) {
+            let r = self.bump();
+            return Expr {
+                kind: ExprKind::List(elems),
+                span: open.to(r.span),
+            };
+        }
+        loop {
+            elems.push(self.parse_expr(0));
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RBracket => {
+                    let r = self.bump();
+                    return Expr {
+                        kind: ExprKind::List(elems),
+                        span: open.to(r.span),
+                    };
+                }
+                _ => {
+                    let span = self.peek_span();
+                    self.error(codes::SYNTAX, span, "list 元素之间要有 `,`，或以 `]` 结束");
+                    self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+                    return self.error_expr(open);
+                }
+            }
+        }
+    }
+
+    /// 已消费 `{`：记录字面量 `{x: 1, y: "a"}`。空记录 `{}` 在设计里不存在，明确拒绝。
+    fn parse_record_lit(&mut self, open: Span) -> Expr {
+        if self.at(&TokenKind::RBrace) {
+            let span = open.to(self.peek_span());
+            self.unsupported(span, "空记录字面量 `{}`");
+            self.bump();
+            return self.error_expr(span);
+        }
+        let mut fields = Vec::new();
+        loop {
+            let name = match self.peek() {
+                TokenKind::Ident(_) => {
+                    let t = self.bump();
+                    let TokenKind::Ident(s) = t.kind else {
+                        return self.error_expr(t.span);
+                    };
+                    Ident {
+                        name: s,
+                        span: t.span,
+                    }
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("记录字面量的字段是 `名: 值`，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                    return self.error_expr(open);
+                }
+            };
+            if self
+                .expect(&TokenKind::Colon, "记录字段名后面的 `:`")
+                .is_none()
+            {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                return self.error_expr(open);
+            }
+            let value = self.parse_expr(0);
+            fields.push(RecordField { name, value });
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    let r = self.bump();
+                    return Expr {
+                        kind: ExprKind::Record(fields),
+                        span: open.to(r.span),
+                    };
+                }
+                _ => {
+                    let span = self.peek_span();
+                    self.error(codes::SYNTAX, span, "记录字段之间要有 `,`，或以 `}` 结束");
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                    return self.error_expr(open);
+                }
+            }
+        }
+    }
+
+    /// 已消费 `(`：`()` 单元、括号表达式、lambda `(x): body`、元组字面量。
     /// 在 if 条件里 `(…)` 后面的 `:` 属于 if，不看 lambda。
     fn parse_paren(&mut self) -> Expr {
         let open = self.bump();
@@ -987,14 +1095,38 @@ impl Parser {
         if self.in_if_cond {
             self.if_cond_parens += 1;
         }
-        let inner = self.parse_expr(0);
+        let result = self.parse_paren_inner(open.span);
         if self.in_if_cond {
             self.if_cond_parens -= 1;
         }
+        result
+    }
+
+    /// `(` 里的内容：单个表达式是括号，逗号分隔的是元组字面量（至少两个元素）。
+    fn parse_paren_inner(&mut self, open: Span) -> Expr {
+        let inner = self.parse_expr(0);
         if self.at(&TokenKind::Comma) {
-            self.unsupported(open.span, "元组");
-            self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
-            return self.error_expr(open.span);
+            let mut elems = vec![inner];
+            loop {
+                self.bump(); // `,`
+                elems.push(self.parse_expr(0));
+                match self.peek() {
+                    TokenKind::Comma => {}
+                    TokenKind::RParen => {
+                        let r = self.bump();
+                        return Expr {
+                            kind: ExprKind::Tuple(elems),
+                            span: open.to(r.span),
+                        };
+                    }
+                    _ => {
+                        let span = self.peek_span();
+                        self.error(codes::SYNTAX, span, "元组元素之间要有 `,`，或以 `)` 结束");
+                        self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        return self.error_expr(open);
+                    }
+                }
+            }
         }
         if matches!(inner.kind, ExprKind::Error) && !self.at(&TokenKind::RParen) {
             // 里面已经报过错（例如嵌套过深），这里只负责跳到配对的 `)`，不再级联。
@@ -1284,7 +1416,6 @@ impl Parser {
                 let end = self
                     .expect(&TokenKind::RBracket, " `]`")
                     .map_or(inner.span, |t| t.span);
-                self.unsupported(span.to(end), "list 类型 `[a]`");
                 Type {
                     kind: TypeKind::List(Box::new(inner)),
                     span: span.to(end),
@@ -1292,15 +1423,76 @@ impl Parser {
             }
             TokenKind::LBrace => {
                 self.bump();
-                self.unsupported(span, "记录类型");
-                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
-                self.error_type(span)
+                self.parse_record_type(span)
             }
             TokenKind::LParen => self.parse_paren_type(),
             _ => {
                 let found = self.peek().describe();
                 self.error(codes::SYNTAX, span, format!("期望类型，发现 {found}"));
                 self.error_type(span)
+            }
+        }
+    }
+
+    /// 已消费 `{`：记录类型 `{x: Int, y: String}`。空记录类型 `{}` 在设计里不存在，明确拒绝。
+    fn parse_record_type(&mut self, open: Span) -> Type {
+        if self.at(&TokenKind::RBrace) {
+            let span = open.to(self.peek_span());
+            self.unsupported(span, "空记录类型 `{}`");
+            self.bump();
+            return self.error_type(span);
+        }
+        let mut fields = Vec::new();
+        loop {
+            let name = match self.peek() {
+                TokenKind::Ident(_) => {
+                    let t = self.bump();
+                    let TokenKind::Ident(s) = t.kind else {
+                        return self.error_type(t.span);
+                    };
+                    Ident {
+                        name: s,
+                        span: t.span,
+                    }
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("记录类型的字段是 `名: 类型`，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                    return self.error_type(open);
+                }
+            };
+            if self
+                .expect(&TokenKind::Colon, "记录字段名后面的 `:`")
+                .is_none()
+            {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                return self.error_type(open);
+            }
+            let ty = self.parse_type();
+            fields.push(TypeRecordField { name, ty });
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    let r = self.bump();
+                    return Type {
+                        kind: TypeKind::Record(fields),
+                        span: open.to(r.span),
+                    };
+                }
+                _ => {
+                    let span = self.peek_span();
+                    self.error(codes::SYNTAX, span, "记录字段之间要有 `,`，或以 `}` 结束");
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                    return self.error_type(open);
+                }
             }
         }
     }
@@ -1363,7 +1555,6 @@ impl Parser {
                 return params.remove(0).ty;
             }
             let span = open.span.to(params.last().map_or(open.span, |p| p.span));
-            self.unsupported(span, "元组类型 `(a, b)`");
             return Type {
                 kind: TypeKind::Tuple(params.into_iter().map(|p| p.ty).collect()),
                 span,
@@ -1514,6 +1705,22 @@ mod tests {
                 block_shape(body)
             ),
             ExprKind::Block(b) => format!("Block({})", block_shape(b)),
+            ExprKind::Tuple(elems) => format!(
+                "Tuple({})",
+                elems.iter().map(shape).collect::<Vec<_>>().join(", ")
+            ),
+            ExprKind::List(elems) => format!(
+                "List({})",
+                elems.iter().map(shape).collect::<Vec<_>>().join(", ")
+            ),
+            ExprKind::Record(fields) => format!(
+                "Record({})",
+                fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name.name, shape(&f.value)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             ExprKind::Member { obj, name } => format!("{}.{}", shape(obj), name.name),
             ExprKind::Error => "Error".to_string(),
         }
@@ -1665,6 +1872,36 @@ mod tests {
     }
 
     #[test]
+    fn block_lambda_rhs_can_be_followed_by_block_items() {
+        let program =
+            parse_ok("main: () -> Int =\n    f: (Int) -> Int = (x):\n        x + 1\n    f(2)\n");
+        assert_eq!(
+            block_shape(func_body(&program)),
+            "[let f = Lambda((x): [Add(x, Int(1))]); Call(f, Int(2))]"
+        );
+
+        // 同一个 RHS 也嵌套在另一个缩进绑定块里。
+        let program = parse_ok(
+            "main: () -> Int =\n    result: Int =\n        f: (Int) -> Int = (x):\n            x + 1\n        f(2)\n    result\n",
+        );
+        assert_eq!(
+            block_shape(func_body(&program)),
+            "[let result = Block([let f = Lambda((x): [Add(x, Int(1))]); Call(f, Int(2))]); result]"
+        );
+    }
+
+    #[test]
+    fn block_if_rhs_can_be_followed_by_block_items() {
+        let program = parse_ok(
+            "main: () -> Int =\n    x: Int = if True:\n        1\n    else:\n        2\n    x\n",
+        );
+        assert_eq!(
+            block_shape(func_body(&program)),
+            "[let x = If(Bool(true), [Int(1)], [Int(2)]); x]"
+        );
+    }
+
+    #[test]
     fn string_interpolation_becomes_expressions() {
         let program = parse_ok("f: () -> String = \"a {x + 1} b\"\n");
         let body = func_body(&program);
@@ -1777,6 +2014,83 @@ mod tests {
     }
 
     #[test]
+    fn tuple_list_and_record_literals() {
+        assert_eq!(
+            shape(&body_expr("(1, \"a\", True)")),
+            "Tuple(Int(1), Str([Text(\"a\")]), Bool(true))"
+        );
+        // `(a)` 是括号表达式，不是元组
+        assert_eq!(shape(&body_expr("(a)")), "a");
+        assert_eq!(
+            shape(&body_expr("(1, 2) * 3")),
+            "Mul(Tuple(Int(1), Int(2)), Int(3))"
+        );
+        assert_eq!(shape(&body_expr("[]")), "List()");
+        assert_eq!(
+            shape(&body_expr("[1, 2 + 3]")),
+            "List(Int(1), Add(Int(2), Int(3)))"
+        );
+        assert_eq!(
+            shape(&body_expr("{x: 1, y: f(2)}")),
+            "Record(x: Int(1), y: Call(f, Int(2)))"
+        );
+        // 嵌套与字段访问、++ 同 + 一档左结合
+        assert_eq!(
+            shape(&body_expr("{p: (1, [2])}.p")),
+            "Record(p: Tuple(Int(1), List(Int(2)))).p"
+        );
+        assert_eq!(
+            shape(&body_expr("xs ++ [1] ++ [2]")),
+            "Concat(Concat(xs, List(Int(1))), List(Int(2)))"
+        );
+        // 同档左结合：`xs ++ [1] + 2` 读作 `(xs ++ [1]) + 2`
+        assert_eq!(
+            shape(&body_expr("xs ++ [1] + 2")),
+            "Add(Concat(xs, List(Int(1))), Int(2))"
+        );
+        // 元组 / list / 记录类型
+        let program =
+            parse_ok("f: (p: (Int, String), xs: [Int], r: {x: Int}) -> (Int, Int) = (1, 2)\n");
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        assert!(matches!(f.params[0].ty.kind, TypeKind::Tuple(_)));
+        assert!(matches!(f.params[1].ty.kind, TypeKind::List(_)));
+        assert!(matches!(f.params[2].ty.kind, TypeKind::Record(_)));
+        assert!(matches!(f.ret.kind, TypeKind::Tuple(_)));
+        // 函数字段：记录字段的类型可以是函数类型
+        let program = parse_ok("f: (r: {g: (Int) -> Int}) -> Int = r.g(1)\n");
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let TypeKind::Record(fields) = &f.params[0].ty.kind else {
+            panic!()
+        };
+        assert!(matches!(fields[0].ty.kind, TypeKind::Fn { .. }));
+    }
+
+    #[test]
+    fn data_literal_syntax_errors_recover() {
+        // 缺逗号 / 缺冒号 / 多余逗号都是带位置的语法错误，且不影响后面的声明
+        //（未闭合的括号由词法器报 E1006，不在这里）
+        for src in [
+            "f: () -> Int =\n    [1 2]\n",
+            "f: () -> Int =\n    {x 1}\n",
+            "f: () -> Int =\n    {1: 2}\n",
+            "f: () -> Int =\n    (1,)\n",
+            "f: () -> {x: Int y: Int} = 1\n",
+            "f: () -> Int =\n    [1,]\n",
+        ] {
+            let d = parse_diags(src);
+            assert!(!d.is_empty(), "{src:?}");
+            assert!(d.iter().all(|d| d.code == codes::SYNTAX), "{src:?}: {d:#?}");
+        }
+        let (program, d) = parse(tokens("f: () -> Int =\n    [1 2]\ng: () -> Int = 2\n"));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(program.decls.len(), 2);
+    }
+
+    #[test]
     fn else_on_the_next_line_has_one_targeted_diagnostic() {
         let d = parse_diags("f: () -> Int =\n    if True: 1\n    else: 2\n");
         assert_eq!(d.len(), 1, "{d:#?}");
@@ -1831,12 +2145,11 @@ mod tests {
             ("var n: Int = 1\n", "var"),
             ("f: () -> Int =\n    x, y: Int, _ = t\n", "元组解构"),
             ("f: () -> Int =\n    case x:\n        _ -> 1\n", "case"),
-            ("f: () -> Int =\n    (1, 2)\n", "元组"),
-            ("f: () -> Int =\n    [1]\n", "list"),
-            ("f: () -> Int =\n    {x: 1}\n", "记录"),
+            ("f: () -> Int =\n    {}\n", "空记录"),
+            ("f: () -> {} = 1\n", "空记录"),
+            ("f: () -> Int =\n    #{1}\n", "dict"),
             ("f: (x: Int) = x\n", "返回类型"),
             ("f: (x: Int) ~> Int = x\n", "效应"),
-            ("f: (xs: [Int]) -> Int = 1\n", "list"),
             ("Point: type = {x: Float}\n", "type"),
             ("test_x: test = 1\n", "test"),
             ("import core\n", "import"),

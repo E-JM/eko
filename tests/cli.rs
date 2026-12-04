@@ -52,11 +52,62 @@ fn run_functions_example_exercises_closures_and_tco() {
 }
 
 #[test]
+fn run_data_example_exercises_structured_data_and_interpolation() {
+    let out = eko(&["run", "examples/data.eko"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "[5, 4, 3, 2, 1] ++ [6] = [5, 4, 3, 2, 1, 6]; {x: 0, y: 0} -> {x: 2, y: 2}; \
+         norm2 = 0; pair = (42, \"answer\"); field order free = True; '中' < '文' = True\n"
+    );
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn data_diagnostics_are_precise_and_do_not_run() {
+    // 记录缺失字段：E3001，不进入执行
+    let path = write_temp("record-missing", b"main: () -> {x: Int, y: Int} = {x: 1}\n");
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("error[E3001]") && err.contains("缺少字段"),
+        "{err}"
+    );
+    assert_eq!(stdout(&out), "");
+
+    // 容器里的函数值不能比较相等：E4001，不按指针比较
+    let path = write_temp(
+        "container-closure-eq",
+        b"f: (g: (Int) -> Int) -> Bool = [g] == [g]\nmain: () -> Int = 1\n",
+    );
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("error[E4001]") && err.contains("函数"),
+        "{err}"
+    );
+    assert_eq!(stdout(&out), "");
+
+    // 空 list 推断位：E3007 带 help
+    let path = write_temp("empty-list", b"main: () -> Int = [] == []\n");
+    let out = eko(&["check", path.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("error[E3007]") && err.contains("help"),
+        "{err}"
+    );
+}
+
+#[test]
 fn check_accepts_examples_silently() {
     for file in [
         "examples/mvp.eko",
         "examples/bignum.eko",
         "examples/functions.eko",
+        "examples/data.eko",
     ] {
         let out = eko(&["check", file]);
         assert_eq!(out.status.code(), Some(0), "{file}: {}", stderr(&out));
@@ -166,10 +217,18 @@ fn unsupported_features_are_reported_not_reinterpreted() {
     assert!(err.contains("error[E4001]"), "{err}");
     assert_eq!(stdout(&out), "");
 
-    let path = write_temp("interp", b"main: () -> String = \"{x}\"\n");
+    // 函数值插值：显示语义设计未定，明确拒绝而不是打印指针或捕获
+    let path = write_temp(
+        "interp",
+        b"main: () -> String =\n    f: (Int) -> Int = (x): x\n    \"{f}\"\n",
+    );
     let out = eko(&["check", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("插值"), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("error[E4001]") && err.contains("插值"),
+        "{err}"
+    );
 }
 
 #[test]
