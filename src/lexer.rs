@@ -544,9 +544,12 @@ impl<'a> Lexer<'a> {
                         text.push(c);
                     }
                 }
-                // 只有 `{` 紧跟标识符起始字符才是插值；json.eko 里的 `"{\n"`、`"{\"name\"…"`
-                // 说明其他 `{` 是字面量（设计文件没有明说这条规则，见 spec/mvp.md）。
-                Some(b'{') if is_ident_start(self.peek_byte(1).unwrap_or(0)) => {
+                // 只有 `{` 紧跟标识符起始字符或 `[`（list 字面量）才是插值；json.eko 里的
+                // `"{\n"`、`"{\"name\"…"` 说明其他 `{` 是字面量（设计文件没有明说这条规则，见 spec/mvp.md）。
+                Some(b'{')
+                    if is_ident_start(self.peek_byte(1).unwrap_or(0))
+                        || self.peek_byte(1) == Some(b'[') =>
+                {
                     if self.depth >= MAX_INTERP_DEPTH {
                         let at = self.pos;
                         self.pos += 1;
@@ -1057,6 +1060,41 @@ mod tests {
         assert!(
             matches!(&inner[2].kind, TokenKind::Str(inner_parts) if matches!(&inner_parts[0], RawStrPart::Interp(deepest) if deepest.len() == 1))
         );
+    }
+
+    #[test]
+    fn list_literal_can_start_an_interpolation() {
+        // `{[…` 是插值：容器字面量直接插值（M4）；其他 `{` 仍是字面量
+        let (tokens, d) = lex("\"{[1, 2]} {[Dog \"a\", Horse]} {x}\"");
+        assert!(d.is_empty(), "{d:#?}");
+        let TokenKind::Str(parts) = &tokens[0].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(parts.len(), 5);
+        for i in [0, 2, 4] {
+            assert!(matches!(&parts[i], RawStrPart::Interp(_)), "{parts:#?}");
+        }
+        assert_eq!(parts[1], text(" "));
+        assert_eq!(parts[3], text(" "));
+        let (tokens, _) = lex("\"{[1, 2]}\"");
+        let TokenKind::Str(parts) = &tokens[0].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(
+            interp_kinds(&parts[0]),
+            vec![
+                TokenKind::LBracket,
+                int("1"),
+                TokenKind::Comma,
+                int("2"),
+                TokenKind::RBracket
+            ]
+        );
+        // `{ {`、`{1` 仍是字面量
+        let (tokens, d) = lex("\"{ {\" \"{1}\"");
+        assert!(d.is_empty());
+        assert_eq!(tokens[0].kind, TokenKind::Str(vec![text("{ {")]));
+        assert_eq!(tokens[1].kind, TokenKind::Str(vec![text("{1}")]));
     }
 
     #[test]

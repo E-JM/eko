@@ -9,9 +9,53 @@ use crate::span::Span;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DefId(pub usize);
 
-/// 局部变量（参数或块内绑定）的全局唯一编号，见 `resolve::LocalDecl`。
+/// 局部变量（参数、块内绑定或模式绑定）的全局唯一编号，见 `resolve::LocalDecl`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalId(pub usize);
+
+/// 构造器的全局编号（M4）。内建构造器排在最前（`builtin_ctor`），用户的按声明顺序；
+/// 运行时值 `Value::Variant` 只存编号与名字，不存类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CtorId(pub u32);
+
+/// 内建构造器的固定编号：prelude 的 `Option` / `Result` 与 stdlib 的 `IntErr`。
+/// 字节码（`Int.div` 的结果）与检查器都依赖这些常量。
+pub mod builtin_ctor {
+    use super::CtorId;
+    pub const NONE: CtorId = CtorId(0);
+    pub const SOME: CtorId = CtorId(1);
+    pub const OK: CtorId = CtorId(2);
+    pub const ERR: CtorId = CtorId(3);
+    pub const DIV_BY_ZERO: CtorId = CtorId(4);
+    pub const REM_BY_ZERO: CtorId = CtorId(5);
+    pub const NOT_INT: CtorId = CtorId(6);
+    /// 内建构造器总数；用户构造器从它开始编号。
+    pub const COUNT: u32 = 7;
+}
+
+/// M4 的内建函数。它们不是普通顶层声明：没有类型变量机制，类型由检查器按实参逐个确定
+/// （`length` 同时接受 `[a]` 与 `String`，`get` 是 `[]` 的 total 孪生……）。
+/// 用户自己的同名顶层函数优先（局部 > 顶层 > 内建）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Builtin {
+    Length,
+    Reverse,
+    Get,
+    First,
+    Last,
+    Sum,
+    Contains,
+    Min,
+    Max,
+    /// `Int.div: (Int, Int) -> Result Int IntErr`，`/` 的 total 孪生。
+    IntDiv,
+    /// `Int.rem`，`%` 的 total 孪生。
+    IntRem,
+    /// `abort: (String) ~> a`：panic 通道，不返回。
+    Abort,
+    /// `assert: (Bool) ~> ()`：条件为 False 时中止。
+    Assert,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrowKind {
@@ -61,6 +105,11 @@ impl ArrowKind {
         abort: true,
         variable: true,
     };
+
+    /// 固定效应箭头（`->` `~>` `!->` `!~>`）：M4 检查；带 `?` 的要等效应变量（M7d）。
+    pub fn is_fixed(self) -> bool {
+        !self.variable
+    }
 }
 
 /// 调试输出（`dump-tokens` / `dump-ast`）里用箭头本身，而不是三个布尔。
@@ -97,6 +146,13 @@ pub struct Ident {
     pub span: Span,
 }
 
+impl Ident {
+    /// eko 的约定：类型名与构造器名大写开头（`Shape`、`Some`），小写名字是普通绑定。
+    pub fn is_upper(&self) -> bool {
+        self.name.chars().next().is_some_and(char::is_uppercase)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decl {
     pub name: Ident,
@@ -108,6 +164,8 @@ pub struct Decl {
 pub enum DeclKind {
     Func(FuncDecl),
     Binding(Binding),
+    /// `Shape: type = | Circle … | Rect {…}`：和类型声明（M4）。
+    Type(TypeDecl),
     /// 已诊断、不再处理的声明；仍占一个 `DefId`。
     Error,
 }
@@ -116,6 +174,8 @@ pub enum DeclKind {
 pub struct FuncDecl {
     pub params: Vec<Param>,
     pub ret: Type,
+    /// 声明的箭头（`->` / `~>` / `!->` / `!~>`），决定函数体允许的效应。
+    pub arrow: ArrowKind,
     pub body: Block,
 }
 
@@ -132,6 +192,27 @@ pub struct Param {
 pub struct Binding {
     pub ty: Type,
     pub init: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDecl {
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variant {
+    pub name: Ident,
+    /// 载荷：单个位置类型，或命名字段（记录载荷）。没有就是空构造器。
+    pub payload: Option<VariantPayload>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VariantPayload {
+    /// `| Circle Float`：一个位置参数。
+    Positional(Type),
+    /// `| Rect {w: Float, h: Float}`：按名字写字段，按声明顺序作位置。
+    Record(Vec<TypeRecordField>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,7 +237,7 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     /// `{x: T, ...}`：结构记录类型；字段顺序不影响类型相等（M3b）。
     Record(Vec<TypeRecordField>),
-    /// `Head A B`：泛型类型应用，类型检查报 `E4001`。
+    /// `Head A B`：泛型类型应用。M4 只认内建的 `Option T` 与 `Result T E`；其余 E4001。
     App {
         head: Ident,
         args: Vec<Type>,
@@ -188,6 +269,8 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockItem {
     Let(Box<Let>),
+    /// `x <- expr` / `_ <- expr`：`None` / `Err` 原样提前返回，其余取出载荷（M4）。
+    EarlyReturn(Box<EarlyReturn>),
     Expr(Box<Expr>),
 }
 
@@ -195,6 +278,7 @@ impl BlockItem {
     pub fn span(&self) -> Span {
         match self {
             BlockItem::Let(l) => l.span,
+            BlockItem::EarlyReturn(e) => e.span,
             BlockItem::Expr(e) => e.span,
         }
     }
@@ -207,6 +291,18 @@ pub struct Let {
     pub init: Expr,
     pub span: Span,
     /// 名称解析填入。
+    pub local: Option<LocalId>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EarlyReturn {
+    /// `None` 是 `_ <- expr`：只检查提前返回，不绑定载荷。
+    pub name: Option<Ident>,
+    /// `名字: 类型 <- expr` 的可选注解：载荷类型必须与它一致，绑定取注解类型。
+    pub ty: Option<Type>,
+    pub init: Expr,
+    pub span: Span,
+    /// 名称解析填入（`_` 没有绑定）。
     pub local: Option<LocalId>,
 }
 
@@ -252,6 +348,20 @@ pub enum ExprKind {
         else_: Option<Block>,
     },
     Block(Block),
+    /// `x[i]`：list 元素或 String 的码点；越界中止，负下标从末尾数（M4）。
+    Index {
+        obj: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `x[a:b]`（也写 `a..b` / `a..=b`）：切片，两端 clamp、不中止（M4）。
+    Slice {
+        obj: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    /// `case 被匹配值: 模式 -> 分支 …`；没有被匹配值时是一排守卫（M4）。
+    Case(Box<CaseExpr>),
     /// `x.f` / `x.f()`：认识但不支持，类型检查报 `E4001`。
     Member {
         obj: Box<Expr>,
@@ -260,10 +370,30 @@ pub enum ExprKind {
     Error,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseExpr {
+    /// `case:` 没有被匹配值：模式只能是 `_`，分支靠守卫分派。
+    pub scrutinee: Option<Expr>,
+    pub branches: Vec<Branch>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    pub pattern: Pattern,
+    /// `模式 if 条件`：守卫为 `False` 时落到下一分支。
+    pub guard: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Var {
     Top(DefId),
     Local(LocalId),
+    /// 构造器引用（含内建的 `None` / `Some` / `Ok` / `Err`）。
+    Ctor(CtorId),
+    /// 内建函数（`length` / `get` / `Int.div` / `abort` / `assert`……）。
+    Builtin(Builtin),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,4 +469,53 @@ impl BinaryOp {
             BinaryOp::Concat => "++",
         }
     }
+}
+
+/// `case` 分支的模式（M4）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternKind {
+    /// `_`：匹配任何值。
+    Wild,
+    /// 小写名字：绑定被匹配的值。
+    Binding {
+        name: Ident,
+        /// 名称解析填入。
+        local: Option<LocalId>,
+    },
+    /// 字面量：`0`、`'a'`、`True`、`"s"`、`()`。
+    Lit(Lit),
+    /// 构造器模式：`None`、`Some p`、`Err (Msg m)`、`Rect {w, h: hh, _, ..}`。
+    Ctor(Box<CtorPattern>),
+    /// 元组模式：`(a, b)`，元数必须相等。
+    Tuple(Vec<Pattern>),
+    /// 语法错误已报；检查器按 `_` 处理。
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtorPattern {
+    pub name: Ident,
+    /// 名称解析填入；未定义的构造器是 `None`（已报 E2002）。
+    pub ctor: Option<CtorId>,
+    /// 位置载荷模式：`Some p`、`Err (Msg m)`。设计里至多一个；多写的不在语法层拒绝，
+    /// 由检查器报 E3003（`Cat a b`），与表达式位的构造器应用同一口径。
+    pub args: Vec<Pattern>,
+    /// 记录载荷：`Rect {w, h: hh, _, ..}`。`_` 按位置丢弃，名字按名字匹配。
+    pub fields: Vec<PatternField>,
+    /// `..` 收尾：没列出的字段都是 `_`（只能一次、放最后，parser 保证）。
+    pub rest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternField {
+    /// `None` 是 `_`：按位置对应声明里的第 n 个字段。
+    pub name: Option<Ident>,
+    /// 字段名（简写 `{w}`）时是 `Binding { name: w }`。
+    pub pattern: Pattern,
 }

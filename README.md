@@ -28,9 +28,9 @@ eko 的语言设计草案。十一个 `.eko` 文件是十一个模块（文件 =
 - `NOTES.md` 记录未决项与提案，已决定的写回 `.eko`。引它用节标题（「推迟清单」「String 表示」），不用节号——节号随插入漂移。
 - 量纲的门槛：领域库（物理、货币、trip.eko）公开函数的参数类型写全，调用方照抄就能过，返回类型可省；只有 stdlib 和通用库写量纲变量 `u`（units.eko 用户泛型节）。不用量纲的代码不碰 `<>`——`Float` 就是 `Float<1>`。
 
-## 编译器（MVP，M0–M3b）
+## 编译器（M0–M4）
 
-`src/` 是 Rust 写的编译器，目前只接受一个小子集：`Int`（任意精度）、`Bool`、`String`、`Char`、`()`、纯函数类型，以及 `[T]` / `(A, B)` / `{x: T, …}` 结构类型与对应字面量；顶层不可变绑定，参数名、类型、`->` 与返回类型写全的函数，递归与调用，`+ - *`、`++`、比较、`&&`/`||`，带 `else` 的 `if` 表达式。M3a 加入函数值、lambda `(x): body`、只读词法闭包与真尾调用优化；M3b 加入 tuple / list / record、仅限记录的字段读取（通用 UFCS 未开放）、`Char` 与字符串插值求值、`++`、结构相等与空 list 的 `E3007`。范围、布局规则与明确的排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
+`src/` 是 Rust 写的编译器，目前已打通源码 → 字节码 → VM：任意精度 `Int`、基础值与结构数据、函数值 / 只读闭包 / 尾调用优化，以及 M4 的非泛型用户和类型、内建 `Option` / `Result`、模式匹配与穷尽性检查、`~>` 中止效应、`<-` early return、容器自由函数、负下标和按码点的 String 索引 / 切片。`/ 0`、越界、`assert(False)` 与 `abort` 走独立的 `panic[E5002]`，不会伪装成 `Err`。通用 HM、用户泛型、隐式上行、UFCS、模块与 `var` 等仍按 PLAN 的后续里程碑排除。范围与明确排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
 
 ```bash
 cargo build
@@ -38,6 +38,7 @@ cargo run -- check examples/mvp.eko       # 只检查，不执行
 cargo run -- run examples/mvp.eko         # double(21) → 42
 cargo run -- run examples/functions.eko   # 函数值 / 闭包 / TCO → 1000000
 cargo run -- run examples/data.eko        # 数据 / Char / 插值 / 持久化 ++
+cargo run -- run examples/m4.eko          # 和类型 / case / Option / Result / <- / panic 效应
 cargo test                                # 单元测试 + 端到端 CLI 测试
 cargo fmt --check && cargo clippy -- -D warnings
 ```

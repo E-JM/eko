@@ -1,8 +1,10 @@
 //! 字节码：每个顶层声明（函数或值绑定的 thunk）一个 `Chunk`。栈式 VM：局部变量住在
-//! 帧的底部，操作数压在它们上面。MVP 指令集只够 PLAN 5.6 列出的那些。
+//! 帧的底部，操作数压在它们上面。MVP 指令集只够 PLAN 5.6 列出的那些；M4 加入和类型、
+//! 模式匹配、索引 / 切片、`/` `%`、`<-`、`abort` / `assert` 与内建函数所需的指令。
 
 use std::fmt;
 
+use crate::ast::Builtin;
 use crate::span::Span;
 use crate::value::Value;
 
@@ -37,6 +39,44 @@ pub enum Instr {
     GetField(u32),
     /// 弹出 n 个值（先压的在下），按插值显示规则格式化成 String 并拼接。
     MakeStr(u32),
+    /// 弹出栈顶丢弃（类型为 `()` 的表达式语句、`_ <- …` 的载荷）。
+    Pop,
+    /// `/`：弹出除数与被除数；除数为 0 时中止（E5002），不是 `Err`。
+    Div,
+    /// `%`：同上，取余的除数为 0 时中止。商与余数都向零截断。
+    Rem,
+    /// 弹出下标与 list / String，压入元素（String 按码点）。负下标从末尾数；越界中止。
+    Index,
+    /// 弹出 end、start 与 list / String，压入切片。缺省的端点是 `()`；两端 clamp 不中止；
+    /// `inclusive` 为真时 end 含在内（`a..=b`）。
+    Slice {
+        inclusive: bool,
+    },
+    /// 弹出条件（Bool）；为 `False` 时中止（assert 失败）。不压值。
+    Assert,
+    /// 弹出消息（String）并中止：`abort(msg)`。
+    Abort,
+    /// 构造和类型值：`payload` 为真时弹出一个载荷（位置值或排序的记录），
+    /// 压入标签为 `ctor`、名字取自常量池 `name` 的构造器应用。
+    MakeVariant {
+        ctor: u32,
+        name: u32,
+        payload: bool,
+    },
+    /// 弹出值，压入 Bool：它是否是构造器 `ctor` 的应用（模式匹配的标签测试）。
+    TestCtor(u32),
+    /// 弹出和类型值，压入载荷（空构造器给 `()`）。
+    GetPayload,
+    /// 弹出元组，压入第 `i` 个元素（元组模式 / 位置访问）。
+    TupleAt(u32),
+    /// `<-`：弹出 `Option` / `Result` 值；是 `None` / `Err` 时把它当作当前帧的返回值
+    /// （提前返回），否则压入载荷。只出现在非 memoize 帧（检查器拒绝顶层值里的 `<-`）。
+    EarlyReturn,
+    /// 内建函数：弹出 `argc` 个实参，压入结果（见 `Builtin`）。
+    Builtin {
+        op: Builtin,
+        argc: u32,
+    },
     Jump(u32),
     /// 弹出条件；为 `False` 时跳转，否则顺序执行。
     JumpIfFalse(u32),
@@ -94,6 +134,27 @@ impl fmt::Display for Instr {
             Instr::MakeRecord(n) => write!(f, "make_record {n}"),
             Instr::GetField(i) => write!(f, "get_field #{i}"),
             Instr::MakeStr(n) => write!(f, "make_str {n}"),
+            Instr::Pop => f.write_str("pop"),
+            Instr::Div => f.write_str("div"),
+            Instr::Rem => f.write_str("rem"),
+            Instr::Index => f.write_str("index"),
+            Instr::Slice { inclusive } => {
+                write!(f, "slice{}", if *inclusive { "_inclusive" } else { "" })
+            }
+            Instr::Assert => f.write_str("assert"),
+            Instr::Abort => f.write_str("abort"),
+            Instr::MakeVariant {
+                ctor,
+                name,
+                payload,
+            } => {
+                write!(f, "make_variant ctor={ctor} name=#{name} payload={payload}")
+            }
+            Instr::TestCtor(ctor) => write!(f, "test_ctor {ctor}"),
+            Instr::GetPayload => f.write_str("get_payload"),
+            Instr::TupleAt(i) => write!(f, "tuple_at {i}"),
+            Instr::EarlyReturn => f.write_str("early_return"),
+            Instr::Builtin { op, argc } => write!(f, "builtin {op:?} argc={argc}"),
             Instr::Jump(t) => write!(f, "jump {t}"),
             Instr::JumpIfFalse(t) => write!(f, "jump_if_false {t}"),
             Instr::Call { target, argc } => write!(f, "call fn{target} argc={argc}"),

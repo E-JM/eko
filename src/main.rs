@@ -36,11 +36,7 @@ use value::Value;
 use vm::RunError;
 
 #[derive(Parser)]
-#[command(
-    name = "eko",
-    version,
-    about = "eko 编译器：MVP 子集（PLAN.md M0–M3a）"
-)]
+#[command(name = "eko", version, about = "eko 编译器：MVP 子集（PLAN.md M0–M4）")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -163,6 +159,11 @@ fn run(source: SourceFile) -> ExitCode {
         }
         Err(RunError::Runtime { message, span }) => report(
             Diagnostic::error(codes::RUNTIME, span.unwrap_or_default(), message),
+            &fe.source,
+        ),
+        // VM 中止（`/ 0`、越界、assert 失败、abort）：独立的用户诊断，退出码 1。
+        Err(RunError::Panic { message, span }) => report(
+            Diagnostic::panic(codes::PANIC, span.unwrap_or_default(), message),
             &fe.source,
         ),
         Err(RunError::Internal { message, span }) => report(

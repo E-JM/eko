@@ -1,11 +1,17 @@
-//! 名称解析：在类型检查之前把 `Name` 原地改写成 `Var`，并给参数与局部绑定分配稳定的
-//! `LocalId`。检查重复定义、未定义名字与前向引用规则：
+//! 名称解析：在类型检查之前把 `Name` 原地改写成 `Var`，并给参数、局部绑定与模式绑定分配
+//! 稳定的 `LocalId`。检查重复定义、未定义名字与前向引用规则：
 //!
-//! - 函数可以前向引用（递归、互相调用都合法，json.eko 有先例）；
+//! - 函数可以前向引用（递归、互相调用都合法，json.eko 有先例）；类型声明同理（类型是静态的，
+//!   没有“初始化顺序”），先于任何函数体登记；
 //! - 顶层**值**不能前向引用（含函数体里引用后面的值）：NOTES.md 未决，先不开放；
 //! - 顶层值经函数形成的间接求值环也拒绝，并显示依赖路径；普通函数递归不受影响；
-//! - 同一函数内不允许重复定义（参数、局部绑定，含嵌套块）——这是 MVP 编译器限制，
-//!   设计里还没有局部遮蔽规则，见 spec/mvp.md。
+//! - 同一函数内不允许重复定义（参数、局部绑定，含嵌套块与模式里的绑定）——这是 MVP 编译器
+//!   限制，设计里还没有局部遮蔽规则，见 spec/mvp.md。
+//!
+//! M4：和类型的名字进 `types`，构造器进 `ctors`（内建 `None` / `Some` / `Ok` / `Err` 与
+//! `IntErr` 的三个变体排在最前，编号固定）；大写开头的名字在表达式位与模式位都是构造器。
+//! 内建自由函数（`length` / `get` / `Int.div` / `abort` / `assert`……）只在没有任何局部或顶层
+//! 同名声明时才被引用：局部 > 顶层 > 内建。
 
 use std::collections::HashMap;
 
@@ -22,6 +28,8 @@ pub enum LocalKind {
     /// lambda 的参数：类型来自期望的函数类型，不进顶层签名。
     LambdaParam,
     Let,
+    /// `case` 分支模式里的绑定（`Some v`、`Rect {w, h}`）。
+    Pattern,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +39,54 @@ pub struct LocalDecl {
     pub kind: LocalKind,
 }
 
+/// 和类型的身份：prelude / stdlib 的内建类型，或用户的 `type` 声明。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeOwner {
+    Option,
+    Result,
+    IntErr,
+    User(DefId),
+}
+
+/// 构造器登记：名字、所属类型、在类型里的序号，以及载荷形状。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtorDecl {
+    pub name: String,
+    pub span: Span,
+    pub owner: TypeOwner,
+    pub index: usize,
+    /// 位置载荷的类型（用户类型）。内建构造器的载荷类型由检查器按类型参数确定，
+    /// 这里是 `None`。
+    pub payload: Option<Type>,
+    /// 记录载荷的字段（按声明顺序）。
+    pub fields: Option<Vec<TypeRecordField>>,
+}
+
+impl CtorDecl {
+    /// 带一个位置参数（含内建的 `Some` / `Ok` / `Err` / `NotInt`）。
+    pub fn takes_positional_arg(&self) -> bool {
+        self.payload.is_some() || self.is_builtin_with_arg()
+    }
+
+    fn is_builtin_with_arg(&self) -> bool {
+        matches!(self.name.as_str(), "Some" | "Ok" | "Err" | "NotInt")
+    }
+
+    pub fn takes_record(&self) -> bool {
+        self.fields.is_some()
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Resolution {
-    /// 顶层名字 → 声明。重名时保留第一个。
+    /// 顶层值名字（函数与值绑定）→ 声明。重名时保留第一个。
     pub top: HashMap<String, DefId>,
+    /// 类型名字 → 身份。内建 `Option` / `Result` / `IntErr` 先登记，用户类型随后。
+    pub types: HashMap<String, TypeOwner>,
+    /// 构造器名字 → 编号。
+    pub ctor_names: HashMap<String, CtorId>,
+    /// 全部构造器，按 `CtorId` 下标；前 `builtin_ctor::COUNT` 个是内建的。
+    pub ctors: Vec<CtorDecl>,
     /// 全部局部变量，按 `LocalId` 下标。
     pub locals: Vec<LocalDecl>,
     pub diagnostics: Vec<Diagnostic>,
@@ -47,8 +99,56 @@ struct Ctx<'a> {
     is_func: &'a [bool],
 }
 
+fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
+    CtorDecl {
+        name: name.to_string(),
+        span: Span::default(),
+        owner,
+        index,
+        payload: None,
+        fields: None,
+    }
+}
+
+/// 内建函数名 → `Builtin`（用户没有同名声明时才用）。
+fn builtin_fn(name: &str) -> Option<Builtin> {
+    Some(match name {
+        "length" => Builtin::Length,
+        "reverse" => Builtin::Reverse,
+        "get" => Builtin::Get,
+        "first" => Builtin::First,
+        "last" => Builtin::Last,
+        "sum" => Builtin::Sum,
+        "contains" => Builtin::Contains,
+        "min" => Builtin::Min,
+        "max" => Builtin::Max,
+        "abort" => Builtin::Abort,
+        "assert" => Builtin::Assert,
+        _ => return None,
+    })
+}
+
 pub fn resolve(program: &mut Program) -> Resolution {
     let mut res = Resolution::default();
+    // prelude / stdlib：Option、Result、IntErr 与它们的构造器，编号固定。
+    res.types.insert("Option".into(), TypeOwner::Option);
+    res.types.insert("Result".into(), TypeOwner::Result);
+    res.types.insert("IntErr".into(), TypeOwner::IntErr);
+    for (name, owner, index) in [
+        ("None", TypeOwner::Option, 0),
+        ("Some", TypeOwner::Option, 1),
+        ("Ok", TypeOwner::Result, 0),
+        ("Err", TypeOwner::Result, 1),
+        ("DivByZero", TypeOwner::IntErr, 0),
+        ("RemByZero", TypeOwner::IntErr, 1),
+        ("NotInt", TypeOwner::IntErr, 2),
+    ] {
+        let id = CtorId(res.ctors.len() as u32);
+        res.ctors.push(builtin_ctor_decl(name, owner, index));
+        res.ctor_names.insert(name.to_string(), id);
+    }
+    debug_assert_eq!(res.ctors.len() as u32, builtin_ctor::COUNT);
+
     let is_func: Vec<bool> = program
         .decls
         .iter()
@@ -60,17 +160,117 @@ pub fn resolve(program: &mut Program) -> Resolution {
         .map(|d| (d.name.name.clone(), d.name.span))
         .collect();
 
+    // 所有声明名一起查重，但 `top` 只放可作为值引用的函数 / 绑定；类型名在表达式位
+    // 不能抢先于同名构造器（`Foo: type = | Foo`）。
+    let mut declared_names: HashMap<String, DefId> = HashMap::new();
     for (i, (name, span)) in names.iter().enumerate() {
-        match res.top.entry(name.clone()) {
-            std::collections::hash_map::Entry::Occupied(first) => {
-                let diag =
-                    Diagnostic::error(codes::DUPLICATE_DEF, *span, format!("重复定义 `{name}`"))
-                        .with_label(names[first.get().0].1, "第一次在这里定义");
+        if let Some(first) = declared_names.get(name) {
+            let diag = Diagnostic::error(codes::DUPLICATE_DEF, *span, format!("重复定义 `{name}`"))
+                .with_label(names[first.0].1, "第一次在这里定义");
+            res.diagnostics.push(diag);
+            continue;
+        }
+        let def = DefId(i);
+        declared_names.insert(name.clone(), def);
+        if !matches!(program.decls[i].kind, DeclKind::Type(_)) {
+            res.top.insert(name.clone(), def);
+        }
+    }
+
+    // 类型声明：类型名与构造器名先于所有函数体登记（类型是静态的，允许前向引用）。
+    // 类型名与值 / 构造器名共用顶层命名空间（都是声明名）；构造器与类型可以同名
+    // （`Foo: type = | Foo`：类型位与表达式位不混），构造器与值不能。
+    for (i, decl) in program.decls.iter().enumerate() {
+        let DeclKind::Type(ty) = &decl.kind else {
+            continue;
+        };
+        let def = DefId(i);
+        if res.types.contains_key(&decl.name.name) {
+            let mut diag = Diagnostic::error(
+                codes::DUPLICATE_DEF,
+                decl.name.span,
+                format!("`{}` 是内建类型，不能重复声明", decl.name.name),
+            );
+            if decl.name.name == "IntErr" {
+                diag = diag.with_help("IntErr 是 prelude 的 stdlib 类型（errors.eko 替它声明一遍只是文档），直接用 `DivByZero` / `RemByZero` / `NotInt`");
+            }
+            res.diagnostics.push(diag);
+            continue;
+        }
+        res.types
+            .insert(decl.name.name.clone(), TypeOwner::User(def));
+        for (index, variant) in ty.variants.iter().enumerate() {
+            if variant.name.name.is_empty() {
+                continue;
+            }
+            let id = CtorId(res.ctors.len() as u32);
+            let decl_ctor = CtorDecl {
+                name: variant.name.name.clone(),
+                span: variant.name.span,
+                owner: TypeOwner::User(def),
+                index,
+                payload: match &variant.payload {
+                    Some(VariantPayload::Positional(t)) => Some(t.clone()),
+                    _ => None,
+                },
+                fields: match &variant.payload {
+                    Some(VariantPayload::Record(fields)) => Some(fields.clone()),
+                    _ => None,
+                },
+            };
+            // 构造器名全程序唯一：不能撞别的构造器 / 内建构造器、顶层值，也不能撞类型名
+            //（`| IntErr` 是 M6 的裸变体平铺，不是叫 IntErr 的空构造器；只有与自己的类型同名
+            // 留给 M6 的 newtype）。
+            let type_clash = res
+                .types
+                .get(&variant.name.name)
+                .filter(|owner| **owner != TypeOwner::User(def))
+                .copied();
+            let clash = if res.ctor_names.contains_key(&variant.name.name)
+                || builtin_ctor_name(&variant.name.name)
+            {
+                Some(("构造器", "另一个构造器"))
+            } else if type_clash.is_some() {
+                Some(("构造器", "类型名"))
+            } else if res.top.contains_key(&variant.name.name) {
+                Some(("构造器", "顶层绑定 / 函数"))
+            } else {
+                None
+            };
+            if let Some((what, other)) = clash {
+                let first = res
+                    .ctor_names
+                    .get(&variant.name.name)
+                    .map(|id| res.ctors[id.0 as usize].span);
+                let mut diag = Diagnostic::error(
+                    codes::DUPLICATE_DEF,
+                    variant.name.span,
+                    format!("{what} `{}` 与{other}重名", variant.name.name),
+                );
+                if let Some(owner) = type_clash {
+                    let builtin = !matches!(owner, TypeOwner::User(_));
+                    diag = diag.with_help(format!(
+                        "`{}` 是{}类型，不是构造器{}",
+                        variant.name.name,
+                        if builtin { "内建" } else { "" },
+                        if builtin {
+                            "（和类型的裸变体平铺 `| IntErr` 在 M6）"
+                        } else {
+                            ""
+                        }
+                    ));
+                } else if first == Some(Span::default()) || builtin_ctor_name(&variant.name.name) {
+                    diag = diag.with_help(format!("`{}` 是内建构造器", variant.name.name));
+                } else if let Some(span) = first {
+                    diag = diag.with_label(span, "第一次在这里定义");
+                } else if let Some(&d) = res.top.get(&variant.name.name) {
+                    diag = diag.with_label(names[d.0].1, "这里也有同名声明");
+                }
                 res.diagnostics.push(diag);
+                continue;
             }
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(DefId(i));
-            }
+            res.ctors.push(decl_ctor);
+            res.ctor_names.insert(variant.name.name.clone(), id);
         }
     }
 
@@ -97,7 +297,7 @@ pub fn resolve(program: &mut Program) -> Resolution {
                 res.resolve_block(&mut f.body, &mut scopes, &ctx);
             }
             DeclKind::Binding(b) => res.resolve_block(&mut b.init, &mut scopes, &ctx),
-            DeclKind::Error => {}
+            DeclKind::Type(_) | DeclKind::Error => {}
         }
     }
     // 直接前向引用已经报错时先不追加依赖环，避免同一个根因级联出多条诊断。
@@ -105,6 +305,13 @@ pub fn resolve(program: &mut Program) -> Resolution {
         res.reject_value_cycles(program);
     }
     res
+}
+
+fn builtin_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "None" | "Some" | "Ok" | "Err" | "DivByZero" | "RemByZero" | "NotInt"
+    )
 }
 
 fn lookup_local(scopes: &Scopes, name: &str) -> Option<LocalId> {
@@ -119,6 +326,7 @@ fn block_top_refs(block: &Block, out: &mut Vec<DefId>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => expr_top_refs(&l.init, out),
+            BlockItem::EarlyReturn(e) => expr_top_refs(&e.init, out),
             BlockItem::Expr(e) => expr_top_refs(e, out),
         }
     }
@@ -155,6 +363,29 @@ fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
         }
         ExprKind::Block(block) => block_top_refs(block, out),
         ExprKind::Member { obj, .. } => expr_top_refs(obj, out),
+        ExprKind::Index { obj, index } => {
+            expr_top_refs(obj, out);
+            expr_top_refs(index, out);
+        }
+        ExprKind::Slice {
+            obj, start, end, ..
+        } => {
+            expr_top_refs(obj, out);
+            for bound in start.iter().chain(end.iter()) {
+                expr_top_refs(bound, out);
+            }
+        }
+        ExprKind::Case(case) => {
+            if let Some(scrutinee) = &case.scrutinee {
+                expr_top_refs(scrutinee, out);
+            }
+            for branch in &case.branches {
+                if let Some(guard) = &branch.guard {
+                    expr_top_refs(guard, out);
+                }
+                block_top_refs(&branch.body, out);
+            }
+        }
         ExprKind::Tuple(elems) | ExprKind::List(elems) => {
             for e in elems {
                 expr_top_refs(e, out);
@@ -165,7 +396,12 @@ fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
                 expr_top_refs(&f.value, out);
             }
         }
-        ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Local(_)) | ExprKind::Error => {}
+        ExprKind::Lit(_)
+        | ExprKind::Name(_)
+        | ExprKind::Var(Var::Local(_))
+        | ExprKind::Var(Var::Ctor(_))
+        | ExprKind::Var(Var::Builtin(_))
+        | ExprKind::Error => {}
     }
 }
 
@@ -221,7 +457,7 @@ impl Resolution {
                 match &decl.kind {
                     DeclKind::Func(f) => block_top_refs(&f.body, &mut deps),
                     DeclKind::Binding(b) => block_top_refs(&b.init, &mut deps),
-                    DeclKind::Error => {}
+                    DeclKind::Type(_) | DeclKind::Error => {}
                 }
                 deps
             })
@@ -298,6 +534,14 @@ impl Resolution {
                     l.local = Some(local);
                     self.bind(scopes, &l.name, local);
                 }
+                BlockItem::EarlyReturn(e) => {
+                    self.resolve_expr(&mut e.init, scopes, ctx);
+                    if let Some(name) = &e.name {
+                        let local = self.declare_local(name, LocalKind::Let);
+                        e.local = Some(local);
+                        self.bind(scopes, name, local);
+                    }
+                }
                 BlockItem::Expr(e) => self.resolve_expr(e, scopes, ctx),
             }
         }
@@ -317,16 +561,38 @@ impl Resolution {
                         ));
                     }
                     expr.kind = ExprKind::Var(Var::Top(def));
+                } else if ident.is_upper() {
+                    // 大写开头的名字是构造器；内建的 None / Some / Ok / Err 与用户的一视同仁。
+                    match self.ctor_names.get(&ident.name) {
+                        Some(&ctor) => expr.kind = ExprKind::Var(Var::Ctor(ctor)),
+                        None => {
+                            let mut diag = Diagnostic::error(
+                                codes::UNDEFINED_NAME,
+                                ident.span,
+                                format!("未定义的构造器 `{}`", ident.name),
+                            );
+                            if ident.name == "Int" || self.types.contains_key(&ident.name) {
+                                diag = diag.with_help(format!(
+                                    "`{}` 是类型名，不是值；类型不能出现在表达式位",
+                                    ident.name
+                                ));
+                            } else {
+                                diag = diag.with_help(
+                                    "大写开头的名字是构造器：先声明和类型，如 `Shape: type = | Circle Int`",
+                                );
+                            }
+                            self.diagnostics.push(diag);
+                            expr.kind = ExprKind::Error;
+                        }
+                    }
+                } else if let Some(builtin) = builtin_fn(&ident.name) {
+                    expr.kind = ExprKind::Var(Var::Builtin(builtin));
                 } else {
-                    let mut diag = Diagnostic::error(
+                    self.diagnostics.push(Diagnostic::error(
                         codes::UNDEFINED_NAME,
                         ident.span,
                         format!("未定义的名字 `{}`", ident.name),
-                    );
-                    if ident.name.chars().next().is_some_and(char::is_uppercase) {
-                        diag = diag.with_help("构造器、和类型与 Option / Result 尚未支持（M4）");
-                    }
-                    self.diagnostics.push(diag);
+                    ));
                     expr.kind = ExprKind::Error;
                 }
             }
@@ -350,12 +616,15 @@ impl Resolution {
             }
             ExprKind::Lambda { params, body } => {
                 // lambda 有自己的作用域；与函数内其他绑定一样，不允许遮蔽任何可见名字
-                //（MVP 编译器限制，见 spec/mvp.md）。外层不可变绑定对它可见，成为捕获。
+                // （MVP 编译器限制，见 spec/mvp.md）。外层不可变绑定对它可见，成为捕获。
+                // `_` 参数有槽位但不绑定名字。
                 scopes.push(HashMap::new());
                 for p in params.iter_mut() {
                     let local = self.declare_local(&p.name, LocalKind::LambdaParam);
                     p.local = Some(local);
-                    self.bind(scopes, &p.name, local);
+                    if p.name.name != "_" {
+                        self.bind(scopes, &p.name, local);
+                    }
                 }
                 self.resolve_block(body, scopes, ctx);
                 scopes.pop();
@@ -376,7 +645,47 @@ impl Resolution {
                 self.resolve_block(inner, scopes, ctx);
                 scopes.pop();
             }
-            ExprKind::Member { obj, .. } => self.resolve_expr(obj, scopes, ctx),
+            ExprKind::Case(case) => {
+                if let Some(scrutinee) = &mut case.scrutinee {
+                    self.resolve_expr(scrutinee, scopes, ctx);
+                }
+                // 每个分支有自己的作用域：模式绑定只在这个分支的守卫与体内可见。
+                for branch in &mut case.branches {
+                    scopes.push(HashMap::new());
+                    self.resolve_pattern(&mut branch.pattern, scopes);
+                    if let Some(guard) = &mut branch.guard {
+                        self.resolve_expr(guard, scopes, ctx);
+                    }
+                    self.resolve_block(&mut branch.body, scopes, ctx);
+                    scopes.pop();
+                }
+            }
+            ExprKind::Member { obj, name } => {
+                // `Int.div` / `Int.rem`：stdlib 的 total 孪生，限定名在名称解析就落到内建。
+                if let ExprKind::Name(owner) = &obj.kind {
+                    if owner.name == "Int" && matches!(name.name.as_str(), "div" | "rem") {
+                        expr.kind = ExprKind::Var(Var::Builtin(if name.name == "div" {
+                            Builtin::IntDiv
+                        } else {
+                            Builtin::IntRem
+                        }));
+                        return;
+                    }
+                }
+                self.resolve_expr(obj, scopes, ctx);
+            }
+            ExprKind::Index { obj, index } => {
+                self.resolve_expr(obj, scopes, ctx);
+                self.resolve_expr(index, scopes, ctx);
+            }
+            ExprKind::Slice {
+                obj, start, end, ..
+            } => {
+                self.resolve_expr(obj, scopes, ctx);
+                for bound in start.iter_mut().chain(end.iter_mut()) {
+                    self.resolve_expr(bound, scopes, ctx);
+                }
+            }
             ExprKind::Tuple(elems) | ExprKind::List(elems) => {
                 for e in elems {
                     self.resolve_expr(e, scopes, ctx);
@@ -390,6 +699,41 @@ impl Resolution {
             ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Error => {}
         }
     }
+
+    /// 模式里的绑定名进当前分支作用域；构造器名解析成编号（未定义的已报 E2002）。
+    fn resolve_pattern(&mut self, pattern: &mut Pattern, scopes: &mut Scopes) {
+        match &mut pattern.kind {
+            PatternKind::Binding { name, local } => {
+                let id = self.declare_local(name, LocalKind::Pattern);
+                *local = Some(id);
+                self.bind(scopes, name, id);
+            }
+            PatternKind::Ctor(c) => {
+                c.ctor = self.ctor_names.get(&c.name.name).copied();
+                if c.ctor.is_none() {
+                    let diag = Diagnostic::error(
+                        codes::UNDEFINED_NAME,
+                        c.name.span,
+                        format!("未定义的构造器 `{}`", c.name.name),
+                    )
+                    .with_help("模式里大写开头的名字是构造器：先声明和类型");
+                    self.diagnostics.push(diag);
+                }
+                for arg in &mut c.args {
+                    self.resolve_pattern(arg, scopes);
+                }
+                for field in &mut c.fields {
+                    self.resolve_pattern(&mut field.pattern, scopes);
+                }
+            }
+            PatternKind::Tuple(elems) => {
+                for e in elems {
+                    self.resolve_pattern(e, scopes);
+                }
+            }
+            PatternKind::Wild | PatternKind::Lit(_) | PatternKind::Error => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,7 +742,7 @@ mod tests {
     use crate::lexer::lex;
     use crate::parser::parse;
 
-    /// 测试辅助：把块项当表达式（绑定取它的右边）。
+    /// 测试辅助：把块项当表达式（绑定 / `<-` 取它的右边）。
     trait ItemExpr {
         fn expr(&self) -> &Expr;
     }
@@ -408,6 +752,7 @@ mod tests {
             match self {
                 BlockItem::Expr(e) => e,
                 BlockItem::Let(l) => &l.init,
+                BlockItem::EarlyReturn(e) => &e.init,
             }
         }
     }
@@ -444,6 +789,17 @@ mod tests {
                     block_vars(b, out);
                 }
             }
+            ExprKind::Case(case) => {
+                if let Some(s) = &case.scrutinee {
+                    vars(s, out);
+                }
+                for b in &case.branches {
+                    if let Some(g) = &b.guard {
+                        vars(g, out);
+                    }
+                    block_vars(&b.body, out);
+                }
+            }
             ExprKind::Lambda { body, .. } => block_vars(body, out),
             ExprKind::Block(b) => block_vars(b, out),
             ExprKind::Member { obj, .. } => vars(obj, out),
@@ -456,6 +812,7 @@ mod tests {
         for item in &b.items {
             match item {
                 BlockItem::Let(l) => vars(&l.init, out),
+                BlockItem::EarlyReturn(e) => vars(&e.init, out),
                 BlockItem::Expr(e) => vars(e, out),
             }
         }
@@ -542,18 +899,20 @@ mod tests {
         let (program, r) = resolved("f: () -> Int = x\n");
         assert_eq!(codes_of("f: () -> Int = x\n"), vec![codes::UNDEFINED_NAME]);
         assert_eq!(r.diagnostics[0].span, Some(Span::new(15, 16)));
+        assert!(r.diagnostics[0].help.is_none());
         let DeclKind::Func(f) = &program.decls[0].kind else {
             panic!()
         };
         assert!(matches!(f.body.items[0].expr().kind, ExprKind::Error));
-        // 大写开头的未定义名字多半是构造器：给 help
-        assert!(r.diagnostics[0].help.is_none());
-        let (_, r) = resolved("f: () -> Int = None\n");
+        // 小写未定义名字没有构造器提示；大写的有
+        let (_, r) = resolved("f: () -> Int = Nope\n");
+        assert_eq!(r.diagnostics[0].code, codes::UNDEFINED_NAME);
         assert!(r.diagnostics[0]
             .help
             .as_deref()
             .unwrap_or("")
             .contains("构造器"));
+        assert!(r.diagnostics[0].message.contains("未定义的构造器 `Nope`"));
     }
 
     #[test]
@@ -651,6 +1010,24 @@ mod tests {
         let (_, r) =
             resolved("f: () -> (Int) -> Int =\n    g: (Int) -> Int = (x): x\n    (y): y\n");
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // `_` 参数不绑定名字：两个 `_` 不算重名，也不能被引用（引用 `_` 是 E4001）
+        let (program, r) = resolved("f: (g: (Int, Int) -> Int) -> Int = g((_, _): 1)\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let [BlockItem::Expr(e)] = &f.body.items[..] else {
+            panic!()
+        };
+        let ExprKind::Call { args, .. } = &e.kind else {
+            panic!()
+        };
+        let ExprKind::Lambda { params, .. } = &args[0].kind else {
+            panic!()
+        };
+        assert_eq!(params.len(), 2);
+        assert!(params.iter().all(|p| p.local.is_some()));
+        assert_eq!(r.locals.len(), 3, "g、两个 `_` 参数");
     }
 
     #[test]
@@ -681,7 +1058,7 @@ mod tests {
 
     #[test]
     fn names_inside_data_literals_resolve() {
-        // 名字解析递归进 tuple / list / record 字面量与插值；未定义名字照样报
+        // 名称解析递归进 tuple / list / record 字面量与插值；未定义名字照样报
         assert_eq!(
             codes_of("f: () -> (Int, Int) = (x, 1)\n"),
             vec![codes::UNDEFINED_NAME]
@@ -736,5 +1113,178 @@ mod tests {
         assert!(codes_of("v: Int = 1\nf: () -> Int = v\n").is_empty());
         let (_, r) = resolved("a: Int = b\nb: Int = 1\n");
         assert_eq!(r.diagnostics[0].span, Some(Span::new(9, 10)));
+    }
+
+    #[test]
+    fn sum_types_and_constructors_register() {
+        let src = "\nShape: type =\n    | Circle Int\n    | Rect {w: Int, h: Int}\n    | Horse\nshow: (s: Shape) -> String =\n    case s:\n        Circle r -> \"r\"\n        Rect {w, h} -> \"wh\"\n        Horse -> \"horse\"\nmain: () -> String = show(Circle 1) ++ show(Rect {w: 1, h: 2}) ++ show(Horse)\n";
+        let (program, r) = resolved(src);
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // 内建的 7 个构造器在前，用户的随后
+        assert_eq!(r.ctors.len() as u32, builtin_ctor::COUNT + 3);
+        let circle = r.ctor_names["Circle"];
+        assert_eq!(circle, CtorId(builtin_ctor::COUNT));
+        assert_eq!(
+            r.ctors[circle.0 as usize],
+            CtorDecl {
+                name: "Circle".into(),
+                span: Span::new(21, 27),
+                owner: TypeOwner::User(DefId(0)),
+                index: 0,
+                payload: Some(Type {
+                    kind: TypeKind::Name(Ident {
+                        name: "Int".into(),
+                        span: Span::new(28, 31)
+                    }),
+                    span: Span::new(28, 31)
+                }),
+                fields: None,
+            }
+        );
+        assert_eq!(r.types["Shape"], TypeOwner::User(DefId(0)));
+        assert_eq!(r.types["Option"], TypeOwner::Option);
+        assert_eq!(r.ctor_names["None"], builtin_ctor::NONE);
+        assert!(r.ctors[builtin_ctor::SOME.0 as usize].takes_positional_arg());
+        assert!(r.ctors[circle.0 as usize].takes_positional_arg());
+        assert!(r.ctors[r.ctor_names["Rect"].0 as usize].takes_record());
+        assert!(!r.ctors[r.ctor_names["Horse"].0 as usize].takes_positional_arg());
+        // 表达式位与模式位的构造器都解析成 Var::Ctor / CtorPattern.ctor
+        let DeclKind::Func(show) = &program.decls[1].kind else {
+            panic!()
+        };
+        let [BlockItem::Expr(e)] = &show.body.items[..] else {
+            panic!("{:#?}", show.body)
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!("{:#?}", show.body)
+        };
+        let [a, b, c] = &case.branches[..] else {
+            panic!()
+        };
+        let PatternKind::Ctor(circle_pat) = &a.pattern.kind else {
+            panic!()
+        };
+        assert_eq!(circle_pat.ctor, Some(circle));
+        let r_local = match &circle_pat.args[0].kind {
+            PatternKind::Binding { local, .. } => local.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(r.locals[r_local.0].kind, LocalKind::Pattern);
+        // 记录模式的简写字段是绑定
+        let PatternKind::Ctor(rect) = &b.pattern.kind else {
+            panic!()
+        };
+        assert_eq!(rect.ctor, r.ctor_names.get("Rect").copied());
+        assert_eq!(rect.fields.len(), 2);
+        assert!(rect
+            .fields
+            .iter()
+            .all(|f| matches!(f.pattern.kind, PatternKind::Binding { local: Some(_), .. })));
+        // 分支体引用模式绑定
+        let mut found = Vec::new();
+        vars(b.body.items[0].expr(), &mut found);
+        assert!(found.iter().all(|v| matches!(v, Var::Local(_))));
+        let PatternKind::Ctor(horse) = &c.pattern.kind else {
+            panic!()
+        };
+        assert_eq!(horse.ctor, r.ctor_names.get("Horse").copied());
+        assert!(horse.args.is_empty() && horse.fields.is_empty());
+
+        // 类型可以先于函数体被引用（类型是静态的）；内建构造器与用户构造器同名报 E2001
+        let (_, r) = resolved("f: (s: Shape) -> Int = 1\nShape: type =\n    | A\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        assert_eq!(
+            codes_of("T: type =\n    | Some Int\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        assert_eq!(
+            codes_of("T: type =\n    | A\nA: () -> Int = 1\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        assert_eq!(
+            codes_of("IntErr: type =\n    | X\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        let (_, r) = resolved("T: type =\n    | A\nU: type =\n    | A\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::DUPLICATE_DEF);
+        assert!(r.diagnostics[0].message.contains("另一个构造器"));
+        // 类型名与构造器同名可以（类型位与表达式位不混）
+        assert!(codes_of("Foo: type =\n    | Foo\nf: () -> Foo = Foo\n").is_empty());
+    }
+
+    #[test]
+    fn builtins_resolve_after_user_declarations() {
+        // 内建函数：没有同名声明时才解析成 Builtin；用户的 length 优先
+        let (program, r) = resolved(
+            "f: (xs: [Int]) -> Int = length(xs)\nlength: (xs: [Int]) -> Int = 0\ng: (s: String) -> Int = length(s)\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(f.body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Top(DefId(1)), Var::Local(LocalId(0))]);
+        let DeclKind::Func(g) = &program.decls[2].kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(g.body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Top(DefId(1)), Var::Local(LocalId(2))]);
+        // Int.div / Int.rem 落到内建；Int 作为普通名字是未定义的类型名
+        let (program, r) = resolved(
+            "safe: (a: Int, b: Int) -> Result Int IntErr = Int.div(a, b)\nmain: () -> Int = 1\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(safe) = &program.decls[0].kind else {
+            panic!()
+        };
+        let [BlockItem::Expr(e)] = &safe.body.items[..] else {
+            panic!()
+        };
+        let ExprKind::Call { callee, args } = &e.kind else {
+            panic!()
+        };
+        assert!(matches!(
+            callee.kind,
+            ExprKind::Var(Var::Builtin(Builtin::IntDiv))
+        ));
+        assert_eq!(args.len(), 2);
+        // abort / assert 是内建
+        let (_, r) = resolved("f: () ~> () =\n    assert(True)\n    abort(\"x\")\n");
+        assert!(r.diagnostics.is_empty());
+        let (_, r) = resolved("f: () -> Int = Int\n");
+        assert_eq!(r.diagnostics[0].code, codes::UNDEFINED_NAME);
+        assert!(r.diagnostics[0].help.as_deref().unwrap().contains("类型名"));
+    }
+
+    #[test]
+    fn early_return_items_bind_locals() {
+        let (program, r) = resolved(
+            "f: (xs: [Int]) -> Option Int =\n    x <- get(xs, 0)\n    _ <- get(xs, 1)\n    Some x\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let [BlockItem::EarlyReturn(x), BlockItem::EarlyReturn(discard), BlockItem::Expr(last)] =
+            &f.body.items[..]
+        else {
+            panic!()
+        };
+        assert_eq!(r.locals[x.local.unwrap().0].kind, LocalKind::Let);
+        assert!(discard.local.is_none());
+        let mut found = Vec::new();
+        vars(last, &mut found);
+        assert_eq!(
+            found,
+            vec![Var::Ctor(builtin_ctor::SOME), Var::Local(x.local.unwrap())]
+        );
+        // `<-` 绑定与已有名字重名同样是 E2001
+        assert_eq!(
+            codes_of("f: (x: Int) -> Option Int =\n    x <- Some 1\n    Some x\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
     }
 }

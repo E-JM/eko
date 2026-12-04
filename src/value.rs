@@ -1,6 +1,7 @@
 //! VM 运行时值。语义优先：`Int` 从第一天起就是任意精度，String 是平铺 UTF-8（NOTES 允许）。
 //! tuple / list / record 是不可变的持久化值：`++` 与记录构造都产生新值，原值不动；
 //! 初期允许复制实现（PLAN 3.3），复杂度承诺以后再用持久化结构替换。
+//! 和类型的值是构造器标签 + 载荷（M4）：标签是全程序唯一的构造器编号，运行时没有类型信息。
 
 use std::fmt;
 use std::rc::Rc;
@@ -16,6 +17,16 @@ pub struct Closure {
     pub captures: Vec<Value>,
 }
 
+/// 和类型的运行时值（M4）：`Some 3`、`Rect {w: 3, h: 4}`、`Horse`。
+#[derive(Clone, Debug)]
+pub struct Variant {
+    /// 构造器编号（`ast::CtorId`），相等比较用它；名字只给显示。
+    pub ctor: u32,
+    pub name: Rc<str>,
+    /// 位置载荷就是那个值；记录载荷是排序字段的 `Record`；空构造器是 `None`。
+    pub payload: Option<Value>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Unit,
@@ -29,9 +40,19 @@ pub enum Value {
     /// 字段按名字排序存放（`MakeRecord` 保证），结构相等与字面量字段顺序无关。
     Record(Rc<Vec<(String, Value)>>),
     Closure(Rc<Closure>),
+    Variant(Rc<Variant>),
 }
 
 impl Value {
+    /// 构造一个和类型值。
+    pub fn variant(ctor: u32, name: &str, payload: Option<Value>) -> Value {
+        Value::Variant(Rc::new(Variant {
+            ctor,
+            name: Rc::from(name),
+            payload,
+        }))
+    }
+
     /// 值里是否（递归地）含闭包。函数值不可比较：VM 的相等指令与插值据此拒绝，
     /// 容器不能绕过类型检查把闭包变成指针比较。
     pub fn contains_closure(&self) -> bool {
@@ -39,6 +60,7 @@ impl Value {
             Value::Closure(_) => true,
             Value::Tuple(elems) | Value::List(elems) => elems.iter().any(Value::contains_closure),
             Value::Record(fields) => fields.iter().any(|(_, v)| v.contains_closure()),
+            Value::Variant(v) => v.payload.as_ref().is_some_and(Value::contains_closure),
             Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Char(_) => false,
         }
     }
@@ -56,6 +78,8 @@ impl PartialEq for Value {
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Tuple(a), Value::Tuple(b)) | (Value::List(a), Value::List(b)) => a == b,
             (Value::Record(a), Value::Record(b)) => a == b,
+            // 和类型：标签与载荷都相等。名字由编号决定，不参与。
+            (Value::Variant(a), Value::Variant(b)) => a.ctor == b.ctor && a.payload == b.payload,
             (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -69,7 +93,26 @@ fn fmt_nested(value: &Value, f: &mut fmt::Formatter) -> fmt::Result {
     match value {
         Value::Str(s) => write!(f, "\"{}\"", escape(s, '"')),
         Value::Char(c) => write!(f, "'{}'", escape(&c.to_string(), '\'')),
+        // 和类型值的载荷是构造器的直接载荷：容器嵌套不给它加引号（`[Dog a, Horse]`）。
+        Value::Variant(v) => write!(f, "{v}"),
         other => write!(f, "{other}"),
+    }
+}
+
+/// 和类型值的显示，与源码里的构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、
+/// `Rect {w: 3, h: 4}`。载荷是构造器的**直接**载荷，按顶层规则显示、不加引号
+///（tour.eko `test_char` 的 `Ok 中`、effects.eko 的 `Some "Al (30)"` 显示为 `Some Al (30)`）；
+/// 载荷本身是带载荷的构造器应用时加括号（`Err (Msg x)`、`Ok (Some 3)`），空构造器不加
+///（`Err DivByZero`）——与源码里“本身是应用才括起来”同一条规则。
+impl fmt::Display for Variant {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.payload {
+            None => f.write_str(&self.name),
+            Some(Value::Variant(inner)) if inner.payload.is_some() => {
+                write!(f, "{} ({inner})", self.name)
+            }
+            Some(inner) => write!(f, "{} {inner}", self.name),
+        }
     }
 }
 
@@ -136,6 +179,7 @@ impl fmt::Display for Value {
                 f.write_str("}")
             }
             Value::Closure(_) => f.write_str("<closure>"),
+            Value::Variant(v) => write!(f, "{v}"),
         }
     }
 }
@@ -180,6 +224,106 @@ mod tests {
             ),
         ]));
         assert_eq!(record.to_string(), "{x: 1, y: (True, [])}");
+    }
+
+    #[test]
+    fn variants_display_like_source_and_compare_structurally() {
+        assert_eq!(Value::variant(3, "Horse", None).to_string(), "Horse");
+        assert_eq!(
+            Value::variant(1, "Some", Some(Value::Int(3.into()))).to_string(),
+            "Some 3"
+        );
+        // 直接载荷按顶层规则：String / Char 不加引号（tour.eko `Ok 中`）
+        assert_eq!(
+            Value::variant(1, "Some", Some(Value::Str("a b".into()))).to_string(),
+            "Some a b"
+        );
+        assert_eq!(
+            Value::variant(2, "Ok", Some(Value::Char('中'))).to_string(),
+            "Ok 中"
+        );
+        let rect = Value::Record(Rc::new(vec![
+            ("h".to_string(), Value::Int(4.into())),
+            ("w".to_string(), Value::Int(3.into())),
+        ]));
+        assert_eq!(
+            Value::variant(9, "Rect", Some(rect)).to_string(),
+            "Rect {h: 4, w: 3}"
+        );
+        // 嵌套的构造器应用加括号；列表载荷不加
+        // 空构造器作载荷不加括号（errors.eko：`Err DivByZero`）
+        assert_eq!(
+            Value::variant(3, "Err", Some(Value::variant(4, "DivByZero", None))).to_string(),
+            "Err DivByZero"
+        );
+        let ok_some = Value::variant(
+            2,
+            "Ok",
+            Some(Value::variant(1, "Some", Some(Value::Int(3.into())))),
+        );
+        assert_eq!(ok_some.to_string(), "Ok (Some 3)");
+        assert_eq!(
+            Value::variant(
+                2,
+                "Ok",
+                Some(Value::List(Rc::new(vec![
+                    Value::Int(1.into()),
+                    Value::Int(2.into())
+                ])))
+            )
+            .to_string(),
+            "Ok [1, 2]"
+        );
+        assert_eq!(
+            Value::List(Rc::new(vec![Value::variant(0, "None", None)])).to_string(),
+            "[None]"
+        );
+        // 容器里的和类型值：载荷仍不加引号；载荷里的容器按容器规则加引号
+        assert_eq!(
+            Value::List(Rc::new(vec![
+                Value::variant(9, "Dog", Some(Value::Str("a".into()))),
+                Value::variant(3, "Horse", None)
+            ]))
+            .to_string(),
+            "[Dog a, Horse]"
+        );
+        assert_eq!(
+            Value::variant(
+                1,
+                "Some",
+                Some(Value::List(Rc::new(vec![Value::Str("a".into())])))
+            )
+            .to_string(),
+            "Some [\"a\"]"
+        );
+        assert_eq!(
+            Value::variant(1, "Some", Some(Value::Str("eko".into()))).to_string(),
+            "Some eko"
+        );
+        // 相等看标签与载荷，不看名字
+        assert_eq!(
+            Value::variant(1, "Some", Some(Value::Int(3.into()))),
+            Value::variant(1, "别的名字", Some(Value::Int(3.into())))
+        );
+        assert_ne!(
+            Value::variant(1, "Some", Some(Value::Int(3.into()))),
+            Value::variant(1, "Some", Some(Value::Int(4.into())))
+        );
+        assert_ne!(
+            Value::variant(0, "None", None),
+            Value::variant(1, "Some", None)
+        );
+        // 容器里含闭包的载荷同样不能比较 / 插值
+        let holds_closure = Value::variant(
+            1,
+            "Some",
+            Some(Value::Closure(Rc::new(Closure {
+                func: 0,
+                captures: vec![],
+            }))),
+        );
+        assert!(holds_closure.contains_closure());
+        assert!(!Value::variant(0, "None", None).contains_closure());
     }
 
     #[test]

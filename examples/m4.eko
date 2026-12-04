@@ -1,0 +1,75 @@
+// examples/m4.eko — M4：和类型、模式匹配、Option / Result 与 <-、~>、索引 / 切片、容器自由函数
+// 全部显式类型：不用用户泛型（M5）、newtype / UFCS（M6）、var / !-> / ?（M7）。
+// eko run examples/m4.eko → main 返回一行可断言的 String（tests/m4.rs）。
+
+// ---- 和类型：type 声明列出全部构造器；载荷是单个原子，带运算才括起来（Some (n - 1)）
+Shape: type =
+    | Circle Int
+    | Rect {w: Int, h: Int}
+
+Animal: type =
+    | Dog String
+    | Cat String
+    | Horse
+
+// case 是表达式：每个分支是 `模式 -> 值`，必须穷尽，不可达分支是编译错误。
+// 模式：构造器（载荷位写 _ / 名字 / 字面量）、记录（字段要列全，_ 丢弃）、字面量、通配、绑定。
+area: (s: Shape) -> Int =
+    case s:
+        Circle r    -> r * r
+        Rect {w, h} -> w * h
+
+// 记录模式里用 _ 丢弃字段；分支体可以是多行块，最后一行是分支的值
+perimeter: (s: Shape) -> Int =
+    case s:
+        Circle r    -> 6 * r
+        Rect {w, _} ->
+            doubled: Int = w * 2
+            doubled
+
+speak: (a: Animal) -> String =
+    case a:
+        Dog name -> "Woof, I am {name}"
+        Cat _    -> "Meow"
+        Horse    -> "Neigh"
+
+// 字面量模式与绑定模式
+describe: (v: Int) -> String =
+    case v:
+        0 -> "zero"
+        n -> if n > 5: "big: {n}" else: "small: {n}"
+
+// ---- Option / Result：内建和类型；<- 只做 early-return
+// Option：None 则外层直接返回 None；Result：Err 原样提前返回，不重新包装
+adult: (ages: [Int]) -> Option Int =
+    age <- first(ages)
+    if age < 18: None else: Some (age * 2)
+
+halve: (a: Int, b: Int) -> Result Int IntErr =
+    x <- Int.div(a, b)       // Int.div / Int.rem 是 / 与 % 的 total 孪生
+    Int.div(x, b)            // Result 可以直接做块最后一行
+
+// ---- ~>：可能中止（/ % [] abort assert）；孪生 get / first / Int.div 是 total 的 ->
+second: (xs: [Int]) ~> Int = xs[1]
+
+second_or: (xs: [Int], fallback: Int) -> Int =
+    case get(xs, 1):
+        None   -> fallback
+        Some x -> x
+
+// ---- 容器自由函数与切片：length / get / first / reverse；切片两端 clamp、不中止
+// String 按码点索引 / 切片："a中🙂文" 是 4 个码点、11 个字节
+text: String = "a中🙂文"
+
+report: () ~> String =
+    nums: [Int] = [1, 2, 3, 4]
+    "{length(nums)}, {length(text)}, {get(nums, -1)}, {get(nums, 9)}, {first(nums)}, {reverse(nums)}, {text[1:3]}, {text[-2:]}, {text[0:99]}, {nums[-2:]}, {nums[3:1]}, {reverse(nums)[1]}"
+
+main: () ~> String =
+    dog: Animal = Dog "Tom"
+    shape: Shape = Rect {w: 3, h: 4}
+    a: Option Int = adult([20])
+    b: Option Int = adult([7])
+    c: Result Int IntErr = halve(8, 2)
+    d: Result Int IntErr = halve(8, 0)
+    "{area(Circle 5)}, {area(shape)}, {perimeter(shape)}, {speak(dog)}, {speak(Horse)}, {describe(0)}, {describe(7)}, {a}, {b}, {c}, {d}, {second_or([1, 2, 3], 0)}, {second_or([], 0)}, {second([8, 9])}, {report()}"

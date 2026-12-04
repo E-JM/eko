@@ -214,7 +214,11 @@ fn unsupported_features_are_reported_not_reinterpreted() {
     let out = eko(&["run", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
-    assert!(err.contains("error[E4001]"), "{err}");
+    // M4 已支持 `/`，但纯调用方必须传播中止效应，不能静默执行
+    assert!(
+        err.contains("error[E3010]") && err.contains("中止"),
+        "{err}"
+    );
     assert_eq!(stdout(&out), "");
 
     // 函数值插值：显示语义设计未定，明确拒绝而不是打印指针或捕获

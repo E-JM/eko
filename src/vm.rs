@@ -4,11 +4,17 @@
 //!
 //! 闭包是 `Value::Closure`（函数下标 + 捕获环境）；间接调用把捕获接在实参之后的槽位。
 //!
-//! 两种失败分开：`Runtime` 是类型正确的程序也可能碰到的（调用深度超限），渲染成普通诊断；
+//! 三种失败分开：`Runtime` 是类型正确的程序也可能碰到的（调用深度超限），渲染成普通诊断；
+//! `Panic` 是 `~>` 通道真的停了（M4：`/ 0`、`% 0`、索引越界、`assert` 失败、`abort`）——
+//! 不在函数边界捕获、不是 `Err`，渲染成 `panic[E5002]`，退出码 1；
 //! `Internal` 是 VM 不变量被破坏，只可能来自编译器 bug。
 
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive, Zero};
+
+use crate::ast::{builtin_ctor, Builtin};
 use crate::bytecode::{BytecodeProgram, Chunk, Instr};
 use crate::span::Span;
 use crate::value::{Closure, Value};
@@ -17,14 +23,272 @@ pub const MAX_CALL_DEPTH: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunError {
-    Runtime { message: String, span: Option<Span> },
-    Internal { message: String, span: Option<Span> },
+    Runtime {
+        message: String,
+        span: Option<Span>,
+    },
+    /// VM 中止：用户可见的运行时失败，带位置；不是 `Err`，也不是内部错误。
+    Panic {
+        message: String,
+        span: Option<Span>,
+    },
+    Internal {
+        message: String,
+        span: Option<Span>,
+    },
 }
 
 fn internal(message: impl Into<String>, span: Option<Span>) -> RunError {
     RunError::Internal {
         message: message.into(),
         span,
+    }
+}
+
+/// 中止：消息以“中止：”开头，位置是出错的那条指令。
+fn panic(message: impl Into<String>, span: Option<Span>) -> RunError {
+    RunError::Panic {
+        message: message.into(),
+        span,
+    }
+}
+
+/// `Return` 的共同部分：弹出当前帧（memoize 帧写缓存）；返回 `Some(value)` 表示整个程序结束。
+fn return_from_frame(
+    frames: &mut Vec<Frame>,
+    stack: &mut Vec<Value>,
+    top_values: &mut [TopValueState],
+    value: Value,
+    span: Option<Span>,
+) -> Result<Option<Value>, RunError> {
+    let frame = frames
+        .pop()
+        .ok_or_else(|| internal("返回时没有调用帧", None))?;
+    if frame.memoize {
+        let slot = top_values
+            .get_mut(frame.func)
+            .ok_or_else(|| internal("返回时顶层值缓存索引越界", span))?;
+        if !matches!(&*slot, TopValueState::Evaluating) {
+            return Err(internal("顶层值返回时缓存不在求值状态", span));
+        }
+        *slot = TopValueState::Evaluated(value.clone());
+    }
+    if frames.is_empty() {
+        return Ok(Some(value));
+    }
+    stack.truncate(frame.base);
+    stack.push(value);
+    Ok(None)
+}
+
+/// 负下标从末尾数：`-1` 是最后一个；落在外面就是越界。
+fn resolve_index(idx: &BigInt, len: usize) -> Option<usize> {
+    let len_big = BigInt::from(len);
+    let resolved = if idx.is_negative() {
+        idx + &len_big
+    } else {
+        idx.clone()
+    };
+    if resolved.is_negative() || resolved >= len_big {
+        return None;
+    }
+    resolved.to_usize()
+}
+
+/// 切片端点：缺省用 `default`，负数从末尾数，结果 clamp 到 `[0, len]`。
+fn clamp_bound(bound: Option<&BigInt>, len: usize, default: usize) -> usize {
+    let Some(bound) = bound else {
+        return default;
+    };
+    let len_big = BigInt::from(len);
+    let resolved = if bound.is_negative() {
+        bound + &len_big
+    } else {
+        bound.clone()
+    };
+    if resolved.is_negative() {
+        0
+    } else if resolved >= len_big {
+        len
+    } else {
+        resolved.to_usize().unwrap_or(default)
+    }
+}
+
+fn slice_bounds(
+    start: Option<&BigInt>,
+    end: Option<&BigInt>,
+    inclusive: bool,
+    len: usize,
+) -> (usize, usize) {
+    let s = clamp_bound(start, len, 0);
+    let e = clamp_bound(end, len, len);
+    let e = if inclusive { (e + 1).min(len) } else { e };
+    (s, e.max(s))
+}
+
+/// `x[i]`：list 元素 / String 的码点；越界中止（不是 `Err`）。
+fn index_value(obj: Value, idx: &BigInt, span: Option<Span>) -> Result<Value, RunError> {
+    match obj {
+        Value::List(items) => match resolve_index(idx, items.len()) {
+            Some(i) => Ok(items[i].clone()),
+            None => Err(panic(
+                format!(
+                    "中止：索引越界：list 长度 {}，下标 {idx}（有效范围 -{} 到 {}）",
+                    items.len(),
+                    items.len(),
+                    items.len() as i128 - 1
+                ),
+                span,
+            )),
+        },
+        Value::Str(text) => {
+            let chars: Vec<char> = text.chars().collect();
+            match resolve_index(idx, chars.len()) {
+                Some(i) => Ok(Value::Char(chars[i])),
+                None => Err(panic(
+                    format!(
+                        "中止：索引越界：String 有 {} 个码点，下标 {idx}（有效范围 -{} 到 {}）",
+                        chars.len(),
+                        chars.len(),
+                        chars.len() as i128 - 1
+                    ),
+                    span,
+                )),
+            }
+        }
+        other => Err(internal(
+            format!("索引需要 list 或 String，得到 {other:?}"),
+            span,
+        )),
+    }
+}
+
+/// `x[a:b]`：两端 clamp，不中止；String 按码点。
+fn slice_value(
+    obj: Value,
+    start: Option<&BigInt>,
+    end: Option<&BigInt>,
+    inclusive: bool,
+) -> Result<Value, String> {
+    match obj {
+        Value::List(items) => {
+            let (s, e) = slice_bounds(start, end, inclusive, items.len());
+            Ok(Value::List(Rc::new(items[s..e].to_vec())))
+        }
+        Value::Str(text) => {
+            let chars: Vec<char> = text.chars().collect();
+            let (s, e) = slice_bounds(start, end, inclusive, chars.len());
+            let out: String = chars[s..e].iter().collect();
+            Ok(Value::Str(Rc::from(out.as_str())))
+        }
+        other => Err(format!("切片需要 list 或 String，得到 {other:?}")),
+    }
+}
+
+/// `Int.div` / `Int.rem` 失败时的载荷：`DivByZero` / `RemByZero`。
+fn int_err(ctor: crate::ast::CtorId, name: &str) -> Value {
+    Value::variant(ctor.0, name, None)
+}
+
+/// 容器的“长度”：list 元素数或 String 码点数。
+fn container_len(obj: &Value) -> usize {
+    match obj {
+        Value::List(items) => items.len(),
+        Value::Str(s) => s.chars().count(),
+        _ => 0,
+    }
+}
+
+/// 内建函数：实参类型由检查器保证，不对只可能是编译器 bug。
+fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
+    let some = |v: Value| Value::variant(builtin_ctor::SOME.0, "Some", Some(v));
+    let none = || Value::variant(builtin_ctor::NONE.0, "None", None);
+    let ok = |v: Value| Value::variant(builtin_ctor::OK.0, "Ok", Some(v));
+    match (op, args.as_slice()) {
+        (Builtin::Length, [Value::List(items)]) => Ok(Value::Int(items.len().into())),
+        (Builtin::Length, [Value::Str(s)]) => Ok(Value::Int(s.chars().count().into())),
+        (Builtin::Reverse, [Value::List(items)]) => {
+            let mut out = (**items).clone();
+            out.reverse();
+            Ok(Value::List(Rc::new(out)))
+        }
+        (Builtin::Reverse, [Value::Str(s)]) => {
+            let out: String = s.chars().rev().collect();
+            Ok(Value::Str(Rc::from(out.as_str())))
+        }
+        // `get` / `first` / `last` 是 `[]` 的 total 孪生：越界给 None，负下标与 [] 一致。
+        (Builtin::Get, [obj @ (Value::List(_) | Value::Str(_)), Value::Int(i)]) => {
+            Ok(match resolve_index(i, container_len(obj)) {
+                Some(_) => {
+                    some(index_value(obj.clone(), i, None).map_err(|_| "get 越界".to_string())?)
+                }
+                None => none(),
+            })
+        }
+        (Builtin::First, [obj @ (Value::List(_) | Value::Str(_))]) => {
+            Ok(if container_len(obj) == 0 {
+                none()
+            } else {
+                some(
+                    index_value(obj.clone(), &BigInt::from(0), None)
+                        .map_err(|_| "first 越界".to_string())?,
+                )
+            })
+        }
+        (Builtin::Last, [obj @ (Value::List(_) | Value::Str(_))]) => {
+            Ok(if container_len(obj) == 0 {
+                none()
+            } else {
+                some(
+                    index_value(obj.clone(), &BigInt::from(-1), None)
+                        .map_err(|_| "last 越界".to_string())?,
+                )
+            })
+        }
+        (Builtin::Sum, [Value::List(items)]) => {
+            let mut total = BigInt::from(0);
+            for item in items.iter() {
+                let Value::Int(n) = item else {
+                    return Err(format!("`sum` 的元素不是 Int：{item:?}"));
+                };
+                total += n;
+            }
+            Ok(Value::Int(total))
+        }
+        (Builtin::Min, [Value::List(items)]) | (Builtin::Max, [Value::List(items)]) => {
+            let mut best: Option<BigInt> = None;
+            for item in items.iter() {
+                let Value::Int(n) = item else {
+                    return Err(format!("`min` / `max` 的元素不是 Int：{item:?}"));
+                };
+                let better = match &best {
+                    None => true,
+                    Some(b) if op == Builtin::Min => n < b,
+                    Some(b) => n > b,
+                };
+                if better {
+                    best = Some(n.clone());
+                }
+            }
+            Ok(best.map(|n| some(Value::Int(n))).unwrap_or_else(none))
+        }
+        (Builtin::Contains, [Value::List(items), needle]) => {
+            Ok(Value::Bool(items.contains(needle)))
+        }
+        (Builtin::IntDiv | Builtin::IntRem, [Value::Int(a), Value::Int(b)]) => {
+            if b.is_zero() {
+                let err = if op == Builtin::IntDiv {
+                    int_err(builtin_ctor::DIV_BY_ZERO, "DivByZero")
+                } else {
+                    int_err(builtin_ctor::REM_BY_ZERO, "RemByZero")
+                };
+                return Ok(Value::variant(builtin_ctor::ERR.0, "Err", Some(err)));
+            }
+            let v = if op == Builtin::IntDiv { a / b } else { a % b };
+            Ok(ok(Value::Int(v)))
+        }
+        (op, args) => Err(format!("内建 `{op:?}` 的实参类型不对：{args:?}")),
     }
 }
 
@@ -85,6 +349,7 @@ fn execute(
             None => return Err(internal("pc 越界", None)),
         };
         frame.pc += 1;
+        let memoize = frame.memoize;
 
         match instr {
             Instr::Const(i) => {
@@ -203,6 +468,177 @@ fn execute(
                     Value::Int(n) => stack.push(Value::Int(-n)),
                     other => return Err(internal(format!("`-` 需要 Int，得到 {other:?}"), span)),
                 }
+            }
+            Instr::Pop => {
+                stack.pop().ok_or_else(|| internal("丢弃时栈为空", span))?;
+            }
+            Instr::Div | Instr::Rem => {
+                let rhs = stack
+                    .pop()
+                    .ok_or_else(|| internal("二元运算缺少右操作数", span))?;
+                let lhs = stack
+                    .pop()
+                    .ok_or_else(|| internal("二元运算缺少左操作数", span))?;
+                let (Value::Int(a), Value::Int(b)) = (lhs, rhs) else {
+                    return Err(internal(format!("{instr:?} 的操作数不是 Int"), span));
+                };
+                if b.is_zero() {
+                    let what = if matches!(instr, Instr::Div) {
+                        "`/` 的除数"
+                    } else {
+                        "`%`（取余 / 求模）的除数"
+                    };
+                    return Err(panic(format!("中止：{what}为 0"), span));
+                }
+                let value = if matches!(instr, Instr::Div) {
+                    a / b
+                } else {
+                    a % b
+                };
+                stack.push(Value::Int(value));
+            }
+            Instr::Index => {
+                let idx = stack.pop().ok_or_else(|| internal("索引缺少下标", span))?;
+                let obj = stack.pop().ok_or_else(|| internal("索引缺少容器", span))?;
+                let Value::Int(i) = idx else {
+                    return Err(internal(format!("下标不是 Int：{idx:?}"), span));
+                };
+                stack.push(index_value(obj, &i, span)?);
+            }
+            Instr::Slice { inclusive } => {
+                let end = stack
+                    .pop()
+                    .ok_or_else(|| internal("切片缺少结束端点", span))?;
+                let start = stack
+                    .pop()
+                    .ok_or_else(|| internal("切片缺少开始端点", span))?;
+                let obj = stack.pop().ok_or_else(|| internal("切片缺少容器", span))?;
+                let bound = |v: &Value, what: &str| -> Result<Option<BigInt>, RunError> {
+                    match v {
+                        Value::Unit => Ok(None),
+                        Value::Int(i) => Ok(Some(i.clone())),
+                        other => Err(internal(
+                            format!("切片的{what}端点不是 Int：{other:?}"),
+                            span,
+                        )),
+                    }
+                };
+                let start = bound(&start, "开始")?;
+                let end = bound(&end, "结束")?;
+                let value = slice_value(obj, start.as_ref(), end.as_ref(), inclusive)
+                    .map_err(|m| internal(m, span))?;
+                stack.push(value);
+            }
+            Instr::Assert => match stack.pop() {
+                Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => {
+                    return Err(panic("中止：assert 失败（断言为 False）", span))
+                }
+                other => return Err(internal(format!("assert 需要 Bool，得到 {other:?}"), span)),
+            },
+            Instr::Abort => match stack.pop() {
+                Some(Value::Str(message)) => return Err(panic(format!("中止：{message}"), span)),
+                other => {
+                    return Err(internal(
+                        format!("abort 的消息不是 String：{other:?}"),
+                        span,
+                    ))
+                }
+            },
+            Instr::MakeVariant {
+                ctor,
+                name,
+                payload,
+            } => {
+                let name = chunk
+                    .constants
+                    .get(name as usize)
+                    .ok_or_else(|| internal("构造器名字常量索引越界", span))?;
+                let Value::Str(name) = name else {
+                    return Err(internal("构造器名字常量不是 String", span));
+                };
+                let payload = if payload {
+                    Some(
+                        stack
+                            .pop()
+                            .ok_or_else(|| internal("构造和类型值缺少载荷", span))?,
+                    )
+                } else {
+                    None
+                };
+                stack.push(Value::variant(ctor, name, payload));
+            }
+            Instr::TestCtor(ctor) => {
+                let value = stack
+                    .pop()
+                    .ok_or_else(|| internal("标签测试缺少值", span))?;
+                let Value::Variant(v) = &value else {
+                    return Err(internal(
+                        format!("标签测试需要和类型值，得到 {value:?}（检查器应已拒绝）"),
+                        span,
+                    ));
+                };
+                stack.push(Value::Bool(v.ctor == ctor));
+            }
+            Instr::GetPayload => {
+                let value = stack.pop().ok_or_else(|| internal("取载荷缺少值", span))?;
+                let Value::Variant(v) = value else {
+                    return Err(internal(
+                        format!("取载荷需要和类型值，得到 {value:?}（检查器应已拒绝）"),
+                        span,
+                    ));
+                };
+                stack.push(v.payload.clone().unwrap_or(Value::Unit));
+            }
+            Instr::TupleAt(i) => {
+                let value = stack
+                    .pop()
+                    .ok_or_else(|| internal("元组取元素缺少值", span))?;
+                let Value::Tuple(elems) = value else {
+                    return Err(internal(
+                        format!("元组取元素需要元组，得到 {value:?}（检查器应已拒绝）"),
+                        span,
+                    ));
+                };
+                match elems.get(i as usize) {
+                    Some(v) => stack.push(v.clone()),
+                    None => return Err(internal("元组元素下标越界（检查器应已拒绝）", span)),
+                }
+            }
+            Instr::EarlyReturn => {
+                // `<-`：None / Err 原样作为当前帧的返回值；其余压入载荷。
+                let value = stack
+                    .pop()
+                    .ok_or_else(|| internal("<- 缺少右边的值", span))?;
+                let Value::Variant(v) = &value else {
+                    return Err(internal(
+                        format!("<- 需要 Option / Result 值，得到 {value:?}（检查器应已拒绝）"),
+                        span,
+                    ));
+                };
+                if v.ctor == builtin_ctor::NONE.0 || v.ctor == builtin_ctor::ERR.0 {
+                    if memoize {
+                        return Err(internal("值 thunk 里不应出现 `<-` 指令", span));
+                    }
+                    if let Some(done) =
+                        return_from_frame(&mut frames, &mut stack, &mut top_values, value, span)?
+                    {
+                        return Ok(done);
+                    }
+                } else {
+                    stack.push(v.payload.clone().unwrap_or(Value::Unit));
+                }
+            }
+            Instr::Builtin { op, argc } => {
+                if matches!(op, Builtin::Abort | Builtin::Assert) {
+                    return Err(internal(
+                        format!("`{op:?}` 应 lowered 为专门指令，不是 Builtin"),
+                        span,
+                    ));
+                }
+                let args = pop_n(&mut stack, argc, span)?;
+                let value = builtin(op, args).map_err(|m| internal(m, span))?;
+                stack.push(value);
             }
             Instr::Jump(target) => frame.pc = target as usize,
             Instr::JumpIfFalse(target) => match stack.pop() {
@@ -354,23 +790,11 @@ fn execute(
             }
             Instr::Return => {
                 let value = stack.pop().ok_or_else(|| internal("返回时栈为空", span))?;
-                let frame = frames
-                    .pop()
-                    .ok_or_else(|| internal("返回时没有调用帧", None))?;
-                if frame.memoize {
-                    let slot = top_values
-                        .get_mut(frame.func)
-                        .ok_or_else(|| internal("返回时顶层值缓存索引越界", span))?;
-                    if !matches!(&*slot, TopValueState::Evaluating) {
-                        return Err(internal("顶层值返回时缓存不在求值状态", span));
-                    }
-                    *slot = TopValueState::Evaluated(value.clone());
+                if let Some(done) =
+                    return_from_frame(&mut frames, &mut stack, &mut top_values, value, span)?
+                {
+                    return Ok(done);
                 }
-                if frames.is_empty() {
-                    return Ok(value);
-                }
-                stack.truncate(frame.base);
-                stack.push(value);
             }
         }
     }

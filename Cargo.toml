@@ -2,8 +2,9 @@
 name = "eko"
 version = "0.1.0"
 edition = "2021"
-description = "eko 编译器：PLAN.md M0–M2 的 MVP 子集"
+description = "eko 编译器：PLAN.md M0–M4 子集"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 num-bigint = "0.4"
+num-traits = "0.2"

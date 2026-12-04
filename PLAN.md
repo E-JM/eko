@@ -390,16 +390,18 @@ MVP 只需要：
 
 ### M4 — 和类型、模式匹配、Result 与 panic
 
+进度：已完成。实现覆盖非泛型用户和类型、内建 `Option` / `Result` / `IntErr`、构造器与嵌套模式、穷尽性 / 不可达分析、`~>` 效应传播、`<-` early return，以及独立的 `panic[E5002]` 运行时诊断。容器自由函数包括 `length` / `get` / `first` / `last` / `reverse` / `sum` / `contains` / `min` / `max` 和 `Int.div` / `Int.rem`；索引 / 切片支持负下标，String 按码点。另覆盖了 tuple 模式、守卫与记录 `..`。通用 HOF 容器组合子、用户泛型 HM、跨错误类型平铺与 UFCS 仍分别留给 M5 / M6。验收见 `examples/m4.eko` 与 `tests/m4.rs`。
+
 任务：
 
-- [ ] 添加基础容器函数的自由函数形式，实现索引 / 切片并覆盖负下标与 String 码点边界；
-- [ ] 实现和类型声明、构造器和运行时标签；
-- [ ] 实现记录/构造器/字面量/通配模式；
-- [ ] 实现穷尽性和不可达分支检查；
-- [ ] 内建 `Option` / `Result` 所需的类型构造器；
-- [ ] 实现 `~>`、`abort`、`assert`、`/`、`%` 和索引的效应标记；
-- [ ] 实现 `<-` 的 early-return lowering；
-- [ ] 明确 VM panic 与用户可预期 `Err` 的不同表现。
+- [x] 添加基础容器函数的自由函数形式，实现索引 / 切片并覆盖负下标与 String 码点边界；
+- [x] 实现和类型声明、构造器和运行时标签；
+- [x] 实现记录/构造器/字面量/通配模式；
+- [x] 实现穷尽性和不可达分支检查；
+- [x] 内建 `Option` / `Result` 所需的类型构造器；
+- [x] 实现 `~>`、`abort`、`assert`、`/`、`%` 和索引的效应标记；
+- [x] 实现 `<-` 的 early-return lowering；
+- [x] 明确 VM panic 与用户可预期 `Err` 的不同表现。
 
 限制：
 

@@ -140,6 +140,14 @@ pub fn run_source(src: &str) -> Result<crate::value::Value, String> {
                 )],
                 &fe.source,
             )),
+            Err(RunError::Panic { message, span }) => Err(render_all(
+                &[Diagnostic::panic(
+                    codes::PANIC,
+                    span.unwrap_or_default(),
+                    message,
+                )],
+                &fe.source,
+            )),
             Err(RunError::Internal { message, span }) => Err(render_all(
                 &[Diagnostic::internal(codes::INTERNAL, span, message)],
                 &fe.source,

@@ -45,7 +45,8 @@ pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Ve
             }
             // 值 thunk 的帧返回时要写缓存，不用尾调用复用（见模块文档）。
             DeclKind::Binding(binding) => b.block(&binding.init, false),
-            DeclKind::Error => b.const_(Value::Unit, decl.span),
+            // 类型声明没有代码；错误声明不会被执行（有诊断时不进入运行）。
+            DeclKind::Type(_) | DeclKind::Error => b.const_(Value::Unit, decl.span),
         }
         b.emit(Instr::Return, decl.span);
         functions.push(b.finish());
@@ -161,6 +162,13 @@ impl<'a> FuncBuilder<'a> {
         self.emit(Instr::Const(idx), span);
     }
 
+    /// 模式匹配用的临时槽（被匹配值、载荷、字段）：每个临时各占一个槽，不回收。
+    fn temp_slot(&mut self) -> u32 {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        s
+    }
+
     /// 参数或绑定的槽号：首次出现时分配下一个槽。
     fn slot(&mut self, local: LocalId) -> u32 {
         match self.slots[local.0] {
@@ -202,11 +210,25 @@ impl<'a> FuncBuilder<'a> {
                         None => self.internal(l.span, "绑定没有经过名称解析"),
                     }
                 }
+                BlockItem::EarlyReturn(e) => {
+                    // `x <- 右边`：右边是 `Option` / `Result` 值；`None` / `Err` 时指令把它
+                    // 当作当前帧的返回值，否则压入载荷：绑定到 x，或（`_ <-`）弹掉。
+                    self.expr(&e.init);
+                    self.emit(Instr::EarlyReturn, e.span);
+                    match e.local {
+                        Some(local) => {
+                            let slot = self.slot(local);
+                            self.emit(Instr::StoreLocal(slot), e.span);
+                        }
+                        None => self.emit(Instr::Pop, e.span),
+                    }
+                }
                 BlockItem::Expr(e) => {
                     if Some(i) != last {
-                        self.internal(e.span, "表达式语句不应进入代码生成");
-                    }
-                    if tail {
+                        // 表达式语句：检查器保证类型是 `()`（或 abort），值直接弹掉。
+                        self.expr(e);
+                        self.emit(Instr::Pop, e.span);
+                    } else if tail {
                         self.tail_expr(e);
                     } else {
                         self.expr(e);
@@ -220,6 +242,15 @@ impl<'a> FuncBuilder<'a> {
     /// 其他表达式按普通方式求值后落到 `Return`。
     fn tail_expr(&mut self, e: &Expr) {
         match &e.kind {
+            // 构造器应用与内建函数不是函数调用指令，按普通表达式求值后落到 Return。
+            ExprKind::Call { callee, .. }
+                if matches!(
+                    callee.kind,
+                    ExprKind::Var(Var::Ctor(_)) | ExprKind::Var(Var::Builtin(_))
+                ) =>
+            {
+                self.expr(e)
+            }
             ExprKind::Call { callee, args } => self.call(e.span, callee, args, true),
             ExprKind::If { cond, then, else_ } => {
                 self.expr(cond);
@@ -234,6 +265,8 @@ impl<'a> FuncBuilder<'a> {
                 self.patch(to_end);
             }
             ExprKind::Block(inner) => self.block(inner, true),
+            // case 的每个分支体都在尾位置（分支体里的调用可以复用帧）。
+            ExprKind::Case(_) => self.case_expr(e, true),
             _ => self.expr(e),
         }
     }
@@ -322,6 +355,102 @@ impl<'a> FuncBuilder<'a> {
                 Ok(n) => self.const_(Value::Int(n), e.span),
                 Err(_) => self.internal(e.span, format!("非法整数字面量 `{text}`")),
             },
+            // 内建函数作为值：检查器拒绝（E4001），不会到达。
+            ExprKind::Var(Var::Builtin(_)) => {
+                self.internal(e.span, "内建函数作为值不应进入代码生成")
+            }
+            // 空构造器：标签 + 空载荷。
+            ExprKind::Var(Var::Ctor(ctor)) => {
+                let name = self.ctor_name(*ctor);
+                self.emit(
+                    Instr::MakeVariant {
+                        ctor: ctor.0,
+                        name,
+                        payload: false,
+                    },
+                    e.span,
+                );
+            }
+            // 构造器应用：恰好一个实参（检查器保证），值就是载荷。
+            ExprKind::Call { callee, args }
+                if matches!(callee.kind, ExprKind::Var(Var::Ctor(_))) =>
+            {
+                let ExprKind::Var(Var::Ctor(ctor)) = callee.kind else {
+                    unreachable!()
+                };
+                match &args[..] {
+                    [arg] => {
+                        self.expr(arg);
+                        let name = self.ctor_name(ctor);
+                        self.emit(
+                            Instr::MakeVariant {
+                                ctor: ctor.0,
+                                name,
+                                payload: true,
+                            },
+                            e.span,
+                        );
+                    }
+                    _ => self.internal(e.span, "构造器应用的实参数与检查器不一致"),
+                }
+            }
+            ExprKind::Call { callee, args }
+                if matches!(callee.kind, ExprKind::Var(Var::Builtin(_))) =>
+            {
+                let ExprKind::Var(Var::Builtin(builtin)) = callee.kind else {
+                    unreachable!()
+                };
+                match builtin {
+                    // abort 不返回，不压值；assert 压 `()`。
+                    Builtin::Abort => {
+                        self.expr(&args[0]);
+                        self.emit(Instr::Abort, e.span);
+                    }
+                    Builtin::Assert => {
+                        self.expr(&args[0]);
+                        self.emit(Instr::Assert, e.span);
+                        self.const_(Value::Unit, e.span);
+                    }
+                    _ => {
+                        for arg in args {
+                            self.expr(arg);
+                        }
+                        self.emit(
+                            Instr::Builtin {
+                                op: builtin,
+                                argc: args.len() as u32,
+                            },
+                            e.span,
+                        );
+                    }
+                }
+            }
+            ExprKind::Index { obj, index } => {
+                self.expr(obj);
+                self.expr(index);
+                self.emit(Instr::Index, e.span);
+            }
+            ExprKind::Slice {
+                obj,
+                start,
+                end,
+                inclusive,
+            } => {
+                self.expr(obj);
+                for bound in [start, end] {
+                    match bound {
+                        Some(b) => self.expr(b),
+                        None => self.const_(Value::Unit, e.span),
+                    }
+                }
+                self.emit(
+                    Instr::Slice {
+                        inclusive: *inclusive,
+                    },
+                    e.span,
+                );
+            }
+            ExprKind::Case(_) => self.case_expr(e, false),
             ExprKind::Lit(Lit::Bool(b)) => self.const_(Value::Bool(*b), e.span),
             ExprKind::Lit(Lit::Unit) => self.const_(Value::Unit, e.span),
             ExprKind::Lit(Lit::Str(parts)) => {
@@ -445,6 +574,132 @@ impl<'a> FuncBuilder<'a> {
         }
     }
 
+    /// 构造器名字在常量池里的下标（运行时值只存编号与名字）。
+    fn ctor_name(&mut self, ctor: CtorId) -> u32 {
+        let name = self.resolution.ctors[ctor.0 as usize].name.as_str();
+        self.const_index(Value::Str(Rc::from(name)))
+    }
+
+    /// `case`：被匹配值求值一次存进临时槽；每个分支先做模式测试与守卫，不中就跳到下一
+    /// 分支，中了执行分支体后跳到结尾。分支体在尾位置时按尾位置编译。
+    fn case_expr(&mut self, e: &Expr, tail: bool) {
+        let ExprKind::Case(case) = &e.kind else {
+            return;
+        };
+        let mut scrutinee_slot = None;
+        if let Some(scrutinee) = &case.scrutinee {
+            self.expr(scrutinee);
+            let slot = self.temp_slot();
+            self.emit(Instr::StoreLocal(slot), scrutinee.span);
+            scrutinee_slot = Some(slot);
+        }
+        let mut to_end = Vec::new();
+        for branch in &case.branches {
+            let mut fails = Vec::new();
+            if let Some(slot) = scrutinee_slot {
+                self.pattern_test(&branch.pattern, slot, &mut fails);
+            }
+            if let Some(guard) = &branch.guard {
+                self.expr(guard);
+                fails.push(self.emit_jump(Instr::JumpIfFalse(0), guard.span));
+            }
+            self.block(&branch.body, tail);
+            let after = self.emit_jump(Instr::Jump(0), branch.body.span);
+            for f in fails {
+                self.patch(f);
+            }
+            to_end.push(after);
+        }
+        // 穷尽性由检查器保证，这里到不了；留一个值让栈保持一致。
+        self.const_(Value::Unit, e.span);
+        for j in to_end {
+            self.patch(j);
+        }
+    }
+
+    /// 模式测试：匹配则把绑定写进各自槽位继续，不匹配跳到 `fails` 收集的跳转（调用方回填）。
+    fn pattern_test(&mut self, pat: &Pattern, slot: u32, fails: &mut Vec<usize>) {
+        match &pat.kind {
+            PatternKind::Wild | PatternKind::Error => {}
+            PatternKind::Binding { local, .. } => match local {
+                Some(id) => {
+                    let target = self.slot(*id);
+                    self.emit(Instr::LoadLocal(slot), pat.span);
+                    self.emit(Instr::StoreLocal(target), pat.span);
+                }
+                None => self.internal(pat.span, "模式绑定没有经过名称解析"),
+            },
+            PatternKind::Lit(lit) => {
+                self.emit(Instr::LoadLocal(slot), pat.span);
+                self.lit_const(lit, pat.span);
+                self.emit(Instr::Eq, pat.span);
+                fails.push(self.emit_jump(Instr::JumpIfFalse(0), pat.span));
+            }
+            PatternKind::Tuple(elems) => {
+                for (i, elem) in elems.iter().enumerate() {
+                    let part = self.temp_slot();
+                    self.emit(Instr::LoadLocal(slot), elem.span);
+                    self.emit(Instr::TupleAt(i as u32), elem.span);
+                    self.emit(Instr::StoreLocal(part), elem.span);
+                    self.pattern_test(elem, part, fails);
+                }
+            }
+            PatternKind::Ctor(c) => {
+                let Some(ctor) = c.ctor else {
+                    self.internal(pat.span, "未定义的构造器不应进入代码生成");
+                    return;
+                };
+                self.emit(Instr::LoadLocal(slot), pat.span);
+                self.emit(Instr::TestCtor(ctor.0), pat.span);
+                fails.push(self.emit_jump(Instr::JumpIfFalse(0), pat.span));
+                if let Some(arg) = c.args.first() {
+                    let payload = self.temp_slot();
+                    self.emit(Instr::LoadLocal(slot), pat.span);
+                    self.emit(Instr::GetPayload, pat.span);
+                    self.emit(Instr::StoreLocal(payload), pat.span);
+                    self.pattern_test(arg, payload, fails);
+                }
+                if !c.fields.is_empty() {
+                    let payload = self.temp_slot();
+                    self.emit(Instr::LoadLocal(slot), pat.span);
+                    self.emit(Instr::GetPayload, pat.span);
+                    self.emit(Instr::StoreLocal(payload), pat.span);
+                    for field in c.fields.iter().filter(|f| f.name.is_some()) {
+                        let name = field.name.as_ref().map(|n| n.name.as_str()).unwrap_or("");
+                        let idx = self.const_index(Value::Str(Rc::from(name)));
+                        let part = self.temp_slot();
+                        self.emit(Instr::LoadLocal(payload), field.pattern.span);
+                        self.emit(Instr::GetField(idx), field.pattern.span);
+                        self.emit(Instr::StoreLocal(part), field.pattern.span);
+                        self.pattern_test(&field.pattern, part, fails);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 字面量常量（模式里的字面量不能插值，parser 已拒绝）。
+    fn lit_const(&mut self, lit: &Lit, span: Span) {
+        match lit {
+            Lit::Int(text) => match text.parse::<BigInt>() {
+                Ok(n) => self.const_(Value::Int(n), span),
+                Err(_) => self.internal(span, format!("非法整数字面量 `{text}`")),
+            },
+            Lit::Bool(b) => self.const_(Value::Bool(*b), span),
+            Lit::Char(c) => self.const_(Value::Char(*c), span),
+            Lit::Unit => self.const_(Value::Unit, span),
+            Lit::Str(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    if let StrPart::Text(s) = part {
+                        text.push_str(s);
+                    }
+                }
+                self.const_(Value::Str(Rc::from(text.as_str())), span);
+            }
+        }
+    }
+
     fn binary(&mut self, span: Span, op: BinaryOp, lhs: &Expr, rhs: &Expr) {
         let simple = match op {
             BinaryOp::Add => Instr::Add,
@@ -479,7 +734,10 @@ impl<'a> FuncBuilder<'a> {
                 return;
             }
             BinaryOp::Concat => Instr::Concat,
-            BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
+            // `/` `%`：除数为 0 时 VM 中止（E5002）。
+            BinaryOp::Div => Instr::Div,
+            BinaryOp::Rem => Instr::Rem,
+            BinaryOp::Pow => {
                 self.internal(span, format!("运算符 `{}` 不应进入代码生成", op.symbol()));
                 return;
             }
@@ -516,6 +774,7 @@ fn collect_used_block(block: &Block, out: &mut Vec<LocalId>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => collect_used_expr(&l.init, out),
+            BlockItem::EarlyReturn(e) => collect_used_expr(&e.init, out),
             BlockItem::Expr(e) => collect_used_expr(e, out),
         }
     }
@@ -552,6 +811,29 @@ fn collect_used_expr(expr: &Expr, out: &mut Vec<LocalId>) {
         }
         ExprKind::Block(inner) => collect_used_block(inner, out),
         ExprKind::Member { obj, .. } => collect_used_expr(obj, out),
+        ExprKind::Index { obj, index } => {
+            collect_used_expr(obj, out);
+            collect_used_expr(index, out);
+        }
+        ExprKind::Slice {
+            obj, start, end, ..
+        } => {
+            collect_used_expr(obj, out);
+            for bound in start.iter().chain(end.iter()) {
+                collect_used_expr(bound, out);
+            }
+        }
+        ExprKind::Case(case) => {
+            if let Some(scrutinee) = &case.scrutinee {
+                collect_used_expr(scrutinee, out);
+            }
+            for branch in &case.branches {
+                if let Some(guard) = &branch.guard {
+                    collect_used_expr(guard, out);
+                }
+                collect_used_block(&branch.body, out);
+            }
+        }
         ExprKind::Tuple(elems) | ExprKind::List(elems) => {
             for e in elems {
                 collect_used_expr(e, out);
@@ -562,7 +844,12 @@ fn collect_used_expr(expr: &Expr, out: &mut Vec<LocalId>) {
                 collect_used_expr(&f.value, out);
             }
         }
-        ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(Var::Top(_)) | ExprKind::Error => {}
+        ExprKind::Lit(_)
+        | ExprKind::Name(_)
+        | ExprKind::Var(Var::Top(_))
+        | ExprKind::Var(Var::Ctor(_))
+        | ExprKind::Var(Var::Builtin(_))
+        | ExprKind::Error => {}
     }
 }
 
@@ -576,8 +863,42 @@ fn collect_declared_block(block: &Block, out: &mut HashSet<LocalId>) {
                 }
                 collect_declared_expr(&l.init, out);
             }
+            BlockItem::EarlyReturn(e) => {
+                if let Some(local) = e.local {
+                    out.insert(local);
+                }
+                collect_declared_expr(&e.init, out);
+            }
             BlockItem::Expr(e) => collect_declared_expr(e, out),
         }
+    }
+}
+
+/// 模式里引入的全部绑定。
+fn pattern_locals(pattern: &Pattern, out: &mut HashSet<LocalId>) {
+    match &pattern.kind {
+        PatternKind::Binding {
+            local: Some(id), ..
+        } => {
+            out.insert(*id);
+        }
+        PatternKind::Ctor(c) => {
+            for arg in &c.args {
+                pattern_locals(arg, out);
+            }
+            for field in &c.fields {
+                pattern_locals(&field.pattern, out);
+            }
+        }
+        PatternKind::Tuple(elems) => {
+            for e in elems {
+                pattern_locals(e, out);
+            }
+        }
+        PatternKind::Wild
+        | PatternKind::Lit(_)
+        | PatternKind::Error
+        | PatternKind::Binding { .. } => {}
     }
 }
 
@@ -589,6 +910,30 @@ fn collect_declared_expr(expr: &Expr, out: &mut HashSet<LocalId>) {
             collect_declared_block(then, out);
             if let Some(block) = else_ {
                 collect_declared_block(block, out);
+            }
+        }
+        ExprKind::Index { obj, index } => {
+            collect_declared_expr(obj, out);
+            collect_declared_expr(index, out);
+        }
+        ExprKind::Slice {
+            obj, start, end, ..
+        } => {
+            collect_declared_expr(obj, out);
+            for bound in start.iter().chain(end.iter()) {
+                collect_declared_expr(bound, out);
+            }
+        }
+        ExprKind::Case(case) => {
+            if let Some(scrutinee) = &case.scrutinee {
+                collect_declared_expr(scrutinee, out);
+            }
+            for branch in &case.branches {
+                pattern_locals(&branch.pattern, out);
+                if let Some(guard) = &branch.guard {
+                    collect_declared_expr(guard, out);
+                }
+                collect_declared_block(&branch.body, out);
             }
         }
         ExprKind::Lit(Lit::Str(parts)) => {

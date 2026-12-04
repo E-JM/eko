@@ -33,19 +33,28 @@ pub mod codes {
     pub const BRANCH_MISMATCH: &str = "E3005";
     pub const LAMBDA_NO_TYPE: &str = "E3006";
     pub const NO_INFER: &str = "E3007";
+    pub const NON_EXHAUSTIVE: &str = "E3008";
+    pub const UNREACHABLE: &str = "E3009";
+    /// 声明的箭头装不下函数体的效应（如 `->` 的函数体可能中止）。
+    pub const EFFECT_MISMATCH: &str = "E3010";
     // 支持范围
     pub const UNSUPPORTED: &str = "E4001";
     // 运行时 / 内部
     pub const RUNTIME: &str = "E5001";
+    /// VM panic：`/ 0`、越界索引、`assert` 失败、`abort`。中止不是 `Err`，也不是内部错误。
+    pub const PANIC: &str = "E5002";
     pub const INTERNAL: &str = "I0001";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     Error,
-    /// MVP 还没有会产生警告的规则（效应过宽的警告在 M7）；级别与管道现在就分开。
+    /// 还没有会产生警告的规则（效应过宽的警告在 M7）；级别与管道现在就分开。
     #[allow(dead_code)]
     Warning,
+    /// VM 中止（M4）：`~>` 通道真的停了。是用户可见的运行时失败，退出码 1，
+    /// 渲染成 `panic[…]`，与 Rust panic（编译器 bug）区分。
+    Panic,
     /// 编译器内部不变量失败，不伪装成用户错误；退出码 101。
     Internal,
 }
@@ -93,6 +102,18 @@ impl Diagnostic {
         }
     }
 
+    /// VM 中止（`E5002`）：位置来自出错的指令。
+    pub fn panic(code: &'static str, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            level: Level::Panic,
+            code,
+            message: message.into(),
+            span: Some(span),
+            labels: Vec::new(),
+            help: None,
+        }
+    }
+
     pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Diagnostic {
         self.labels.push(Label {
             span,
@@ -120,6 +141,7 @@ pub fn render(diag: &Diagnostic, source: Option<&SourceFile>) -> String {
     let level = match diag.level {
         Level::Error => "error",
         Level::Warning => "warning",
+        Level::Panic => "panic",
         Level::Internal => "internal error",
     };
     let mut out = format!("{level}[{}]: {}\n", diag.code, diag.message);
@@ -271,5 +293,13 @@ mod tests {
         assert!(!warn.is_error());
         assert!(diag.is_error());
         assert!(Diagnostic::internal(codes::INTERNAL, None, "ice").is_error());
+        // VM 中止是独立的用户诊断：panic 前缀、PANIC 码、有位置、算错误
+        let p = Diagnostic::panic(codes::PANIC, Span::new(14, 18), "中止：除数为 0");
+        let text = render(&p, Some(&src("f: () ~> Int = 1 / 0\n")));
+        assert!(
+            text.contains("panic[E5002]: 中止：除数为 0\n  --> demo.eko:1:15\n"),
+            "{text}"
+        );
+        assert!(p.is_error() && p.level != Level::Internal);
     }
 }
