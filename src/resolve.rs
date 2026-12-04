@@ -117,6 +117,7 @@ impl Resolution {
     }
 
     /// 把局部名放进最内层作用域；同一函数里已有同名则报重复定义。
+    /// 没有作用域是编译器 bug：报内部错误，绝不静默丢弃（否则名字会“未定义”）。
     fn bind(&mut self, scopes: &mut Scopes, name: &Ident, id: LocalId) {
         if let Some(prev) = lookup_local(scopes, &name.name) {
             let prev_span = self.locals[prev.0].span;
@@ -128,12 +129,23 @@ impl Resolution {
             .with_label(prev_span, "已在这里定义");
             self.diagnostics.push(diag);
         }
-        if let Some(scope) = scopes.last_mut() {
-            scope.insert(name.name.clone(), id);
+        match scopes.last_mut() {
+            Some(scope) => {
+                scope.insert(name.name.clone(), id);
+            }
+            None => self.diagnostics.push(Diagnostic::internal(
+                codes::INTERNAL,
+                Some(name.span),
+                format!("绑定 `{}` 时没有作用域", name.name),
+            )),
         }
     }
 
+    /// 块总是有自己的作用域：顶层值绑定的缩进块（`x: Int =` 换行缩进）也一样。
     fn resolve_block(&mut self, block: &mut Block, scopes: &mut Scopes, ctx: &Ctx) {
+        if scopes.is_empty() {
+            scopes.push(HashMap::new());
+        }
         for item in &mut block.items {
             match item {
                 BlockItem::Let(l) => {
@@ -341,6 +353,21 @@ mod tests {
             ]
         );
         assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn top_level_binding_block_has_a_local_scope() {
+        let (program, r) = resolved("x: Int =\n    y: Int = 1\n    y + 1\nmain: () -> Int = x\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Binding(binding) = &program.decls[0].kind else {
+            panic!()
+        };
+        let [BlockItem::Let(y), BlockItem::Expr(result)] = &binding.init.items[..] else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(result, &mut found);
+        assert_eq!(found, vec![Var::Local(y.local.unwrap())]);
     }
 
     #[test]

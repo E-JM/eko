@@ -12,6 +12,12 @@ use crate::token::{RawStrPart, Token, TokenKind};
 /// 前缀 `-` 的绑定力：比 `*` 紧、比 `^` 松，所以 `-2 ^ 2` 读作 `-(2 ^ 2)`。
 const PREFIX_BP: u8 = 11;
 
+/// 表达式 / 类型的最大嵌套深度（AST 深度与 parser 递归层数都受它限制）。
+/// 这是 MVP 编译器限制：resolver / checker / lowerer 和 `Box<Expr>` 的 Drop 都是递归的，
+/// 不设限会在长左结合链或深嵌套上撑爆 Rust 栈（abort，`catch_unwind` 接不住）。
+/// 通过了 parser 的 AST 深度一定不超过它，后续阶段只接收这样的 AST。见 spec/mvp.md。
+pub const MAX_NESTING_DEPTH: usize = 200;
+
 pub fn parse(tokens: Vec<Token>) -> (Program, Vec<Diagnostic>) {
     let mut parser = Parser::new(tokens);
     let program = parser.parse_program();
@@ -40,10 +46,63 @@ fn infix(kind: &TokenKind) -> Option<(BinaryOp, u8, u8)> {
     })
 }
 
+/// 表达式树的深度（字面量 / 名字为 1），用显式栈迭代计算：它要量的树可能很深，
+/// 自己不能再递归。
+fn expr_depth(expr: &Expr) -> u32 {
+    let mut max = 0;
+    let mut stack = vec![(expr, 1u32)];
+    while let Some((e, d)) = stack.pop() {
+        max = max.max(d);
+        match &e.kind {
+            ExprKind::Unary { operand, .. } => stack.push((operand, d + 1)),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                stack.push((lhs, d + 1));
+                stack.push((rhs, d + 1));
+            }
+            ExprKind::Call { callee, args } => {
+                stack.push((callee, d + 1));
+                stack.extend(args.iter().map(|a| (a, d + 1)));
+            }
+            ExprKind::If { cond, then, else_ } => {
+                stack.push((cond, d + 1));
+                stack.extend(block_exprs(then).map(|e| (e, d + 1)));
+                if let Some(b) = else_ {
+                    stack.extend(block_exprs(b).map(|e| (e, d + 1)));
+                }
+            }
+            ExprKind::Block(b) => stack.extend(block_exprs(b).map(|e| (e, d + 1))),
+            ExprKind::Member { obj, .. } => stack.push((obj, d + 1)),
+            ExprKind::Lit(Lit::Str(parts)) => {
+                stack.extend(parts.iter().filter_map(|p| match p {
+                    StrPart::Interp(inner) => Some((inner.as_ref(), d + 1)),
+                    StrPart::Text(_) => None,
+                }));
+            }
+            ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Var(_) | ExprKind::Error => {}
+        }
+    }
+    max
+}
+
+fn block_exprs(block: &Block) -> impl Iterator<Item = &Expr> {
+    block.items.iter().map(|item| match item {
+        BlockItem::Let(l) => &l.init,
+        BlockItem::Expr(e) => e,
+    })
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
+    /// 当前递归层数（`parse_expr` / `parse_type` / `parse_rhs` 各算一层）。
+    depth: usize,
+    /// 当前子 parser 的深度预算。字符串插值使用父预算的一半，避免嵌套子 parser 重置预算。
+    nesting_limit: usize,
+    /// 嵌套过深只报一次，避免几万个重复诊断。
+    depth_reported: bool,
+    /// 正在解析 if 条件：这里的 `(…):` 是括号表达式 + if 的冒号，不是 lambda 参数表。
+    in_if_cond: bool,
 }
 
 fn error_decl(name: Ident, span: Span) -> Decl {
@@ -67,6 +126,10 @@ impl Parser {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
+            depth: 0,
+            nesting_limit: MAX_NESTING_DEPTH,
+            depth_reported: false,
+            in_if_cond: false,
         }
     }
 
@@ -168,6 +231,13 @@ impl Parser {
             TokenKind::Ident(s) => s.clone(),
             other => other.describe(),
         }
+    }
+
+    /// 插值使用几何递减的深度预算：即使多层插值各含表达式，合计 AST 深度仍有上界。
+    fn for_interpolation(tokens: Vec<Token>, parent_limit: usize) -> Parser {
+        let mut parser = Parser::new(tokens);
+        parser.nesting_limit = (parent_limit / 2).max(1);
+        parser
     }
 
     // ---- 错误恢复：都保证至少消费一个 token（除非已在行尾 / 块尾 / EOF）----
@@ -581,6 +651,26 @@ impl Parser {
 
     /// 绑定右边：同一行表达式（后面必须是行尾），或下一行缩进块（解析成 `ExprKind::Block`）。
     fn parse_rhs(&mut self) -> Expr {
+        let span = self.peek_span();
+        if self.depth >= self.nesting_limit {
+            self.nesting_error(span);
+            if self.at(&TokenKind::Newline) {
+                self.bump();
+                if self.at(&TokenKind::Indent) {
+                    self.skip_block();
+                }
+            } else {
+                self.skip_to_line_end();
+            }
+            return self.error_expr(span);
+        }
+        self.depth += 1;
+        let expr = self.parse_rhs_inner();
+        self.depth -= 1;
+        expr
+    }
+
+    fn parse_rhs_inner(&mut self) -> Expr {
         if self.at(&TokenKind::Newline) {
             self.bump();
             let block = self.parse_indented_block("绑定右边");
@@ -597,21 +687,61 @@ impl Parser {
 
     // ---- 表达式（Pratt）----
 
+    /// 每次递归进来都记一层；超过上限就报 `E1009` 并返回 Error 节点（不消费 token，
+    /// 调用方的恢复逻辑会跳过剩余输入），所以 parser 自身的递归永远不超过上限。
     fn parse_expr(&mut self, min_bp: u8) -> Expr {
+        let span = self.peek_span();
+        if self.depth >= self.nesting_limit {
+            self.nesting_error(span);
+            return self.error_expr(span);
+        }
+        self.depth += 1;
+        let expr = self.parse_expr_pratt(min_bp);
+        self.depth -= 1;
+        expr
+    }
+
+    fn nesting_error(&mut self, span: Span) {
+        if !self.depth_reported {
+            self.depth_reported = true;
+            self.error(
+                codes::NESTING,
+                span,
+                format!(
+                    "嵌套过深：超过 {} 层（MVP 编译器限制，请拆成多个绑定）",
+                    self.nesting_limit
+                ),
+            );
+        }
+    }
+
+    /// Pratt 循环本身不递归，但 `1 + 1 + …` 会把 AST 建成左深链；所以每个新节点都
+    /// 跟踪深度（`lhs_depth` 迭代维护，子节点深度用显式栈的 `expr_depth` 量），
+    /// 超过上限就把子树换成 Error 节点，树始终是浅的。
+    fn parse_expr_pratt(&mut self, min_bp: u8) -> Expr {
         let mut lhs = self.parse_prefix();
+        let mut lhs_depth = expr_depth(&lhs);
+        if lhs_depth as usize > self.nesting_limit {
+            self.nesting_error(lhs.span);
+            lhs = self.error_expr(lhs.span);
+            lhs_depth = 1;
+        }
         loop {
-            match self.peek() {
+            let (next, depth) = match self.peek() {
                 TokenKind::LParen => {
                     self.bump();
+                    // 函数实参是独立表达式：`if f((x): x): ...` 里的 lambda 不能被
+                    // 外层 if 条件的括号豁免吞掉。
+                    let saved = self.in_if_cond;
+                    self.in_if_cond = false;
                     let (args, end) = self.parse_args();
+                    self.in_if_cond = saved;
                     let span = lhs.span.to(end);
-                    lhs = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(lhs),
-                            args,
-                        },
-                        span,
-                    };
+                    let child = args.iter().map(expr_depth).max().unwrap_or(0);
+                    self.node(lhs, lhs_depth, child, span, move |callee| ExprKind::Call {
+                        callee,
+                        args,
+                    })
                 }
                 TokenKind::Dot => {
                     self.bump();
@@ -641,13 +771,10 @@ impl Parser {
                         }
                     };
                     let span = lhs.span.to(name.span);
-                    lhs = Expr {
-                        kind: ExprKind::Member {
-                            obj: Box::new(lhs),
-                            name,
-                        },
-                        span,
-                    };
+                    self.node(lhs, lhs_depth, 0, span, move |obj| ExprKind::Member {
+                        obj,
+                        name,
+                    })
                 }
                 _ => {
                     let Some((op, left_bp, right_bp)) = infix(self.peek()) else {
@@ -659,18 +786,44 @@ impl Parser {
                     self.bump();
                     let rhs = self.parse_expr(right_bp);
                     let span = lhs.span.to(rhs.span);
-                    lhs = Expr {
-                        kind: ExprKind::Binary {
+                    let rhs_depth = expr_depth(&rhs);
+                    self.node(lhs, lhs_depth, rhs_depth, span, move |lhs| {
+                        ExprKind::Binary {
                             op,
-                            lhs: Box::new(lhs),
+                            lhs,
                             rhs: Box::new(rhs),
-                        },
-                        span,
-                    };
+                        }
+                    })
                 }
-            }
+            };
+            lhs = next;
+            lhs_depth = depth;
         }
         lhs
+    }
+
+    /// 用 `lhs` 组装一个后缀 / 中缀节点，返回 (节点, 新深度)；超过上限就报 `E1009`
+    /// 并丢弃 `lhs`（它最多 `MAX_NESTING_DEPTH` 深，Drop 安全），返回 (Error, 1)。
+    fn node(
+        &mut self,
+        lhs: Expr,
+        lhs_depth: u32,
+        child_depth: u32,
+        span: Span,
+        build: impl FnOnce(Box<Expr>) -> ExprKind,
+    ) -> (Expr, u32) {
+        let depth = 1 + lhs_depth.max(child_depth);
+        if depth as usize > self.nesting_limit {
+            self.nesting_error(span);
+            return (self.error_expr(span), 1);
+        }
+        (
+            Expr {
+                kind: build(Box::new(lhs)),
+                span,
+            },
+            depth,
+        )
     }
 
     /// 已消费 `(`；返回实参与右括号的 Span。
@@ -799,13 +952,14 @@ impl Parser {
     }
 
     /// 已消费 `(`：`()` 单元、括号表达式、lambda `(x): body`、元组。
+    /// 在 if 条件里 `(…)` 后面的 `:` 属于 if，不看 lambda。
     fn parse_paren(&mut self) -> Expr {
         let open = self.bump();
         if self.at(&TokenKind::RParen) {
             let r = self.bump();
             return self.lit(Lit::Unit, open.span.to(r.span));
         }
-        if self.lambda_ahead() {
+        if !self.in_if_cond && self.lambda_ahead() {
             self.unsupported(open.span, "lambda（函数字面量）");
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             if self.at(&TokenKind::Colon) {
@@ -824,6 +978,11 @@ impl Parser {
             self.unsupported(open.span, "元组");
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             return self.error_expr(open.span);
+        }
+        if matches!(inner.kind, ExprKind::Error) && !self.at(&TokenKind::RParen) {
+            // 里面已经报过错（例如嵌套过深），这里只负责跳到配对的 `)`，不再级联。
+            self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            return inner;
         }
         if self.expect(&TokenKind::RParen, " `)`").is_none() {
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
@@ -863,7 +1022,7 @@ impl Parser {
             match part {
                 RawStrPart::Text(s) => out.push(StrPart::Text(s)),
                 RawStrPart::Interp(tokens) => {
-                    let mut sub = Parser::new(tokens);
+                    let mut sub = Parser::for_interpolation(tokens, self.nesting_limit);
                     let expr = sub.parse_expr(0);
                     if !sub.at(&TokenKind::Eof) {
                         let span = sub.peek_span();
@@ -880,7 +1039,11 @@ impl Parser {
 
     fn parse_if(&mut self) -> Expr {
         let if_tok = self.bump();
+        // 条件里 `(x):` 的冒号是 if 自己的，不是 lambda 参数表的。
+        let saved = self.in_if_cond;
+        self.in_if_cond = true;
         let cond = self.parse_expr(0);
+        self.in_if_cond = saved;
         if self
             .expect(&TokenKind::Colon, " if 条件后面的 `:`")
             .is_none()
@@ -890,14 +1053,23 @@ impl Parser {
         let then = self.parse_branch("if 分支");
         let mut end = then.span;
         let else_ = if self.at(&TokenKind::Else) {
-            self.bump();
-            if self.expect(&TokenKind::Colon, " else 后面的 `:`").is_some() {
-                let block = self.parse_branch("else 分支");
+            self.parse_else().inspect(|block| {
                 end = block.span;
-                Some(block)
-            } else {
-                None
-            }
+            })
+        } else if self.at(&TokenKind::Newline) && matches!(self.peek_at(1), TokenKind::Else) {
+            // 单行 then 到行尾结束，下一行的 `else:` 不属于它。按现有文件的习惯，
+            // `else:` 要么紧跟单行 then，要么与块形式的 `if` 对齐；给出针对性提示并
+            // 仍然把分支吃掉，避免再报一串“期望表达式”。
+            let span = self.peek_span_at(1);
+            self.error(
+                codes::SYNTAX,
+                span,
+                "单行 then 的 `else:` 不能另起一行：写 `if 条件: a else: b`，或把 then 换行缩进成块、`else:` 与 `if` 对齐",
+            );
+            self.bump(); // Newline
+            self.parse_else().inspect(|block| {
+                end = block.span;
+            })
         } else {
             None
         };
@@ -909,6 +1081,13 @@ impl Parser {
             },
             span: if_tok.span.to(end),
         }
+    }
+
+    /// 已在 `else` 上：消费 `else` `:` 与分支。
+    fn parse_else(&mut self) -> Option<Block> {
+        self.bump();
+        self.expect(&TokenKind::Colon, " else 后面的 `:`")?;
+        Some(self.parse_branch("else 分支"))
     }
 
     /// `:` 之后：同一行表达式，或换行后的缩进块。
@@ -927,7 +1106,20 @@ impl Parser {
 
     // ---- 类型 ----
 
+    /// 与 `parse_expr` 一样记递归层数：`(((((Int)))))` 不能把 parser 栈打穿。
     fn parse_type(&mut self) -> Type {
+        if self.depth >= self.nesting_limit {
+            let span = self.peek_span();
+            self.nesting_error(span);
+            return self.error_type(span);
+        }
+        self.depth += 1;
+        let ty = self.parse_type_inner();
+        self.depth -= 1;
+        ty
+    }
+
+    fn parse_type_inner(&mut self) -> Type {
         let head = self.parse_type_atom();
         if let TypeKind::Name(name) = head.kind {
             let head_span = head.span;
@@ -1365,6 +1557,40 @@ mod tests {
         assert!(matches!(&parts[1], StrPart::Interp(inner) if shape(inner) == "Add(x, Int(1))"));
         assert_eq!(parts[2], StrPart::Text(" b".to_string()));
         assert_eq!(e.span, Span::new(18, 31));
+    }
+
+    #[test]
+    fn if_parenthesized_condition_is_not_lambda() {
+        assert_eq!(
+            shape(&body_expr("if (True): 1 else: 2")),
+            "If(Bool(true), [Int(1)], [Int(2)])"
+        );
+        assert_eq!(
+            shape(&body_expr("if a < 2 || (a > 5): 1 else: 2")),
+            "If(Or(Lt(a, Int(2)), Gt(a, Int(5))), [Int(1)], [Int(2)])"
+        );
+        let program =
+            parse_ok("f: (n: Int) -> Int =\n    if (n < 2):\n        1\n    else:\n        2\n");
+        assert_eq!(
+            block_shape(func_body(&program)),
+            "[If(Lt(n, Int(2)), [Int(1)], [Int(2)])]"
+        );
+
+        // 条件里的函数实参仍是独立表达式，真正的 lambda 不会被条件上下文吞掉。
+        let d = parse_diags("f: () -> Int = if f((x): x): 1 else: 2\n");
+        assert!(
+            d.iter()
+                .any(|d| d.code == codes::UNSUPPORTED && d.message.contains("lambda")),
+            "{d:#?}"
+        );
+    }
+
+    #[test]
+    fn else_on_the_next_line_has_one_targeted_diagnostic() {
+        let d = parse_diags("f: () -> Int =\n    if True: 1\n    else: 2\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("单行 then"), "{d:#?}");
     }
 
     #[test]

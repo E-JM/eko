@@ -357,6 +357,10 @@ impl Checker<'_> {
                 for (arg, param_ty) in args.iter().zip(params) {
                     self.check(arg, param_ty);
                 }
+                // 多出来的实参没有参数类型可对，但里面的错误（未定义、类型不符）仍要报。
+                for extra in args.iter().skip(params.len()) {
+                    self.infer(extra);
+                }
                 return ret.as_ref().clone();
             }
         }
@@ -499,6 +503,16 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
 
         let d = full_check("double: (x: Int) -> Int = x * 2\nmain: () -> Int = double(1, 2)\n");
         assert_eq!(d[0].span, Some(Span::new(57, 61)));
+    }
+
+    #[test]
+    fn extra_arguments_are_still_checked_for_independent_errors() {
+        let diags = full_check("f: (x: Int) -> Int = x\nmain: () -> Int = f(1, True + 1)\n");
+        assert_eq!(
+            diags.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![codes::ARITY, codes::TYPE_MISMATCH],
+            "{diags:#?}"
+        );
     }
 
     #[test]

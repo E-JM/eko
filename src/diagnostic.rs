@@ -20,6 +20,7 @@ pub mod codes {
     // 语法
     pub const SYNTAX: &str = "E1007";
     pub const BLOCK_END: &str = "E1008";
+    pub const NESTING: &str = "E1009";
     // 名称解析
     pub const DUPLICATE_DEF: &str = "E2001";
     pub const UNDEFINED_NAME: &str = "E2002";
@@ -136,25 +137,56 @@ pub fn render(diag: &Diagnostic, source: Option<&SourceFile>) -> String {
     out
 }
 
+/// Span 夹到所在行之后的位置：任何 Span 都不能让渲染 panic。
+struct Placed {
+    line: usize,
+    col: usize,
+    start: usize,
+    end: usize,
+    /// 行末（不含换行）的字节偏移；Span 超过它说明跨行或指向换行符本身。
+    line_end: usize,
+}
+
+/// 指向换行符的位置（CRLF 里 `\n` 在 `\r` 之后）显示成行尾之后的一格，
+/// 而不是负长度切片；超出文本的位置夹回文本末尾。
+fn place(src: &SourceFile, span: Span) -> Placed {
+    let text_len = src.text.len();
+    let span_start = span.start.min(span.end).min(text_len);
+    let span_end = span.end.max(span.start).min(text_len);
+    let (line, _) = src.line_col(span_start);
+    let (line_start, line_end) = src.line_range(line);
+    let start = span_start.clamp(line_start, line_end);
+    let end = span_end.clamp(start, line_end);
+    let col = src.text[line_start..start].chars().count() + 1;
+    Placed {
+        line,
+        col,
+        start,
+        end,
+        line_end,
+    }
+}
+
 fn location(src: &SourceFile, span: Span) -> String {
-    let (line, col) = src.line_col(span.start.min(span.end));
-    format!("{}:{}:{}", src.path.display(), line, col)
+    let p = place(src, span);
+    format!("{}:{}:{}", src.path.display(), p.line, p.col)
 }
 
 fn snippet(src: &SourceFile, span: Span, note: &str) -> String {
-    let start = span.start.min(span.end);
-    let (line, col) = src.line_col(start);
-    let text = src.line_text(line);
-    let (_, line_end) = src.line_range(line);
-    let end = span.end.max(start).min(line_end);
-    let width = src.text[start..end].chars().count().max(1);
-    let line_no = line.to_string();
+    let p = place(src, span);
+    let text = src.line_text(p.line);
+    let width = src.text[p.start..p.end].chars().count().max(1);
+    let line_no = p.line.to_string();
     let gutter = " ".repeat(line_no.len() + 2);
     let carets = format!(
         "{}{}{}",
-        " ".repeat(col - 1),
+        " ".repeat(p.col - 1),
         "^".repeat(width),
-        if span.end > line_end { "..." } else { "" }
+        if p.line_end < span.end.max(span.start).min(src.text.len()) {
+            "..."
+        } else {
+            ""
+        }
     );
     format!(" {line_no} | {text}\n{gutter}| {carets}{note}\n{gutter}|\n")
 }
@@ -203,6 +235,26 @@ mod tests {
         // 第 1 行 16 个字符全部标出，跨行部分用省略号
         let expected = format!("   | {}...\n", "^".repeat(16));
         assert!(text.contains(&expected), "{text}");
+    }
+
+    #[test]
+    fn render_crlf_newline_span_does_not_slice_backwards() {
+        let source = src("f: () -> Int = 1 +\r\nnext: Int = 2\r\n");
+        let newline = source.text.find('\n').unwrap();
+        let text = render(
+            &Diagnostic::error(codes::SYNTAX, Span::at(newline), "行尾错误"),
+            Some(&source),
+        );
+        // 行内容有 18 个字符，指向 CRLF 的 `\n` 时标在行尾后的第 19 列。
+        assert!(text.contains("  --> demo.eko:1:19\n"), "{text}");
+        assert!(text.contains(" 1 | f: () -> Int = 1 +\n"), "{text}");
+
+        // 即使内部调用者给了越界 Span，诊断渲染也应夹回合法范围。
+        let text = render(
+            &Diagnostic::error(codes::SYNTAX, Span::at(usize::MAX), "越界位置"),
+            Some(&source),
+        );
+        assert!(text.contains("越界位置"), "{text}");
     }
 
     #[test]

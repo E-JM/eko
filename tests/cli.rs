@@ -149,6 +149,76 @@ fn runtime_stack_overflow_is_a_clean_error() {
 }
 
 #[test]
+fn parenthesized_conditions_and_top_level_block_bindings_work() {
+    let path = write_temp("if-paren", b"main: () -> Int = if (True): 1 else: 2\n");
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "1\n");
+
+    let path = write_temp(
+        "top-level-block",
+        b"x: Int =\n    y: Int = 1\n    y + 1\nmain: () -> Int = x\n",
+    );
+    let out = eko(&["run", path.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "2\n");
+}
+
+#[test]
+fn crlf_diagnostics_are_user_errors_not_internal_panics() {
+    let cases: &[&[u8]] = &[
+        b"f: () -> Int = 1 +\r\n",
+        b"f: () -> Int\r\n",
+        b"main: () -> Int = if True\r\n    1\r\n",
+    ];
+    for (index, content) in cases.iter().enumerate() {
+        let path = write_temp(&format!("crlf-{index}"), content);
+        let out = eko(&["check", path.as_str()]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("error[E1007]"), "{err}");
+        assert!(!err.contains("I0001") && !err.contains("panicked"), "{err}");
+    }
+}
+
+#[test]
+fn excessive_source_nesting_is_rejected_without_process_abort() {
+    let deep_unary = format!("main: () -> Int = {}1\n", "-".repeat(10_000));
+    let long_binary = format!("main: () -> Int = {}\n", vec!["1"; 10_000].join(" + "));
+    let mut deep_bindings = "main: () -> Int =\n".to_string();
+    for i in 0..3_000 {
+        deep_bindings.push_str(&"    ".repeat(i + 1));
+        deep_bindings.push_str(&format!("x{i}: Int =\n"));
+    }
+    deep_bindings.push_str(&"    ".repeat(3_001));
+    deep_bindings.push_str("1\n");
+
+    // 每层插值再带一个长表达式：子 parser 不能通过重置深度预算绕过限制。
+    let mut nested = "\"leaf\"".to_string();
+    for _ in 0..20 {
+        nested = format!("\"{{f({nested}, {})}}\"", vec!["1"; 150].join(" + "));
+    }
+    let deep_interpolation = format!("main: () -> String = {nested}\n");
+
+    for (name, source) in [
+        ("deep-unary", deep_unary),
+        ("long-binary", long_binary),
+        ("deep-bindings", deep_bindings),
+        ("deep-interpolation", deep_interpolation),
+    ] {
+        let path = write_temp(name, source.as_bytes());
+        let out = eko(&["check", path.as_str()]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("error[E1009]"), "{name}: missing E1009");
+        assert!(
+            !err.contains("stack overflow") && !err.contains("panicked") && !err.contains("I0001"),
+            "{name}: compiler crash"
+        );
+    }
+}
+
+#[test]
 fn debug_dumps() {
     let out = eko(&["dump-tokens", "examples/mvp.eko"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));

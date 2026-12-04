@@ -19,6 +19,11 @@ pub enum LoadError {
 
 impl SourceFile {
     pub fn new(path: PathBuf, text: String) -> SourceFile {
+        // 文件开头的 UTF-8 BOM 直接跳过：它不是源码的一部分，Span 从 BOM 之后算起。
+        let text = match text.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        };
         let mut line_starts = vec![0];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
@@ -111,6 +116,14 @@ mod tests {
         assert_eq!(s.line_text(3), "");
         assert_eq!(s.line_text(4), "c");
         assert_eq!(s.line_range(2), (3, 5));
+    }
+
+    #[test]
+    fn utf8_bom_is_not_part_of_the_source() {
+        let s = src("\u{feff}main: () -> Int = 42\n");
+        assert_eq!(s.text, "main: () -> Int = 42\n");
+        assert_eq!(s.line_col(0), (1, 1));
+        assert_eq!(s.line_text(1), "main: () -> Int = 42");
     }
 
     #[test]

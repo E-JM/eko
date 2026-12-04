@@ -140,23 +140,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// 只数空格；Tab 不算缩进，由 `lex_token` 在任何位置（含括号内）统一报 `E1005`。
     fn measure_indent(&mut self) -> usize {
         let mut width = 0;
-        loop {
-            match self.peek_byte(0) {
-                Some(b' ') => {
-                    width += 1;
-                    self.pos += 1;
-                }
-                Some(b'\t') => {
-                    let at = self.pos;
-                    self.diag(codes::BAD_INDENT, Span::at(at), "不要用 Tab 缩进，只用空格");
-                    width += 1;
-                    self.pos += 1;
-                }
-                _ => return width,
-            }
+        while self.peek_byte(0) == Some(b' ') {
+            width += 1;
+            self.pos += 1;
         }
+        width
     }
 
     fn skip_newline(&mut self) {
@@ -198,7 +189,11 @@ impl<'a> Lexer<'a> {
 
     fn lex_token(&mut self) -> Token {
         loop {
-            while matches!(self.peek_byte(0), Some(b' ') | Some(b'\r')) {
+            while matches!(self.peek_byte(0), Some(b' ') | Some(b'\r') | Some(b'\t')) {
+                if self.peek_byte(0) == Some(b'\t') {
+                    let at = self.pos;
+                    self.diag(codes::BAD_INDENT, Span::at(at), "不要用 Tab，只用空格");
+                }
                 self.pos += 1;
             }
             let start = self.pos;
@@ -467,13 +462,13 @@ impl<'a> Lexer<'a> {
         if self.peek_byte(0) == Some(b'.') && matches!(self.peek_byte(1), Some(b'0'..=b'9')) {
             self.pos += 1;
             self.skip_digits();
-            if matches!(self.peek_byte(0), Some(b'e') | Some(b'E')) {
-                self.pos += 1;
-                if matches!(self.peek_byte(0), Some(b'+') | Some(b'-')) {
-                    self.pos += 1;
-                }
-                self.skip_digits();
-            }
+            self.eat_exponent();
+            self.diag(
+                codes::UNSUPPORTED,
+                Span::new(start, self.pos),
+                "Float 字面量：尚未支持（MVP 只有任意精度 Int）",
+            );
+        } else if self.eat_exponent() {
             self.diag(
                 codes::UNSUPPORTED,
                 Span::new(start, self.pos),
@@ -496,6 +491,23 @@ impl<'a> Lexer<'a> {
         while matches!(self.peek_byte(0), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
+    }
+
+    /// `e3` / `E+3` / `e-3`：后面必须是数字（可带正负号）的指数才算，`1eq` 仍按非法整数报。
+    fn eat_exponent(&mut self) -> bool {
+        let is_exponent = matches!(self.peek_byte(0), Some(b'e') | Some(b'E'))
+            && (matches!(self.peek_byte(1), Some(b'0'..=b'9'))
+                || (matches!(self.peek_byte(1), Some(b'+') | Some(b'-'))
+                    && matches!(self.peek_byte(2), Some(b'0'..=b'9'))));
+        if !is_exponent {
+            return false;
+        }
+        self.pos += 1;
+        if matches!(self.peek_byte(0), Some(b'+') | Some(b'-')) {
+            self.pos += 1;
+        }
+        self.skip_digits();
+        true
     }
 
     fn lex_ident(&mut self, start: usize) -> Token {
@@ -577,14 +589,8 @@ impl<'a> Lexer<'a> {
     /// `pos` 在反斜杠之后，`backslash` 是反斜杠自己的位置（诊断从它开始）；返回解码出的字符。
     fn lex_escape(&mut self, backslash: usize) -> Option<char> {
         let simple = match self.peek_byte(0) {
-            None => {
-                self.diag(
-                    codes::UNTERMINATED_STRING,
-                    Span::new(backslash, self.pos),
-                    "转义后面没有字符",
-                );
-                return None;
-            }
+            // 反斜杠后面直接结束或换行：不单独报，外层字符串会报“没有收尾引号 / 不能跨行”。
+            None | Some(b'\n') | Some(b'\r') => return None,
             Some(b'n') => Some('\n'),
             Some(b't') => Some('\t'),
             Some(b'r') => Some('\r'),
@@ -637,11 +643,13 @@ impl<'a> Lexer<'a> {
         if closed {
             self.pos += 1;
         }
+        let valid_len = (1..=6).contains(&hex.len());
         match (
             closed,
+            valid_len,
             u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32),
         ) {
-            (true, Some(c)) => Some(c),
+            (true, true, Some(c)) => Some(c),
             _ => {
                 self.diag(
                     codes::INVALID_ESCAPE,
@@ -1135,6 +1143,15 @@ mod tests {
             ]
         );
 
+        let d = diags("\"\\u{00004e2d}\"");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].code, codes::INVALID_ESCAPE);
+
+        // 反斜杠后 EOF：外层“字符串没有收尾引号”已经覆盖，不重复报转义错误。
+        let d = diags("\"abc\\");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNTERMINATED_STRING);
+
         // 插值没闭合：只有一条“字符串没有收尾引号”
         let d = diags("\"{x +\"");
         assert_eq!(d.len(), 1);
@@ -1157,10 +1174,12 @@ mod tests {
             kinds("x = -1"),
             vec![ident("x"), Eq, Minus, int("1"), Newline, Eof]
         );
-        let (tokens, d) = lex("1.5e3");
-        assert_eq!(d.len(), 1);
-        assert_eq!(d[0].code, codes::UNSUPPORTED);
-        assert!(matches!(tokens[0].kind, TokenKind::Int(_)));
+        for source in ["1.5e3", "1e3", "1E-3", "1e+3"] {
+            let (tokens, d) = lex(source);
+            assert_eq!(d.len(), 1, "{source}: {d:#?}");
+            assert_eq!(d[0].code, codes::UNSUPPORTED);
+            assert!(matches!(tokens[0].kind, TokenKind::Int(_)));
+        }
         let (_, d) = lex("12abc");
         assert_eq!(d[0].code, codes::INVALID_INT);
     }
@@ -1195,6 +1214,9 @@ mod tests {
         let d = diags("x = 1 & y");
         assert_eq!(d[0].code, codes::INVALID_CHAR);
         let d = diags("\tx = 1");
+        assert_eq!(d[0].code, codes::BAD_INDENT);
+        let d = diags("f(\n\t1\n)\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].code, codes::BAD_INDENT);
         let d = diags("a:\n    1\n   2\n");
         assert_eq!(d.len(), 1);
