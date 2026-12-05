@@ -152,7 +152,7 @@ fn assert_checks(name: &str, src: &str) {
     assert_eq!(stdout(&out), "");
 }
 
-/// M5+ 的特性仍是明确的 `E4001`“尚未支持”，不是静默接受。
+/// M6+ 的特性仍是明确的 `E4001`“尚未支持”，不是静默接受。
 fn assert_unsupported(name: &str, src: &str) {
     let path = temp(name, src);
     let out = eko(&["check", &path]);
@@ -1215,17 +1215,12 @@ main: () ~> String =
 }
 
 // ---------------------------------------------------------------------------
-// M5+ 仍是明确排除项
+// M6+ 仍是明确排除项
 // ---------------------------------------------------------------------------
 
 #[test]
-fn m5_and_later_features_remain_unsupported() {
+fn m6_and_later_features_remain_unsupported() {
     let cases: &[(&str, &str)] = &[
-        // 用户泛型（M5）
-        (
-            "user-generic",
-            "Tree: type a =\n    | Leaf\n    | Node {value: a}\nmain: () -> Int = 0\n",
-        ),
         // newtype（M6）
         (
             "newtype",
@@ -1250,12 +1245,8 @@ fn m5_and_later_features_remain_unsupported() {
             "f: (g: () ?-> Int) -> Int = 1\nmain: () -> Int = 0\n",
         ),
         ("var", "f: () -> Int =\n    var x: Int = 0\n    x\nmain: () -> Int = f()\n"),
-        // 幂、推断、测试
+        // 幂与测试声明
         ("pow", "f: (x: Int) ~> Int = x ^ 2\nmain: () -> Int = 0\n"),
-        (
-            "infer",
-            "f: () -> Int =\n    x := 1\n    x\nmain: () -> Int = f()\n",
-        ),
         (
             "test",
             "main: () -> Int = 0\ntest_x: test = assert(True)\n",

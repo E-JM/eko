@@ -274,6 +274,10 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             Ok(best.map(|n| some(Value::Int(n))).unwrap_or_else(none))
         }
         (Builtin::Contains, [Value::List(items), needle]) => {
+            // `contains` 也是相等比较，不能让闭包经 `PartialEq` 退化成指针比较。
+            if needle.contains_closure() || items.iter().any(Value::contains_closure) {
+                return Err("`contains` 的 list 含闭包，函数值不可比较".to_string());
+            }
             Ok(Value::Bool(items.contains(needle)))
         }
         (Builtin::IntDiv | Builtin::IntRem, [Value::Int(a), Value::Int(b)]) => {

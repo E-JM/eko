@@ -1,4 +1,4 @@
-# 当前文法（M0–M4）
+# 当前文法（M0–M5）
 
 随实现维护的规范文法。只列当前接受的产生式；词法器认出但 parser 不接受的 token 在 `support.md` 里标为“未支持”。
 记号：`*` 零或多次，`+` 一或多次，`?` 可选；`NEWLINE` / `INDENT` / `DEDENT` 是布局 token（括号内换行被吸收）。
@@ -8,43 +8,50 @@
 
 ```text
 program     := (NEWLINE* decl)* NEWLINE* EOF
-decl        := NAME ":" type "=" body                       // 顶层值 / 函数（M0–M3）
-             | CNAME ":" "type" "=" NEWLINE INDENT variant+ DEDENT   // 和类型（M4）
+decl        := NAME ":" type "=" body                       // 顶层值 / 函数
+             | NAME ":=" body                              // 顶层推断绑定（M5）
+             | CNAME ":" "type" NAME* "=" NEWLINE INDENT variant+ DEDENT   // 和类型 / 用户泛型（M4 / M5）
 body        := NEWLINE INDENT block DEDENT          // 块形式
              | expr                                 // 单行形式
 block       := (NEWLINE* item)+
 item        := NAME ":" type "=" rhs                // 局部绑定
+             | NAME ":=" rhs                          // 局部推断绑定（M5）
              | NAME "<-" expr | NAME ":" type "<-" expr | "_" "<-" expr   // <- early return（M4）
              | expr                                 // 只有块里最后一个 expr 是值；前面的表达式语句类型必须是 ()（否则 E3001，M4）
 rhs         := NEWLINE INDENT block DEDENT | expr
 variant     := "|" CNAME payload?                    // 每行一个变体，缩进相同
-payload     := type_atom | "{" type_field ("," type_field)* "}"   // 单载荷，或记录载荷（字段按名字）
+payload     := type                               // 单载荷（可为 Tree a 等应用），或记录载荷 {字段: 类型, …}
 ```
 
 顶层声明从行首开始；缩进只用空格，Tab 在任何位置都报 `E1005`；`DEDENT` 一次可以连续出现多个，每个关闭一层块。文件开头的 UTF-8 BOM 被跳过。
 
-- `Name: type = T`（等号右边是单个类型，newtype）与 `Name: type a = …`（类型参数，用户泛型）都报 `E4001`（M6 / M5）；类型名与构造器名必须大写开头，否则是 `E1007`。
+- `Name: type = T`（等号右边是单个类型，newtype）报 `E4001`（M6）；`Name: type a b = …` 的类型参数自 M5
+  起接受，参数必须小写开头且不可重复（否则 `E1007`）。类型名与构造器名必须大写开头。
 - `<-` 只出现在函数体的块里（顶层值是纯的，不能提前返回）：`x <- rhs` 绑定 `Some` / `Ok` 的载荷，`_ <- rhs` 只做提前返回，`x: T <- rhs` 可带注解；它不是块的值，后面还要有一个表达式。
 - 块里只有最后一个表达式是值；M4 起前面的表达式语句允许类型为 `()`（典型是 `assert(…)`），其他类型报 `E3001`。
 
 ## 类型
 
 ```text
-type         := NAME type_atom*            // 无参数：类型名；有参数：内建泛型 Option T / Result T E（M4），其他报 E4001
+type         := (NAME | CNAME) type_atom*     // 无参数：类型名 / 类型变量；有参数：内建或用户泛型应用
               | list_type | record_type | paren_type
 type_atom    := NAME | list_type | record_type | paren_type
 list_type    := "[" type "]"
 record_type  := "{" type_field ("," type_field)* "}"
 type_field   := NAME ":" type
-paren_type   := "(" ")" ("->" type)?
-              | "(" param ("," param)* ")" ("->" type)?
+paren_type   := "(" ")" (fixed_arrow type)?
+              | "(" param ("," param)* ")" (fixed_arrow type)?
 param        := NAME ":" type | type        // 函数参数名只是文档，不参与类型相等
+fixed_arrow  := "->" | "~>"
 ```
 
-- 类型名包括 `Int` `Bool` `String` `Char` `()`、用户和类型（`Shape`、`Animal`）与 prelude 的 `IntErr`；其他名字在检查时报 `E3002`。`[T]` 是内建 list 结构类型，不是泛型类型应用。
-- `Option T` 与 `Result T E` 是内建泛型类型（M4）：参数写全，`E` 是错误类型（M4 里 `<-` 只接受错误类型完全相同的 `Result`，跨错误类型平铺在 M6）。`Tree a` 这类用户泛型报 `E4001`（M5）。
+- 类型名包括 `Int` `Bool` `String` `Char` `()`、用户和类型（含 `Tree a` 等泛型应用）与 prelude 的 `IntErr`；
+  函数签名里裸小写名字是类型变量，其他未知名字在检查时报 `E3002`。`[T]` 是内建 list 结构类型，不是泛型类型应用。
+- `Option T` 与 `Result T E` 是内建泛型类型（M4）：参数写全，`E` 是错误类型（M4 里 `<-` 只接受错误类型完全相同的 `Result`，跨错误类型平铺在 M6）。M5 起 `Tree a` 等用户泛型使用同一参数应用与替换机制，参数个数错误报 `E3002`。
 - 非空括号后接 `->` / `~>` 与返回类型时是函数类型；`() -> T` 是无参函数类型。M4 开放 `->` 与 `~>` 两种固定箭头的函数类型（`(Int) ~> Int` 可以做参数类型）；`!->` `!~>` 由 parser 认出，`?` 系箭头报 `E4001`（M7）。
-- 非空括号后没有箭头且参数全部无名时，一个参数是括号类型（`(Int)` 就是 `Int`），两个或更多参数是 tuple 类型；有名字却省略箭头 / 返回类型时报 `E4001`。箭头只能跟在括号参数表后面。
+- 非空括号后没有箭头且参数全部无名时，一个参数是括号类型（`(Int)` 就是 `Int`），两个或更多参数是 tuple 类型；
+  参数全命名且非空时是省略 `-> 返回类型` 的纯函数声明形式（M5，例如 `(x: Int)`），其他类型位置仍拒绝这种省略。
+  箭头只能跟在括号参数表后面，箭头后必须写返回类型。
 - tuple 类型至少两个元素，record 类型至少一个字段；`(T)` 不是单元素 tuple。空 record `{}` 报 `E4001`。容器类型、函数参数表、变体记录载荷都不接受尾随逗号。
 
 ## 表达式（Pratt，绑定力低 → 高）
@@ -97,8 +104,9 @@ pattern_field := NAME | "_" | NAME ":" pattern         // 简写绑定 / 丢弃 
 - `abort(msg)` 的类型是“任意”：在任何期望类型的位置都接受，但它的效应是中止（E3010：`->` 装不下）；`assert(cond)` 的类型是 `()`，效应同样是中止。
 - `if` 没有 `else` 时类型为 `()`。
 - 单行 then 的 `else:` 必须与其在同一行；另起一行会得到针对性的 `E1007`。块形式的 `else:` 与对应 `if` 对齐。
-- 只有 `if` 条件根部的 `(expr):` 不识别为 lambda；更深层括号、函数实参等独立表达式里的 `(x): body` 仍按 lambda 解析。例如 `if ((x): x)(1) > 0:` 会进入类型检查并报 `E3006`，而不是误报括号语法。
-- lambda 的参数类型来自期望的函数类型：绑定注解、参数类型、返回类型、期望函数类型的 `if` 分支；推断位遇到 lambda 报 `E3006`。调用实参里的 lambda 体只能是单个表达式（括号内换行被吸收），含绑定的块体 lambda 写在绑定右边或函数体里。
+- 只有 `if` 条件根部的 `(expr):` 不识别为 lambda；更深层括号、函数实参等独立表达式里的 `(x): body` 仍按 lambda 解析。例如 `if ((x): x)(1) > 0:` 会进入类型检查并推导 / 检查 lambda，而不是误报括号语法。
+- lambda 的参数类型来自期望的函数类型，或由 M5 HM 推断：绑定注解、参数类型、返回类型与调用实参都会传播约束；
+  `id := (x): x` 可泛化。调用实参里的 lambda 体只能是单个表达式（括号内换行被吸收），含绑定的块体 lambda 写在绑定右边或函数体里。
 - 表达式、类型和嵌套绑定块的最大深度为 200，左结合链也计入；字符串插值的子 parser 深度预算逐级减半。超过限制报 `E1009`，而不是让 Rust 进程栈溢出。
 - 前缀 `-` 与二元 `-` 由位置区分：`x - 1` 是减，`f(-1)`、`3 - -2` 里是负号。
 - 识别但拒绝的原子 / 形式：`#{`（dict / set 字面量）、`var`、空 record `{}`、`x ^ n`（都是 `E4001`）。`case`、`type`、`_`（模式位）、`<-`、`/` `%`、索引与切片自 M4 起接受。

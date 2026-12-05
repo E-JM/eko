@@ -31,7 +31,6 @@ pub mod codes {
     pub const ARITY: &str = "E3003";
     pub const NOT_CALLABLE: &str = "E3004";
     pub const BRANCH_MISMATCH: &str = "E3005";
-    pub const LAMBDA_NO_TYPE: &str = "E3006";
     pub const NO_INFER: &str = "E3007";
     pub const NON_EXHAUSTIVE: &str = "E3008";
     pub const UNREACHABLE: &str = "E3009";

@@ -12,6 +12,10 @@
 //! `IntErr` 的三个变体排在最前，编号固定）；大写开头的名字在表达式位与模式位都是构造器。
 //! 内建自由函数（`length` / `get` / `Int.div` / `abort` / `assert`……）只在没有任何局部或顶层
 //! 同名声明时才被引用：局部 > 顶层 > 内建。
+//!
+//! M5：`名字 := 右边` 的顶层 / 局部绑定与省略返回类型的函数声明走完全相同的规则（它们只是
+//! 注解类型为 `None`）。类型参数（`Tree: type a`）与类型位置的 `a` 不是值名，名称解析不看它们：
+//! 参数留在 `TypeDecl.params`，类型里的引用留给检查器。
 
 use std::collections::HashMap;
 
@@ -1286,5 +1290,273 @@ mod tests {
             codes_of("f: (x: Int) -> Option Int =\n    x <- Some 1\n    Some x\n"),
             vec![codes::DUPLICATE_DEF]
         );
+    }
+
+    // ---- M5：`:=`、可省略返回类型的函数、用户泛型 ----
+
+    #[test]
+    fn inference_bindings_follow_the_same_name_rules() {
+        // 顶层 `:=` 是普通值绑定：后面的函数照常引用它，前向引用与求值环规则不变
+        let (program, r) = resolved("n := 1\nf: () -> Int = n * 2\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Binding(b) = &program.decls[0].kind else {
+            panic!("got {:?}", program.decls[0].kind)
+        };
+        assert!(b.ty.is_none());
+        let DeclKind::Func(f) = &program.decls[1].kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(f.body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Top(DefId(0))]);
+        assert_eq!(codes_of("a := b\nb := 1\n"), vec![codes::FORWARD_REF]);
+        let (_, r) = resolved("a := f()\nf: () -> Int = a\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::FORWARD_REF);
+        assert!(r.diagnostics[0].message.contains("a → f → a"));
+        // 重名
+        let (_, r) = resolved("x := 1\nx := 2\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::DUPLICATE_DEF);
+        assert_eq!(r.diagnostics[0].span, Some(Span::new(7, 8)));
+        // `:=` 右边的缩进块有自己的作用域
+        let (program, r) =
+            resolved("total :=\n    y: Int = 1\n    y + 1\nmain: () -> Int = total\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Binding(b) = &program.decls[0].kind else {
+            panic!()
+        };
+        let [BlockItem::Let(y), BlockItem::Expr(result)] = &b.init.items[..] else {
+            panic!()
+        };
+        assert!(y.ty.is_some());
+        assert_eq!(r.locals[y.local.unwrap().0].kind, LocalKind::Let);
+        let mut found = Vec::new();
+        vars(result, &mut found);
+        assert_eq!(found, vec![Var::Local(y.local.unwrap())]);
+
+        // 局部 `:=`：LocalKind::Let，按顺序编号，重名规则与注解绑定相同
+        let (program, r) =
+            resolved("f: (n: Int) -> Int =\n    a := n\n    b := a\n    c: Int = b\n    c\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let n = f.params[0].local.unwrap();
+        let [a, b, c, last] = &f.body.items[..] else {
+            panic!()
+        };
+        let (BlockItem::Let(a), BlockItem::Let(b), BlockItem::Let(c), BlockItem::Expr(e)) =
+            (a, b, c, last)
+        else {
+            panic!()
+        };
+        assert!(a.ty.is_none() && b.ty.is_none() && c.ty.is_some());
+        assert_eq!(
+            (a.local, b.local, c.local),
+            (Some(LocalId(1)), Some(LocalId(2)), Some(LocalId(3)))
+        );
+        let mut found = Vec::new();
+        vars(e, &mut found);
+        assert_eq!(found, vec![Var::Local(LocalId(3))]);
+        assert_eq!(n, LocalId(0));
+        assert_eq!(
+            codes_of("f: (x: Int) -> Int =\n    x := 1\n    x\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        assert_eq!(
+            codes_of("f: () -> Int =\n    x := 1\n    x := 2\n    x\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        // lambda 里的 `:=` 同样不能遮蔽外层名字
+        assert_eq!(
+            codes_of("f: (x: Int) -> Int =\n    g := (y):\n        x := y\n        x\n    g(1)\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+    }
+
+    #[test]
+    fn omitted_return_type_functions_resolve_like_other_functions() {
+        // 类型变量 `a` 留在类型里，不当成值名解析；参数照常拿 LocalId
+        let (program, r) = resolved("id: (x: a) = x\nmain: () -> Int = id(1)\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Func(id) = &program.decls[0].kind else {
+            panic!("got {:?}", program.decls[0].kind)
+        };
+        assert!(id.ret.is_none());
+        let x = id.params[0].local.unwrap();
+        assert_eq!(
+            r.locals[x.0],
+            LocalDecl {
+                name: "x".into(),
+                span: Span::new(5, 6),
+                kind: LocalKind::Param {
+                    decl: DefId(0),
+                    index: 0
+                }
+            }
+        );
+        // 参数类型原样保留：小写名字 `a` 没有被改名，也没有 E2002
+        assert!(matches!(
+            &id.params[0].ty.kind,
+            TypeKind::Name(i) if i.name == "a" && i.span == Span::new(8, 9)
+        ));
+        let DeclKind::Func(main) = &program.decls[1].kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(main.body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Top(DefId(0))]);
+        // 函数可以前向引用，省略返回类型不改变这一点
+        let (_, r) = resolved("main: () -> Int = double(1)\ndouble: (x: Int) = x * 2\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // 递归也一样；局部名字遮蔽顶层函数仍是允许的
+        let (_, r) = resolved("fact: (n: Int) =\n    if n <= 1: 1 else: n * fact(n - 1)\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // 顶层值不能前向引用：省略返回类型的函数是函数，不是值
+        assert!(codes_of("main: () -> Int = v\nv := 1\n") == vec![codes::FORWARD_REF]);
+        assert!(codes_of("v := f()\nf: (x: Int) = x\n").is_empty());
+        // 未定义名字照常报，不会被当成类型变量放过去
+        assert_eq!(codes_of("f: (x: Int) = y\n"), vec![codes::UNDEFINED_NAME]);
+    }
+
+    #[test]
+    fn generic_type_declarations_register_params_and_ctors() {
+        let src = "Tree: type a =\n    | Leaf\n    | Node {left: Tree a, value: a, right: Tree a}\nsize: (t: Tree a) -> Int =\n    case t:\n        Leaf -> 0\n        Node {left, _, right} -> size(left) + size(right)\nmain: () -> Int = size(Leaf)\n";
+        let (program, r) = resolved(src);
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // 类型参数保存在声明里，顺序不变
+        let DeclKind::Type(tree) = &program.decls[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            tree.params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        // 构造器编号紧接内建的 7 个，按声明顺序；载荷里的表面类型原样登记
+        assert_eq!(r.ctors.len() as u32, builtin_ctor::COUNT + 2);
+        let leaf = r.ctor_names["Leaf"];
+        let node = r.ctor_names["Node"];
+        assert_eq!(
+            (leaf, node),
+            (CtorId(builtin_ctor::COUNT), CtorId(builtin_ctor::COUNT + 1))
+        );
+        assert_eq!(r.types["Tree"], TypeOwner::User(DefId(0)));
+        assert!(!r.top.contains_key("Tree"), "类型名不进值名字表");
+        let node_decl = &r.ctors[node.0 as usize];
+        assert_eq!(node_decl.owner, TypeOwner::User(DefId(0)));
+        assert_eq!(node_decl.index, 1);
+        let Some(fields) = &node_decl.fields else {
+            panic!()
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| f.name.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["left", "value", "right"]
+        );
+        assert!(
+            matches!(&fields[0].ty.kind, TypeKind::App { head, args } if head.name == "Tree" && args.len() == 1)
+        );
+        assert!(matches!(&fields[1].ty.kind, TypeKind::Name(i) if i.name == "a"));
+        assert!(r.ctors[leaf.0 as usize].fields.is_none());
+        // DefId 稳定：size / main 紧随类型声明；模式绑定与局部编号不受影响
+        let DeclKind::Func(size) = &program.decls[1].kind else {
+            panic!()
+        };
+        let t = size.params[0].local.unwrap();
+        assert_eq!(
+            r.locals[t.0].kind,
+            LocalKind::Param {
+                decl: DefId(1),
+                index: 0
+            }
+        );
+        let [BlockItem::Expr(e)] = &size.body.items[..] else {
+            panic!()
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!()
+        };
+        let [leaf_branch, node_branch] = &case.branches[..] else {
+            panic!()
+        };
+        let PatternKind::Ctor(leaf_pat) = &leaf_branch.pattern.kind else {
+            panic!()
+        };
+        assert_eq!(leaf_pat.ctor, Some(leaf));
+        let PatternKind::Ctor(node_pat) = &node_branch.pattern.kind else {
+            panic!()
+        };
+        assert_eq!(node_pat.ctor, Some(node));
+        assert_eq!(
+            node_pat
+                .fields
+                .iter()
+                .filter(|f| f.name.is_some())
+                .map(|f| match &f.pattern.kind {
+                    PatternKind::Binding { local, .. } => local.unwrap(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            vec![LocalId(1), LocalId(2)]
+        );
+        assert_eq!(node_pat.fields.len(), 3, "`_` 字段按位置保留");
+        let mut found = Vec::new();
+        vars(node_branch.body.items[0].expr(), &mut found);
+        assert_eq!(
+            found,
+            vec![
+                Var::Top(DefId(1)),
+                Var::Local(LocalId(1)),
+                Var::Top(DefId(1)),
+                Var::Local(LocalId(2))
+            ]
+        );
+        let DeclKind::Func(main) = &program.decls[2].kind else {
+            panic!()
+        };
+        let mut found = Vec::new();
+        vars(main.body.items[0].expr(), &mut found);
+        assert_eq!(found, vec![Var::Top(DefId(1)), Var::Ctor(leaf)]);
+
+        // 类型参数与值名字互不相干：参数名可以和顶层绑定 / 参数同名
+        let (_, r) = resolved(
+            "a: Int = 1\nT: type a =\n    | A a\nf: (a: Int) -> Int =\n    b: T = A a\n    case b:\n        A v -> v\n",
+        );
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        // 多个类型参数按顺序保存
+        let (program, r) = resolved("Pair: type a b =\n    | Pair {first: a, second: b}\n");
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let DeclKind::Type(pair) = &program.decls[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            pair.params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert!(r.ctor_names.contains_key("Pair"));
+        // 构造器与顶层 `:=` 绑定重名照旧拒绝
+        assert_eq!(
+            codes_of("X := 1\nT: type a =\n    | X\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        // 泛型类型与内建类型 / 其他类型重名
+        assert_eq!(
+            codes_of("Option: type a =\n    | A\n"),
+            vec![codes::DUPLICATE_DEF]
+        );
+        // 两个泛型类型的构造器重名：与非泛型同一条规则
+        let (_, r) = resolved("T: type a =\n    | A\nU: type b =\n    | A\n");
+        assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
+        assert_eq!(r.diagnostics[0].code, codes::DUPLICATE_DEF);
+        assert!(r.diagnostics[0].message.contains("另一个构造器"));
     }
 }

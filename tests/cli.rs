@@ -178,7 +178,7 @@ fn run_without_main_or_with_params_is_an_error() {
 }
 
 #[test]
-fn lambda_without_expected_type_is_a_clear_diagnostic() {
+fn inferred_lambda_in_mismatched_branches_has_a_clear_diagnostic() {
     let path = write_temp(
         "bare-lambda",
         b"main: () -> Int = if True: (x): x else: 1\n",
@@ -186,8 +186,9 @@ fn lambda_without_expected_type_is_a_clear_diagnostic() {
     let out = eko(&["check", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
-    assert!(err.contains("error[E3006]"), "{err}");
-    assert!(err.contains("help"), "{err}");
+    assert!(err.contains("error[E3005]"), "{err}");
+    assert!(err.contains("这个分支是 `(?a) -> ?a`"), "{err}");
+    assert!(err.contains("这个分支是 `Int`"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
 

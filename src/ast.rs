@@ -33,8 +33,8 @@ pub mod builtin_ctor {
     pub const COUNT: u32 = 7;
 }
 
-/// M4 的内建函数。它们不是普通顶层声明：没有类型变量机制，类型由检查器按实参逐个确定
-/// （`length` 同时接受 `[a]` 与 `String`，`get` 是 `[]` 的 total 孪生……）。
+/// 内建函数不是普通顶层声明；多数容器参数走 M5 的统一类型变量与合一，`length` 的
+/// list / String 双形态和 Int 族操作仍由检查器按实参分派。
 /// 用户自己的同名顶层函数优先（局部 > 顶层 > 内建）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
@@ -164,7 +164,7 @@ pub struct Decl {
 pub enum DeclKind {
     Func(FuncDecl),
     Binding(Binding),
-    /// `Shape: type = | Circle … | Rect {…}`：和类型声明（M4）。
+    /// `Shape: type = | Circle … | Rect {…}`：和类型声明（M4）；`Tree: type a = …` 带类型参数（M5）。
     Type(TypeDecl),
     /// 已诊断、不再处理的声明；仍占一个 `DefId`。
     Error,
@@ -173,8 +173,10 @@ pub enum DeclKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FuncDecl {
     pub params: Vec<Param>,
-    pub ret: Type,
+    /// 声明的返回类型；`None` 表示省略（M5：`double: (x: Int) = x * 2`，由函数体推断）。
+    pub ret: Option<Type>,
     /// 声明的箭头（`->` / `~>` / `!->` / `!~>`），决定函数体允许的效应。
+    /// 省略箭头与返回类型的纯函数记作 `PURE`（parser 保证只有参数全命名的非空参数表可以省）。
     pub arrow: ArrowKind,
     pub body: Block,
 }
@@ -190,12 +192,16 @@ pub struct Param {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
-    pub ty: Type,
+    /// 顶层绑定的注解类型；`None` 是 `名字 := 值`（M5：类型由右边推断）。
+    pub ty: Option<Type>,
     pub init: Block,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
+    /// `Tree: type a b = …` 的类型参数，按声明顺序（M5）；非泛型为空。
+    /// 参数名小写开头且互不重复（parser 保证），变体载荷里以 `TypeKind::Name` 引用。
+    pub params: Vec<Ident>,
     pub variants: Vec<Variant>,
 }
 
@@ -225,7 +231,8 @@ pub struct Type {
 pub enum TypeKind {
     Name(Ident),
     Unit,
-    /// `(x: Int, ...) -> R`。省略箭头 / 返回类型时为 `None`（MVP 不接受，见 parser）。
+    /// `(x: Int, ...) -> R`。顶层声明里参数全命名时可以省略箭头与返回类型（两者都是 `None`，
+    /// parser 把它变成 `FuncDecl { ret: None, arrow: PURE }`）；其他位置的省略形式由检查器拒绝。
     Fn {
         params: Vec<TypeParam>,
         ret: Option<Box<Type>>,
@@ -237,7 +244,8 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     /// `{x: T, ...}`：结构记录类型；字段顺序不影响类型相等（M3b）。
     Record(Vec<TypeRecordField>),
-    /// `Head A B`：泛型类型应用。M4 只认内建的 `Option T` 与 `Result T E`；其余 E4001。
+    /// `Head A B`：泛型类型应用。内建的 `Option T` / `Result T E`（M4）与用户泛型（M5，
+    /// 参数个数由检查器对照 `TypeDecl.params`）。小写名字单独出现（`a`）是类型变量。
     App {
         head: Ident,
         args: Vec<Type>,
@@ -287,7 +295,8 @@ impl BlockItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Let {
     pub name: Ident,
-    pub ty: Type,
+    /// 局部绑定的注解类型；`None` 是 `名字 := 右边`（M5：类型由右边推断）。
+    pub ty: Option<Type>,
     pub init: Expr,
     pub span: Span,
     /// 名称解析填入。

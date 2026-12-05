@@ -28,9 +28,9 @@ eko 的语言设计草案。十一个 `.eko` 文件是十一个模块（文件 =
 - `NOTES.md` 记录未决项与提案，已决定的写回 `.eko`。引它用节标题（「推迟清单」「String 表示」），不用节号——节号随插入漂移。
 - 量纲的门槛：领域库（物理、货币、trip.eko）公开函数的参数类型写全，调用方照抄就能过，返回类型可省；只有 stdlib 和通用库写量纲变量 `u`（units.eko 用户泛型节）。不用量纲的代码不碰 `<>`——`Float` 就是 `Float<1>`。
 
-## 编译器（M0–M4）
+## 编译器（M0–M5）
 
-`src/` 是 Rust 写的编译器，目前已打通源码 → 字节码 → VM：任意精度 `Int`、基础值与结构数据、函数值 / 只读闭包 / 尾调用优化，以及 M4 的非泛型用户和类型、内建 `Option` / `Result`、模式匹配与穷尽性检查、`~>` 中止效应、`<-` early return、容器自由函数、负下标和按码点的 String 索引 / 切片。`/ 0`、越界、`assert(False)` 与 `abort` 走独立的 `panic[E5002]`，不会伪装成 `Err`。通用 HM、用户泛型、隐式上行、UFCS、模块与 `var` 等仍按 PLAN 的后续里程碑排除。范围与明确排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
+`src/` 是 Rust 写的编译器，目前已打通源码 → 字节码 → VM：任意精度 `Int`、基础值与结构数据、函数值 / 只读闭包 / 尾调用优化、和类型与模式匹配、`Option` / `Result`、`~>` 中止效应、`<-` early return、容器自由函数、负下标和按码点的 String 索引 / 切片。M5 进一步实现 HM 类型变量与合一、let 泛化 / 实例化、`:=`、返回类型省略、lambda 推断，以及与内建泛型统一的用户泛型 `Tree a` / `Pair a b`；泛型在运行时擦除。`/ 0`、越界、`assert(False)` 与 `abort` 走独立的 `panic[E5002]`，不会伪装成 `Err`。隐式上行、UFCS、模块与 `var` 等仍按 PLAN 的后续里程碑排除。范围与明确排除项见 `spec/mvp.md`，特性状态见 `spec/support.md`，文法见 `spec/grammar.md`。
 
 ```bash
 cargo build
@@ -39,6 +39,7 @@ cargo run -- run examples/mvp.eko         # double(21) → 42
 cargo run -- run examples/functions.eko   # 函数值 / 闭包 / TCO → 1000000
 cargo run -- run examples/data.eko        # 数据 / Char / 插值 / 持久化 ++
 cargo run -- run examples/m4.eko          # 和类型 / case / Option / Result / <- / panic 效应
+cargo run -- run examples/m5.eko          # HM 推断 / 高阶泛型 / Tree / Pair
 cargo test                                # 单元测试 + 端到端 CLI 测试
 cargo fmt --check && cargo clippy -- -D warnings
 ```
