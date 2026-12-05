@@ -107,6 +107,10 @@ fn expr_depth(expr: &Expr) -> u32 {
             ExprKind::Record(fields) => {
                 stack.extend(fields.iter().map(|f| (&f.value, d + 1)));
             }
+            ExprKind::With { obj, fields } => {
+                stack.push((obj, d + 1));
+                stack.extend(fields.iter().map(|f| (&f.value, d + 1)));
+            }
             ExprKind::Lit(Lit::Str(parts)) => {
                 stack.extend(parts.iter().filter_map(|p| match p {
                     StrPart::Interp(inner) => Some((inner.as_ref(), d + 1)),
@@ -409,17 +413,7 @@ impl Parser {
             return Some(error_decl(name, name_tok.span));
         }
         if self.at(&TokenKind::Dot) {
-            let span = name_tok.span.to(self.peek_span_at(1));
-            self.unsupported(
-                span,
-                format!(
-                    "方法声明 `{}.{}`（UFCS）",
-                    name.name,
-                    Self::ident_text(self.peek_at(1))
-                ),
-            );
-            self.skip_to_line_end();
-            return Some(error_decl(name, name_tok.span));
+            return Some(self.parse_method_decl(name, name_tok.span));
         }
         if self.at(&TokenKind::ColonEq) {
             // `名字 := 值`：类型由右边推断（M5）。
@@ -475,6 +469,61 @@ impl Parser {
         let span = name_tok.span.to(body.span);
         let kind = self.decl_kind(ty, body);
         Some(Decl { name, span, kind })
+    }
+
+    /// `Type.name: (self: …, …) -> R = body`。方法不占自由函数名字；
+    /// owner 保存在函数声明里，由 resolver 建方法表。
+    fn parse_method_decl(&mut self, owner: Ident, start: Span) -> Decl {
+        self.bump(); // `.`
+        let method = match self.peek() {
+            TokenKind::Ident(_) => {
+                let t = self.bump();
+                let TokenKind::Ident(name) = t.kind else {
+                    return error_decl(owner, start.to(t.span));
+                };
+                Ident { name, span: t.span }
+            }
+            _ => {
+                let span = self.peek_span();
+                self.error(codes::SYNTAX, span, "`.` 后面要是方法名");
+                self.skip_to_line_end();
+                return error_decl(owner, span);
+            }
+        };
+        if !owner.is_upper() || method.is_upper() || method.name == "_" {
+            self.error(
+                codes::SYNTAX,
+                start.to(method.span),
+                "方法声明写 `Type.name`，Type 大写开头、name 小写开头",
+            );
+        }
+        if self.expect(&TokenKind::Colon, "方法名后面的 `:`").is_none() {
+            self.skip_decl_rest();
+            return error_decl(method, start);
+        }
+        let ty = self.parse_type();
+        if self.expect(&TokenKind::Eq, "方法签名后面的 `=`").is_none() {
+            self.skip_decl_rest();
+            return error_decl(method, start.to(ty.span));
+        }
+        let body = self.parse_body();
+        let span = start.to(body.span);
+        let kind = self.decl_kind(ty, body);
+        let kind = match kind {
+            DeclKind::Func(mut f) => {
+                f.owner = Some(owner);
+                DeclKind::Func(f)
+            }
+            _ => {
+                self.unsupported(span, "方法必须是参数全命名的函数声明");
+                DeclKind::Error
+            }
+        };
+        Decl {
+            name: method,
+            span,
+            kind,
+        }
     }
 
     /// 注解类型 `ty` + 函数体 → 声明种类。函数类型且参数全部命名（或无参）是函数声明；参数
@@ -570,8 +619,8 @@ impl Parser {
     }
 
     /// 已消费 `名字: type`。和类型声明：`[类型参数…] =` 换行缩进的 `| 构造器 [载荷]` 行；
+    /// newtype `Name: type = T` 的表示类型存进 `TypeDecl.representation`（M6）。
     /// 类型参数（`Tree: type a = …`，M5）按声明顺序存进 `TypeDecl.params`。
-    /// `Name: type = T`（单个类型，newtype / extern）留给 M6：有没有类型参数都一样拒绝。
     fn parse_type_decl(&mut self, name: Ident, start: Span, type_kw: Span) -> Decl {
         if !name.is_upper() {
             self.error(
@@ -597,19 +646,34 @@ impl Parser {
             return error_decl(name, start.to(type_kw));
         }
         if !self.at(&TokenKind::Newline) {
-            // newtype：`Point: type = {x: Float}`，表示擦除与上行图在 M6；带类型参数的
-            // `Pos: type u = {…}` / `Join: type a = extern` 同样留给 M6。
-            let span = start.to(self.peek_span());
-            let params = type_params_text(&params);
-            self.unsupported(
+            if self.at(&TokenKind::Pipe) {
+                // 和类型变体必须换行缩进；`| T` 的裸变体平铺则是 M6d 的另一条规则。
+                let span = start.to(self.peek_span());
+                self.unsupported(
+                    span,
+                    "同一行的 `|` 变体：和类型的变体要换行缩进；等号右边不换行时是 newtype 的表示类型",
+                );
+                self.skip_to_line_end();
+                return error_decl(name, span);
+            }
+            // newtype：`Point: type = {x: Int}`；泛型参数与和类型共用声明头。
+            // 仍把右边解析完整，保证诊断位置与声明恢复稳定。
+            let representation = self.parse_type();
+            let span = start.to(representation.span);
+            self.end_of_line();
+            if matches!(&representation.kind, TypeKind::Name(n) if n.name == "extern") {
+                self.unsupported(span, "extern 不透明类型");
+                return error_decl(name, span);
+            }
+            return Decl {
+                name,
                 span,
-                format!(
-                    "newtype 声明 `{}: type{params} = T`（等号右边是单个类型；和类型的变体要换行缩进，以 `|` 开头）",
-                    name.name
-                ),
-            );
-            self.skip_to_line_end();
-            return error_decl(name, span);
+                kind: DeclKind::Type(TypeDecl {
+                    params,
+                    variants: Vec::new(),
+                    representation: Some(representation),
+                }),
+            };
         }
         self.bump(); // Newline
         if !self.at(&TokenKind::Indent) {
@@ -665,7 +729,11 @@ impl Parser {
         Decl {
             name,
             span,
-            kind: DeclKind::Type(TypeDecl { params, variants }),
+            kind: DeclKind::Type(TypeDecl {
+                params,
+                variants,
+                representation: None,
+            }),
         }
     }
 
@@ -1141,11 +1209,26 @@ impl Parser {
                             }
                         }
                     };
-                    let span = lhs.span.to(name.span);
-                    self.node(lhs, lhs_depth, 0, span, move |obj| ExprKind::Member {
-                        obj,
-                        name,
-                    })
+                    if name.name == "with" && self.at(&TokenKind::LParen) {
+                        let open = self.bump();
+                        let (fields, end) = self.parse_with_fields(open.span);
+                        let span = lhs.span.to(end);
+                        let child = fields
+                            .iter()
+                            .map(|field| expr_depth(&field.value))
+                            .max()
+                            .unwrap_or(0);
+                        self.node(lhs, lhs_depth, child, span, move |obj| ExprKind::With {
+                            obj,
+                            fields,
+                        })
+                    } else {
+                        let span = lhs.span.to(name.span);
+                        self.node(lhs, lhs_depth, 0, span, move |obj| ExprKind::Member {
+                            obj,
+                            name,
+                        })
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump();
@@ -1174,6 +1257,64 @@ impl Parser {
             lhs_depth = depth;
         }
         (lhs, lhs_depth)
+    }
+
+    /// `with(name: value, …)` 的具名字段；至少一个，字段值是普通表达式。
+    fn parse_with_fields(&mut self, open: Span) -> (Vec<RecordField>, Span) {
+        let mut fields = Vec::new();
+        if self.at(&TokenKind::RParen) {
+            let close = self.bump();
+            self.error(
+                codes::SYNTAX,
+                open.to(close.span),
+                "`with` 至少写一个 `字段: 值`",
+            );
+            return (fields, close.span);
+        }
+        loop {
+            let name = match self.peek() {
+                TokenKind::Ident(_) => {
+                    let t = self.bump();
+                    let TokenKind::Ident(s) = t.kind else {
+                        return (fields, t.span);
+                    };
+                    Ident {
+                        name: s,
+                        span: t.span,
+                    }
+                }
+                _ => {
+                    let span = self.peek_span();
+                    self.error(codes::SYNTAX, span, "`with` 的字段写 `名字: 值`");
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    return (fields, Span::at(span.start));
+                }
+            };
+            if self
+                .expect(&TokenKind::Colon, "`with` 字段名后面的 `:`")
+                .is_none()
+            {
+                self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                return (fields, name.span);
+            }
+            let value = self.parse_expr(0);
+            fields.push(RecordField { name, value });
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RParen => {
+                    let close = self.bump();
+                    return (fields, close.span);
+                }
+                _ => {
+                    let span = self.peek_span();
+                    self.error(codes::SYNTAX, span, "`with` 字段之间用 `,`，或以 `)` 结束");
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    return (fields, span);
+                }
+            }
+        }
     }
 
     /// 已消费 `[`：`x[i]` 索引，或切片 `x[a:b]` / `x[a..b]` / `x[a..=b]`（两端都可省）。
@@ -2108,12 +2249,23 @@ impl Parser {
             }
             TokenKind::Ident(s) => {
                 self.bump();
-                Pattern {
-                    kind: PatternKind::Binding {
-                        name: Ident { name: s, span },
-                        local: None,
-                    },
-                    span,
+                let name = Ident { name: s, span };
+                if self.at(&TokenKind::Colon) {
+                    self.bump();
+                    let ty = self.parse_type();
+                    Pattern {
+                        span: span.to(ty.span),
+                        kind: PatternKind::Typed {
+                            name,
+                            ty,
+                            local: None,
+                        },
+                    }
+                } else {
+                    Pattern {
+                        kind: PatternKind::Binding { name, local: None },
+                        span,
+                    }
                 }
             }
             _ => {
@@ -2620,11 +2772,6 @@ fn arrow_symbol(ty: &Type) -> String {
     }
 }
 
-/// 诊断里回显类型参数表：` a b`（前面带空格），没有参数就是空串。
-fn type_params_text(params: &[Ident]) -> String {
-    params.iter().map(|p| format!(" {}", p.name)).collect()
-}
-
 /// 参数全部命名的函数类型 → 函数声明；`ret` 原样保留（`None` 是省略的返回类型），
 /// `arrow` 是声明的箭头（省略时调用方传 `PURE`）。
 fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
@@ -2644,6 +2791,7 @@ fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
         })
         .collect();
     DeclKind::Func(FuncDecl {
+        owner: None,
         params,
         ret: ret.map(|r| *r),
         arrow,
@@ -2746,6 +2894,15 @@ mod tests {
                     .join(", ")
             ),
             ExprKind::Member { obj, name } => format!("{}.{}", shape(obj), name.name),
+            ExprKind::With { obj, fields } => format!(
+                "With({}, {})",
+                shape(obj),
+                fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name.name, shape(&f.value)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             ExprKind::Index { obj, index } => {
                 format!("Index({}, {})", shape(obj), shape(index))
             }
@@ -3186,12 +3343,9 @@ mod tests {
             ("f: () -> Int =\n    #{1}\n", "dict"),
             ("f: (x: Int, Int) -> Int = x\n", "混合命名"),
             ("f: (x: Int, Int) = x\n", "混合命名"),
-            ("Point: type = {x: Float}\n", "newtype"),
-            ("Point: type x = {x: Float}\n", "newtype"),
-            ("Join: type a = extern\n", "newtype"),
+            ("Join: type a = extern\n", "extern"),
             ("test_x: test = 1\n", "test"),
             ("import core\n", "import"),
-            ("Shape.area: (s: Shape) -> Float = 1\n", "方法"),
             ("_ = 1\n", "_"),
             ("_ := 1\n", "_"),
             ("f: () -> Int =\n    _ := 1\n    1\n", "_"),
@@ -3203,6 +3357,37 @@ mod tests {
             assert_eq!(d[0].code, codes::UNSUPPORTED, "{src:?}: {d:#?}");
             assert!(d[0].message.contains(needle), "{src:?}: {}", d[0].message);
         }
+    }
+
+    #[test]
+    fn non_generic_newtype_declarations_parse() {
+        let program = parse_ok(
+            "Meters: type = Int\nPt: type = {x: Int, y: Int}\nOp: type = (Int, Int) -> Int\n",
+        );
+        assert_eq!(program.decls.len(), 3);
+        let DeclKind::Type(meters) = &program.decls[0].kind else {
+            panic!()
+        };
+        assert!(meters.params.is_empty());
+        assert!(meters.variants.is_empty());
+        assert!(matches!(
+            &meters.representation.as_ref().map(|t| &t.kind),
+            Some(TypeKind::Name(name)) if name.name == "Int"
+        ));
+        let DeclKind::Type(point) = &program.decls[1].kind else {
+            panic!()
+        };
+        assert!(matches!(
+            point.representation.as_ref().map(|t| &t.kind),
+            Some(TypeKind::Record(fields)) if fields.len() == 2
+        ));
+        let DeclKind::Type(op) = &program.decls[2].kind else {
+            panic!()
+        };
+        assert!(matches!(
+            op.representation.as_ref().map(|t| &t.kind),
+            Some(TypeKind::Fn { .. })
+        ));
     }
 
     // ---- M5：`:=`、可省略箭头与返回类型、用户泛型 ----

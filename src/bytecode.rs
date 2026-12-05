@@ -35,6 +35,8 @@ pub enum Instr {
     /// 弹出 2n 个值（字段名 Str 常量与字段值交替，先压的在下），组成记录压栈；
     /// 字段按名字排序，结构相等与字面量字段顺序无关。
     MakeRecord(u32),
+    /// 弹出记录与 2n 个字段名 / 新值，生成不可变更新后的记录（M6 `with`）。
+    UpdateRecord(u32),
     /// 弹出记录，压入字段的值；操作数是字段名（Str）在常量池里的下标。
     GetField(u32),
     /// 弹出 n 个值（先压的在下），按插值显示规则格式化成 String 并拼接。
@@ -132,6 +134,7 @@ impl fmt::Display for Instr {
             Instr::MakeTuple(n) => write!(f, "make_tuple {n}"),
             Instr::MakeList(n) => write!(f, "make_list {n}"),
             Instr::MakeRecord(n) => write!(f, "make_record {n}"),
+            Instr::UpdateRecord(n) => write!(f, "update_record {n}"),
             Instr::GetField(i) => write!(f, "get_field #{i}"),
             Instr::MakeStr(n) => write!(f, "make_str {n}"),
             Instr::Pop => f.write_str("pop"),

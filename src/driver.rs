@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::ast::{DeclKind, Program};
 use crate::bytecode::BytecodeProgram;
-use crate::check;
+use crate::check::{self, CallHints};
 use crate::diagnostic::{self, codes, Diagnostic};
 use crate::lexer;
 use crate::lower;
@@ -46,6 +46,7 @@ pub struct FrontEnd {
     pub source: SourceFile,
     pub program: Program,
     pub resolution: Resolution,
+    pub hints: CallHints,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -54,15 +55,19 @@ pub fn front_end(source: SourceFile) -> FrontEnd {
     let (mut program, parse_diags) = parser::parse(tokens);
     diagnostics.extend(parse_diags);
     let mut resolution = Resolution::default();
+    let mut hints = CallHints::default();
     if !diagnostic::has_errors(&diagnostics) {
         resolution = resolve::resolve(&mut program);
         diagnostics.extend(resolution.diagnostics.iter().cloned());
-        diagnostics.extend(check::check(&program, &resolution));
+        let (checked, call_hints) = check::check_with_hints(&program, &resolution);
+        diagnostics.extend(checked);
+        hints = call_hints;
     }
     FrontEnd {
         source,
         program,
         resolution,
+        hints,
         diagnostics,
     }
 }
@@ -97,7 +102,8 @@ impl FrontEnd {
     /// 代码生成内部的断言失败也走 `Diagnostic`，级别 `Internal`（编译器 bug）。
     pub fn bytecode(&self) -> Result<(BytecodeProgram, u32), Diagnostic> {
         let entry = self.entry()?;
-        let (mut program, internal) = lower::lower(&self.program, &self.resolution);
+        let (mut program, internal) =
+            lower::lower_with_hints(&self.program, &self.resolution, &self.hints);
         if let Some(d) = internal.into_iter().next() {
             return Err(d);
         }

@@ -102,6 +102,15 @@ pub struct SumType {
     pub args: Vec<Type>,
 }
 
+/// newtype 应用：身份是声明 `DefId`，表示类型保存在检查器的声明表里。
+/// `args` 与泛型和类型共用实例化、替换和方差机制；非泛型时为空。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewtypeType {
+    pub id: DefId,
+    pub name: Rc<str>,
+    pub args: Vec<Type>,
+}
+
 /// 推断变量：`Infer` 替换表里的下标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TVar(pub u32);
@@ -152,6 +161,8 @@ pub enum Type {
     },
     /// 和类型（M4）：构造器标签 + 载荷；类型参数与用户泛型共用 `args`。
     Sum(SumType),
+    /// 透明 newtype（M6）：编译期有独立牌子，运行时就是表示值。
+    Newtype(NewtypeType),
     /// 推断变量（M5）。
     Var(TVar),
     /// 显式类型变量（M5）：定义体内 rigid，声明结束后量化。
@@ -225,8 +236,23 @@ impl VarOrigin {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundKind {
+    /// `T <: a`。
+    Lower,
+    /// `a <: T`。
+    Upper,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeBound {
+    pub kind: BoundKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
 /// 替换表里一个推断变量的状态。等价类以根变量（`link` 为 `None` 的那个）的记录为准：
-/// 并入时 `determined` 取或、层级取最小。
+/// 并入时 `determined` 取或、层级取最小，边界约束合并。
 #[derive(Clone, Debug)]
 pub struct VarInfo {
     /// `Some(t)`：已绑定到 `t`（`Type::Var` 表示并入了另一个变量）。
@@ -238,6 +264,8 @@ pub struct VarInfo {
     /// 引入这个变量的源码位置。
     pub span: Span,
     pub origin: VarOrigin,
+    /// 从泛型方案实例化带来的下界 / 上界；合一本身不检查它们。
+    pub bounds: Vec<TypeBound>,
 }
 
 /// 显式类型变量的登记：名字与声明位置，给 rigid 不匹配的诊断作标签。
@@ -255,6 +283,8 @@ pub struct RigidInfo {
 pub struct Scheme {
     pub vars: Vec<TVar>,
     pub ty: Type,
+    /// 量化变量的上行约束；实例化时与类型一起替换并复制给 fresh 变量。
+    pub bounds: Vec<(TVar, TypeBound)>,
 }
 
 /// 合一失败。`Mismatch` 的两个类型是**最内层**不一致的那一对（都 resolved 过）；
@@ -263,6 +293,16 @@ pub struct Scheme {
 pub enum UnifyError {
     Mismatch { left: Type, right: Type },
     Occurs { var: TVar, ty: Type },
+}
+
+impl NewtypeType {
+    pub fn new(id: DefId, name: &str, args: Vec<Type>) -> NewtypeType {
+        NewtypeType {
+            id,
+            name: Rc::from(name),
+            args,
+        }
+    }
 }
 
 impl SumType {
@@ -291,6 +331,10 @@ impl Type {
 
     pub fn sum(id: SumId, name: &str, args: Vec<Type>) -> Type {
         Type::Sum(SumType::new(id, name, args))
+    }
+
+    pub fn newtype(id: DefId, name: &str, args: Vec<Type>) -> Type {
+        Type::Newtype(NewtypeType::new(id, name, args))
     }
 
     pub fn fn_(params: Vec<Type>, ret: Type, effect: Effect) -> Type {
@@ -330,6 +374,7 @@ impl Type {
             Type::Tuple(elems) => elems.iter().any(Type::contains_fn),
             Type::Record(fields) => fields.iter().any(|(_, t)| t.contains_fn()),
             Type::Sum(sum) => sum.args.iter().any(Type::contains_fn),
+            Type::Newtype(newtype) => newtype.args.iter().any(Type::contains_fn),
             Type::Int
             | Type::Bool
             | Type::Str
@@ -369,6 +414,13 @@ impl fmt::Display for Type {
             Type::Sum(sum) => {
                 f.write_str(&sum.name)?;
                 for arg in &sum.args {
+                    write!(f, " {arg}")?;
+                }
+                Ok(())
+            }
+            Type::Newtype(newtype) => {
+                f.write_str(&newtype.name)?;
+                for arg in &newtype.args {
                     write!(f, " {arg}")?;
                 }
                 Ok(())
@@ -422,6 +474,7 @@ impl Infer {
             determined: origin.determined(),
             span,
             origin,
+            bounds: Vec::new(),
         });
         id
     }
@@ -494,6 +547,11 @@ impl Infer {
                 &sum.name,
                 sum.args.iter().map(|a| self.resolve(a)).collect(),
             )),
+            Type::Newtype(newtype) => Type::Newtype(NewtypeType::new(
+                newtype.id,
+                &newtype.name,
+                newtype.args.iter().map(|a| self.resolve(a)).collect(),
+            )),
             Type::Fn {
                 params,
                 ret,
@@ -560,6 +618,15 @@ impl Infer {
                 }
                 Ok(())
             }
+            (Newtype(x), Newtype(y)) => {
+                if x.id != y.id || x.args.len() != y.args.len() {
+                    return Err(self.mismatch(a, b));
+                }
+                for (p, q) in x.args.iter().zip(&y.args) {
+                    self.unify(p, q)?;
+                }
+                Ok(())
+            }
             (
                 Fn {
                     params: px,
@@ -602,13 +669,14 @@ impl Infer {
         if a == b || self.vars[b.0 as usize].link.is_some() {
             return;
         }
-        let (level, determined) = {
+        let (level, determined, bounds) = {
             let b_info = &self.vars[b.0 as usize];
-            (b_info.level, b_info.determined)
+            (b_info.level, b_info.determined, b_info.bounds.clone())
         };
         let a_info = &mut self.vars[a.0 as usize];
         a_info.level = a_info.level.min(level);
         a_info.determined |= determined;
+        a_info.bounds.extend(bounds);
         self.vars[b.0 as usize].link = Some(Type::Var(a));
     }
 
@@ -643,6 +711,7 @@ impl Infer {
             Type::Tuple(elems) => elems.iter().any(|e| self.occurs(v, e, max_level)),
             Type::Record(fields) => fields.iter().any(|(_, t)| self.occurs(v, t, max_level)),
             Type::Sum(sum) => sum.args.iter().any(|t| self.occurs(v, t, max_level)),
+            Type::Newtype(newtype) => newtype.args.iter().any(|t| self.occurs(v, t, max_level)),
             Type::Fn { params, ret, .. } => {
                 params.iter().any(|p| self.occurs(v, p, max_level))
                     || self.occurs(v, ret, max_level)
@@ -678,6 +747,7 @@ impl Infer {
             Type::Tuple(elems) => elems.iter().for_each(|e| self.collect_free(e, out)),
             Type::Record(fields) => fields.iter().for_each(|(_, t)| self.collect_free(t, out)),
             Type::Sum(sum) => sum.args.iter().for_each(|t| self.collect_free(t, out)),
+            Type::Newtype(newtype) => newtype.args.iter().for_each(|t| self.collect_free(t, out)),
             Type::Fn { params, ret, .. } => {
                 params.iter().for_each(|p| self.collect_free(p, out));
                 self.collect_free(ret, out);
@@ -702,7 +772,13 @@ impl Infer {
             .into_iter()
             .filter(|v| self.vars[v.0 as usize].level > level)
             .collect();
-        Scheme { vars, ty }
+        let mut bounds = Vec::new();
+        for &v in &vars {
+            for bound in &self.vars[v.0 as usize].bounds {
+                bounds.push((v, bound.clone()));
+            }
+        }
+        Scheme { vars, ty, bounds }
     }
 
     /// 实例化：量化变量换成当前层级的新变量（来源 `origin`，用于诊断）。
@@ -715,6 +791,23 @@ impl Infer {
             let fresh = self.fresh_here(span, origin.clone());
             map.insert(v, fresh);
         }
+        for (v, bound) in &scheme.bounds {
+            let Some(&fresh) = map.get(v) else {
+                continue;
+            };
+            let ty = rewrite(&bound.ty, &mut |leaf| match leaf {
+                Type::Var(v) => match self.resolve_var(*v) {
+                    Type::Var(root) => map.get(&root).copied().map(Type::Var),
+                    _ => None,
+                },
+                _ => None,
+            });
+            self.vars[fresh.0 as usize].bounds.push(TypeBound {
+                kind: bound.kind,
+                ty,
+                span: bound.span,
+            });
+        }
         rewrite(&scheme.ty, &mut |leaf| match leaf {
             Type::Var(v) => match self.resolve_var(*v) {
                 Type::Var(root) => map.get(&root).copied().map(Type::Var),
@@ -726,6 +819,7 @@ impl Infer {
 
     /// 把显式类型变量换成当前层级的新变量：相互递归的 SCC 内引用同一成员时，只实例化
     /// 签名里的显式变量，推断出来的部分（省略的返回类型）保持共享的单态。
+    #[cfg(test)]
     pub fn instantiate_rigids(
         &mut self,
         t: &Type,
@@ -733,28 +827,50 @@ impl Infer {
         span: Span,
         origin: VarOrigin,
     ) -> Type {
+        self.instantiate_rigids_with_map(t, rigids, span, origin).0
+    }
+
+    pub fn instantiate_rigids_with_map(
+        &mut self,
+        t: &Type,
+        rigids: &[RigidVar],
+        span: Span,
+        origin: VarOrigin,
+    ) -> (Type, HashMap<u32, TVar>) {
         if rigids.is_empty() {
-            return t.clone();
+            return (t.clone(), HashMap::new());
         }
         let mut map: HashMap<u32, TVar> = HashMap::with_capacity(rigids.len());
         for r in rigids {
             let fresh = self.fresh_here(span, origin.clone());
             map.insert(r.id, fresh);
         }
-        rewrite(t, &mut |leaf| match leaf {
+        let ty = rewrite(t, &mut |leaf| match leaf {
             Type::Rigid(r) => map.get(&r.id).map(|v| Type::Var(*v)),
             _ => None,
-        })
+        });
+        (ty, map)
     }
 
     /// 把显式类型变量换成推断变量（声明检查完、要量化时用）。只换 `rigids` 里的；
     /// 新变量建在 `level` 层，调用方随后在更外层泛化。
+    #[cfg(test)]
     pub fn derigidify(&mut self, t: &Type, rigids: &[RigidVar], level: u32) -> Type {
+        self.derigidify_with_map(t, rigids, level).0
+    }
+
+    /// 同 `derigidify`，并返回 rigid → fresh 的映射供约束一起实例化。
+    pub fn derigidify_with_map(
+        &mut self,
+        t: &Type,
+        rigids: &[RigidVar],
+        level: u32,
+    ) -> (Type, HashMap<u32, TVar>) {
         if rigids.is_empty() {
-            return t.clone();
+            return (t.clone(), HashMap::new());
         }
         let mut map: HashMap<u32, TVar> = HashMap::new();
-        rewrite(t, &mut |leaf| match leaf {
+        let ty = rewrite(t, &mut |leaf| match leaf {
             Type::Rigid(r) => {
                 let id = r.id;
                 if !rigids.contains(r) {
@@ -777,7 +893,8 @@ impl Infer {
                 Some(Type::Var(v))
             }
             _ => None,
-        })
+        });
+        (ty, map)
     }
 
     /// 诊断显示：解析替换，未绑定的推断变量按出现顺序命名 `?a`、`?b`……；显式变量用源码
@@ -813,6 +930,14 @@ impl Infer {
             Type::Sum(sum) => {
                 let mut out = sum.name.to_string();
                 for arg in &sum.args {
+                    out.push(' ');
+                    out.push_str(&self.fmt(arg, namer));
+                }
+                out
+            }
+            Type::Newtype(newtype) => {
+                let mut out = newtype.name.to_string();
+                for arg in &newtype.args {
                     out.push(' ');
                     out.push_str(&self.fmt(arg, namer));
                 }
@@ -854,6 +979,11 @@ pub fn rewrite(t: &Type, leaf: &mut dyn FnMut(&Type) -> Option<Type>) -> Type {
             sum.id,
             &sum.name,
             sum.args.iter().map(|a| rewrite(a, leaf)).collect(),
+        )),
+        Type::Newtype(newtype) => Type::Newtype(NewtypeType::new(
+            newtype.id,
+            &newtype.name,
+            newtype.args.iter().map(|a| rewrite(a, leaf)).collect(),
         )),
         Type::Fn {
             params,
@@ -1314,6 +1444,7 @@ mod tests {
         let scheme = Scheme {
             vars: vec![a],
             ty: Type::Tuple(vec![Type::Var(a), Type::Int, Type::list(Type::Var(a))]),
+            bounds: Vec::new(),
         };
         let out = inf.instantiate(&scheme, span(), VarOrigin::Ref("`id`".into()));
         let Type::Tuple(parts) = &out else { panic!() };

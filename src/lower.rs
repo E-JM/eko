@@ -15,12 +15,22 @@ use num_bigint::BigInt;
 
 use crate::ast::*;
 use crate::bytecode::{BytecodeProgram, Chunk, Instr};
+use crate::check::{CallHints, CallTarget};
 use crate::diagnostic::{codes, Diagnostic};
-use crate::resolve::Resolution;
+use crate::resolve::{Resolution, TypeOwner};
 use crate::span::Span;
 use crate::value::Value;
 
+#[cfg(test)]
 pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Vec<Diagnostic>) {
+    lower_with_hints(program, resolution, &CallHints::default())
+}
+
+pub fn lower_with_hints(
+    program: &Program,
+    resolution: &Resolution,
+    hints: &CallHints,
+) -> (BytecodeProgram, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut lambdas: Vec<Chunk> = Vec::new();
     let mut functions = Vec::with_capacity(program.decls.len());
@@ -30,6 +40,7 @@ pub fn lower(program: &Program, resolution: &Resolution) -> (BytecodeProgram, Ve
             program.decls.len(),
             &program.decls,
             resolution,
+            hints,
             &mut diagnostics,
             &mut lambdas,
         );
@@ -75,6 +86,7 @@ struct FuncBuilder<'a> {
     decl_count: usize,
     decls: &'a [Decl],
     resolution: &'a Resolution,
+    hints: &'a CallHints,
     diagnostics: &'a mut Vec<Diagnostic>,
     /// 编译过程中发现的 lambda chunk，按完成顺序追加（嵌套的先于外层的完成）。
     lambdas: &'a mut Vec<Chunk>,
@@ -86,6 +98,7 @@ impl<'a> FuncBuilder<'a> {
         decl_count: usize,
         decls: &'a [Decl],
         resolution: &'a Resolution,
+        hints: &'a CallHints,
         diagnostics: &'a mut Vec<Diagnostic>,
         lambdas: &'a mut Vec<Chunk>,
     ) -> FuncBuilder<'a> {
@@ -101,6 +114,7 @@ impl<'a> FuncBuilder<'a> {
             decl_count,
             decls,
             resolution,
+            hints,
             diagnostics,
             lambdas,
         }
@@ -283,6 +297,7 @@ impl<'a> FuncBuilder<'a> {
             self.decl_count,
             self.decls,
             self.resolution,
+            self.hints,
             &mut *self.diagnostics,
             &mut *self.lambdas,
         );
@@ -312,6 +327,57 @@ impl<'a> FuncBuilder<'a> {
     /// 调用：顶层函数的直接调用发 `Call` / `TailCall`；其余（局部、lambda、表达式）
     /// 先求出闭包值，发 `CallIndirect` / `TailCallIndirect`。
     fn call(&mut self, span: Span, callee: &Expr, args: &[Expr], tail: bool) {
+        if let ExprKind::Member { obj, .. } = &callee.kind {
+            if let Some(target) = self.hints.targets.get(&callee.span).copied() {
+                if let CallTarget::Local(local) = target {
+                    let slot = self.existing_slot(local, callee.span);
+                    self.emit(Instr::LoadLocal(slot), callee.span);
+                    self.expr(obj);
+                    for arg in args {
+                        self.expr(arg);
+                    }
+                    let instr = if tail {
+                        Instr::TailCallIndirect {
+                            argc: args.len() as u32 + 1,
+                        }
+                    } else {
+                        Instr::CallIndirect {
+                            argc: args.len() as u32 + 1,
+                        }
+                    };
+                    self.emit(instr, span);
+                    return;
+                }
+                self.expr(obj);
+                for arg in args {
+                    self.expr(arg);
+                }
+                let argc = args.len() as u32 + 1;
+                match target {
+                    CallTarget::Method(def) | CallTarget::Free(def) => {
+                        let instr = if tail {
+                            Instr::TailCall {
+                                target: def.0 as u32,
+                                argc,
+                            }
+                        } else {
+                            Instr::Call {
+                                target: def.0 as u32,
+                                argc,
+                            }
+                        };
+                        self.emit(instr, span);
+                    }
+                    CallTarget::Builtin(op) => {
+                        self.emit(Instr::Builtin { op, argc }, span);
+                    }
+                    CallTarget::Local(_) => {
+                        self.internal(span, "局部 UFCS 候选没有走间接调用");
+                    }
+                }
+                return;
+            }
+        }
         match callee.kind {
             ExprKind::Var(Var::Top(def)) if matches!(self.decls[def.0].kind, DeclKind::Func(_)) => {
                 for arg in args {
@@ -371,7 +437,8 @@ impl<'a> FuncBuilder<'a> {
                     e.span,
                 );
             }
-            // 构造器应用：恰好一个实参（检查器保证），值就是载荷。
+            // 构造器应用：和类型构造标签 + 载荷；newtype 构造器只编译载荷，
+            // 牌子在检查结束后完全擦除（M6）。
             ExprKind::Call { callee, args }
                 if matches!(callee.kind, ExprKind::Var(Var::Ctor(_))) =>
             {
@@ -381,15 +448,17 @@ impl<'a> FuncBuilder<'a> {
                 match &args[..] {
                     [arg] => {
                         self.expr(arg);
-                        let name = self.ctor_name(ctor);
-                        self.emit(
-                            Instr::MakeVariant {
-                                ctor: ctor.0,
-                                name,
-                                payload: true,
-                            },
-                            e.span,
-                        );
+                        if !self.resolution.ctors[ctor.0 as usize].transparent {
+                            let name = self.ctor_name(ctor);
+                            self.emit(
+                                Instr::MakeVariant {
+                                    ctor: ctor.0,
+                                    name,
+                                    payload: true,
+                                },
+                                e.span,
+                            );
+                        }
                     }
                     _ => self.internal(e.span, "构造器应用的实参数与检查器不一致"),
                 }
@@ -564,6 +633,19 @@ impl<'a> FuncBuilder<'a> {
                 }
                 self.emit(Instr::MakeRecord(fields.len() as u32), e.span);
             }
+            ExprKind::With { obj, fields } => {
+                self.expr(obj);
+                let mut sorted: Vec<&RecordField> = fields.iter().collect();
+                sorted.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+                for field in sorted {
+                    self.const_(
+                        Value::Str(Rc::from(field.name.name.as_str())),
+                        field.name.span,
+                    );
+                    self.expr(&field.value);
+                }
+                self.emit(Instr::UpdateRecord(fields.len() as u32), e.span);
+            }
             ExprKind::Member { obj, name } => {
                 // 检查器保证 obj 是记录且字段存在（其余 `.` 已在 E4001 拒绝）。
                 self.expr(obj);
@@ -629,6 +711,33 @@ impl<'a> FuncBuilder<'a> {
                 }
                 None => self.internal(pat.span, "模式绑定没有经过名称解析"),
             },
+            PatternKind::Typed { ty, local, .. } => {
+                let Some(ctors) = type_pattern_ctors(self.resolution, self.decls, ty) else {
+                    self.internal(ty.span, "类型分组模式没有经过类型检查");
+                    return;
+                };
+                let mut passed = Vec::new();
+                for ctor in &ctors {
+                    self.emit(Instr::LoadLocal(slot), pat.span);
+                    self.emit(Instr::TestCtor(ctor.0), pat.span);
+                    let next = self.emit_jump(Instr::JumpIfFalse(0), pat.span);
+                    passed.push(self.emit_jump(Instr::Jump(0), pat.span));
+                    self.patch(next);
+                }
+                let failed = self.emit_jump(Instr::Jump(0), pat.span);
+                fails.push(failed);
+                for pass in passed {
+                    self.patch(pass);
+                }
+                match local {
+                    Some(id) => {
+                        let target = self.slot(*id);
+                        self.emit(Instr::LoadLocal(slot), pat.span);
+                        self.emit(Instr::StoreLocal(target), pat.span);
+                    }
+                    None => self.internal(pat.span, "类型分组模式没有经过名称解析"),
+                }
+            }
             PatternKind::Lit(lit) => {
                 self.emit(Instr::LoadLocal(slot), pat.span);
                 self.lit_const(lit, pat.span);
@@ -844,6 +953,12 @@ fn collect_used_expr(expr: &Expr, out: &mut Vec<LocalId>) {
                 collect_used_expr(&f.value, out);
             }
         }
+        ExprKind::With { obj, fields } => {
+            collect_used_expr(obj, out);
+            for field in fields {
+                collect_used_expr(&field.value, out);
+            }
+        }
         ExprKind::Lit(_)
         | ExprKind::Name(_)
         | ExprKind::Var(Var::Top(_))
@@ -874,10 +989,80 @@ fn collect_declared_block(block: &Block, out: &mut HashSet<LocalId>) {
     }
 }
 
+/// 类型分组模式的运行时标签集合。上行是恒等，所以直接测试原构造器 CtorId；
+/// 裸变体递归展开并去重，不需要运行时类型字典。
+fn type_pattern_ctors(
+    resolution: &Resolution,
+    decls: &[Decl],
+    ty: &crate::ast::Type,
+) -> Option<Vec<CtorId>> {
+    fn owner_ctors(
+        resolution: &Resolution,
+        decls: &[Decl],
+        owner: TypeOwner,
+        visiting: &mut Vec<DefId>,
+        out: &mut Vec<CtorId>,
+    ) -> Option<()> {
+        match owner {
+            TypeOwner::Option => out.extend([builtin_ctor::NONE, builtin_ctor::SOME]),
+            TypeOwner::Result => out.extend([builtin_ctor::OK, builtin_ctor::ERR]),
+            TypeOwner::IntErr => out.extend([
+                builtin_ctor::DIV_BY_ZERO,
+                builtin_ctor::REM_BY_ZERO,
+                builtin_ctor::NOT_INT,
+            ]),
+            TypeOwner::User(def) => {
+                if visiting.contains(&def) {
+                    return Some(());
+                }
+                visiting.push(def);
+                out.extend(
+                    resolution
+                        .ctors
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ctor)| ctor.owner == TypeOwner::User(def))
+                        .map(|(i, _)| CtorId(i as u32)),
+                );
+                // 上面只收直接构造器；裸变体沿类型声明递归。
+                let DeclKind::Type(decl) = &decls[def.0].kind else {
+                    visiting.pop();
+                    return None;
+                };
+                for variant in &decl.variants {
+                    let Some(&child) = resolution.types.get(&variant.name.name) else {
+                        continue;
+                    };
+                    if variant.payload.is_none() && child != TypeOwner::User(def) {
+                        owner_ctors(resolution, decls, child, visiting, out)?;
+                    }
+                }
+                visiting.pop();
+            }
+        }
+        Some(())
+    }
+
+    let owner = match &ty.kind {
+        TypeKind::Name(name) | TypeKind::App { head: name, .. } => {
+            resolution.types.get(&name.name).copied()?
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    owner_ctors(resolution, decls, owner, &mut Vec::new(), &mut out)?;
+    out.sort_by_key(|id| id.0);
+    out.dedup();
+    Some(out)
+}
+
 /// 模式里引入的全部绑定。
 fn pattern_locals(pattern: &Pattern, out: &mut HashSet<LocalId>) {
     match &pattern.kind {
         PatternKind::Binding {
+            local: Some(id), ..
+        }
+        | PatternKind::Typed {
             local: Some(id), ..
         } => {
             out.insert(*id);
@@ -898,7 +1083,8 @@ fn pattern_locals(pattern: &Pattern, out: &mut HashSet<LocalId>) {
         PatternKind::Wild
         | PatternKind::Lit(_)
         | PatternKind::Error
-        | PatternKind::Binding { .. } => {}
+        | PatternKind::Binding { .. }
+        | PatternKind::Typed { .. } => {}
     }
 }
 
@@ -963,6 +1149,12 @@ fn collect_declared_expr(expr: &Expr, out: &mut HashSet<LocalId>) {
         ExprKind::Record(fields) => {
             for f in fields {
                 collect_declared_expr(&f.value, out);
+            }
+        }
+        ExprKind::With { obj, fields } => {
+            collect_declared_expr(obj, out);
+            for field in fields {
+                collect_declared_expr(&field.value, out);
             }
         }
         // 嵌套 lambda 的绑定归它自己的帧，这里不算。

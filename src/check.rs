@@ -14,17 +14,18 @@
 //! 变量到声明结束仍没被任何东西约束，报 E3007 并指到那个字面量，不生成无意义的多态值。
 //!
 //! 所有用户错误在这里都是 `Diagnostic`；类型已报错的子树返回 `Type::Error`，不再级联。
-//! 没有隐式上行（M6）：合一只有等式，检查位唯一的放宽是函数类型的效应子类型。
+//! M6 加入 newtype、表示边与裸变体边、方差、类型变量边界、错误平铺和 UFCS。
+//! 合一始终只有等式；检查位、相等比较、`<-` 与 UFCS 才查询上行。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diagnostic::{codes, Diagnostic};
-use crate::resolve::{CtorDecl, Resolution, TypeOwner};
+use crate::resolve::{builtin_fn, CtorDecl, Resolution, TypeOwner};
 use crate::span::Span;
 use crate::types::{
-    substitute_rigids, Effect, Infer, RigidVar, Scheme, SumId, SumType, TVar, Type, UnifyError,
-    VarOrigin,
+    rewrite, substitute_rigids, BoundKind, Effect, Infer, NewtypeType, RigidVar, Scheme, SumId,
+    SumType, TVar, Type, TypeBound, UnifyError, VarOrigin,
 };
 
 /// 变体的载荷类型（用户类型；内建的由检查器按类型参数现算）。类型参数以 `Type::Rigid`
@@ -44,6 +45,41 @@ enum FnContent {
     Data,
     Unknown,
     Function,
+}
+
+/// 类型参数的方差。`Bivariant` 是尚未出现 / 未使用的 bottom；逆变递归等不稳定的
+/// 声明会安全地落成 `Invariant` 并得到诊断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variance {
+    Bivariant,
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl Variance {
+    /// 嵌套位置组合：函数参数翻一次，不变位置吸收一切。
+    fn compose(self, nested: Variance) -> Variance {
+        use Variance::*;
+        match (self, nested) {
+            (Bivariant, _) | (_, Bivariant) => Bivariant,
+            (Invariant, _) | (_, Invariant) => Invariant,
+            (Covariant, v) | (v, Covariant) => v,
+            (Contravariant, Contravariant) => Covariant,
+        }
+    }
+
+    /// 同一参数的多个出现取并；协变与逆变同时出现就是不变。
+    fn join(self, other: Variance) -> Variance {
+        use Variance::*;
+        match (self, other) {
+            (Bivariant, v) | (v, Bivariant) => v,
+            (Invariant, _) | (_, Invariant) => Invariant,
+            (Covariant, Covariant) => Covariant,
+            (Contravariant, Contravariant) => Contravariant,
+            (Covariant, Contravariant) | (Contravariant, Covariant) => Invariant,
+        }
+    }
 }
 
 impl FnContent {
@@ -105,7 +141,24 @@ impl TyScope {
     }
 }
 
-pub fn check(program: &Program, resolution: &Resolution) -> Vec<Diagnostic> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallTarget {
+    Method(DefId),
+    Free(DefId),
+    Local(LocalId),
+    Builtin(Builtin),
+}
+
+/// 类型检查选择的 UFCS 调用目标；key 是 callee `x.f` 的 Span。
+#[derive(Default, Debug)]
+pub struct CallHints {
+    pub targets: HashMap<Span, CallTarget>,
+}
+
+pub fn check_with_hints(
+    program: &Program,
+    resolution: &Resolution,
+) -> (Vec<Diagnostic>, CallHints) {
     let n = program.decls.len();
     let mut checker = Checker {
         decls: &program.decls,
@@ -121,9 +174,21 @@ pub fn check(program: &Program, resolution: &Resolution) -> Vec<Diagnostic> {
         decl_rigids: vec![Vec::new(); n],
         decl_scopes: vec![TyScope::new(false, String::new()); n],
         type_param_rigids: vec![Vec::new(); n],
+        newtype_reprs: vec![None; n],
         payload_types: vec![None; n],
+        variances: program
+            .decls
+            .iter()
+            .map(|decl| match &decl.kind {
+                DeclKind::Type(ty) => vec![Variance::Covariant; ty.params.len()],
+                _ => Vec::new(),
+            })
+            .collect(),
         ty_vars: Vec::new(),
         poisoned: HashSet::new(),
+        rigid_bounds: HashMap::new(),
+        rigid_instances: Vec::new(),
+        bound_errors: HashSet::new(),
         literals: Vec::new(),
         reported: HashSet::new(),
         out: vec![Vec::new(); n],
@@ -132,11 +197,18 @@ pub fn check(program: &Program, resolution: &Resolution) -> Vec<Diagnostic> {
         effect: Effect::PURE,
         abort_sites: Vec::new(),
         current_ret: None,
+        hints: CallHints::default(),
     };
     checker.type_declarations(program);
     checker.signatures(program);
     checker.bodies(program);
-    checker.out.into_iter().flatten().collect()
+    let hints = std::mem::take(&mut checker.hints);
+    (checker.out.into_iter().flatten().collect(), hints)
+}
+
+#[cfg(test)]
+pub fn check(program: &Program, resolution: &Resolution) -> Vec<Diagnostic> {
+    check_with_hints(program, resolution).0
 }
 
 struct Checker<'a> {
@@ -158,12 +230,22 @@ struct Checker<'a> {
     decl_scopes: Vec<TyScope>,
     /// 类型声明的参数（按 `DefId`；非类型声明为空）。
     type_param_rigids: Vec<Vec<RigidVar>>,
+    /// newtype 声明（按 `DefId`）→ 已解析的表示类型；和类型与其他声明为 `None`。
+    newtype_reprs: Vec<Option<Type>>,
     /// 类型声明（按 `DefId`）→ 每个变体的载荷类型（模板，参数是 rigid）。
     payload_types: Vec<Option<Vec<Option<PayloadType>>>>,
+    /// 用户类型每个声明参数的方差，按声明顺序。
+    variances: Vec<Vec<Variance>>,
     /// 类型变量作用域栈。
     ty_vars: Vec<TyScope>,
     /// 已经在一次失败合一里出现过的显式类型变量：同一声明里再拿它比较不再报（防级联）。
     poisoned: HashSet<u32>,
+    /// 函数签名里的 rigid → 定义体收集到的上行约束。
+    rigid_bounds: HashMap<u32, Vec<TypeBound>>,
+    /// SCC 内 `(被引用的 rigid, fresh 实例)`；声明体全部检查后再传播后到的约束。
+    rigid_instances: Vec<(RigidVar, TVar)>,
+    /// 已报告的实例化约束错误，避免等价类里多个变量重复报同一原因。
+    bound_errors: HashSet<String>,
     /// 当前声明里由字面量引入的推断变量（E3007 的候选）。
     literals: Vec<TVar>,
     /// 当前声明里已经报过 E3007 的等价类。
@@ -179,6 +261,7 @@ struct Checker<'a> {
     abort_sites: Vec<(Span, String)>,
     /// 当前函数 / lambda 的返回类型；`<-` 据此检查能否原样提前返回。顶层值为 `None`。
     current_ret: Option<Type>,
+    hints: CallHints,
 }
 
 impl Checker<'_> {
@@ -187,6 +270,16 @@ impl Checker<'_> {
     fn error(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::error(code, span, message));
+    }
+
+    fn internal(&mut self, span: Span, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::internal(codes::INTERNAL, Some(span), message));
+    }
+
+    fn warning(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::warning(code, span, message));
     }
 
     fn unsupported(&mut self, span: Span, feature: impl AsRef<str>) {
@@ -268,6 +361,228 @@ impl Checker<'_> {
         let v = self.infer.fresh_here(span, origin);
         self.literals.push(v);
         v
+    }
+
+    fn record_rigid_bound(&mut self, rigid: &RigidVar, kind: BoundKind, ty: &Type, span: Span) {
+        let bounds = self.rigid_bounds.entry(rigid.id).or_default();
+        let ty = self.infer.resolve(ty);
+        if !bounds
+            .iter()
+            .any(|b| b.kind == kind && self.infer.resolve(&b.ty) == ty)
+        {
+            bounds.push(TypeBound { kind, ty, span });
+        }
+    }
+
+    /// 定义处拒绝明显矛盾的 rigid 约束。单个上界不在定义处猜具体类型；
+    /// 真正的实例化检查发生在调用点。
+    fn validate_rigid_bounds(&mut self, def: DefId) {
+        for rigid in self.decl_rigids[def.0].clone() {
+            let bounds = self
+                .rigid_bounds
+                .get(&rigid.id)
+                .cloned()
+                .unwrap_or_default();
+            let upper: Vec<&TypeBound> = bounds
+                .iter()
+                .filter(|b| b.kind == BoundKind::Upper)
+                .collect();
+            let lower: Vec<&TypeBound> = bounds
+                .iter()
+                .filter(|b| b.kind == BoundKind::Lower)
+                .collect();
+            for (i, a) in upper.iter().enumerate() {
+                for b in upper.iter().skip(i + 1) {
+                    let at = self.infer.resolve(&a.ty);
+                    let bt = self.infer.resolve(&b.ty);
+                    if !self.is_subtype(&at, &bt) && !self.is_subtype(&bt, &at) {
+                        let (a_show, b_show) = self.show2(&at, &bt);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            b.span,
+                            format!(
+                                "类型变量 `{}` 的上界约束矛盾：同时要求 `{a_show}` 与 `{b_show}`",
+                                rigid.name
+                            ),
+                        );
+                    }
+                }
+            }
+            for low in &lower {
+                let free = self.infer.free_vars(&low.ty);
+                if !free.is_empty() {
+                    let shown = self.show(&low.ty);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        low.span,
+                        format!(
+                            "类型变量 `{}` 的下界 `{shown}` 仍含未确定的类型变量；写明确返回类型或拆开多态递归",
+                            rigid.name
+                        ),
+                    );
+                    continue;
+                }
+                for high in &upper {
+                    let lt = self.infer.resolve(&low.ty);
+                    let ht = self.infer.resolve(&high.ty);
+                    if !self.is_subtype(&lt, &ht) {
+                        let (l, h) = self.show2(&lt, &ht);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            high.span,
+                            format!(
+                                "类型变量 `{}` 的约束矛盾：需要 `{l} <: {h}`，但这条上行不成立",
+                                rigid.name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn propagate_rigid_instances(&mut self) {
+        for _ in 0..=self.rigid_instances.len() {
+            let before: usize = self.rigid_bounds.values().map(Vec::len).sum::<usize>()
+                + self
+                    .infer
+                    .vars
+                    .iter()
+                    .map(|v| v.bounds.len())
+                    .sum::<usize>();
+            let instances = self.rigid_instances.clone();
+            for (source, fresh) in instances {
+                let bounds = self
+                    .rigid_bounds
+                    .get(&source.id)
+                    .cloned()
+                    .unwrap_or_default();
+                for bound in bounds {
+                    let exists = self.infer.vars[fresh.0 as usize].bounds.iter().any(|b| {
+                        b.kind == bound.kind
+                            && self.infer.resolve(&b.ty) == self.infer.resolve(&bound.ty)
+                    });
+                    if !exists {
+                        self.infer.vars[fresh.0 as usize].bounds.push(bound.clone());
+                    }
+                    let actual = self.infer.resolve(&Type::Var(fresh));
+                    if let Type::Rigid(target) = actual {
+                        self.record_rigid_bound(&target, bound.kind, &bound.ty, bound.span);
+                    }
+                }
+            }
+            let after: usize = self.rigid_bounds.values().map(Vec::len).sum::<usize>()
+                + self
+                    .infer
+                    .vars
+                    .iter()
+                    .map(|v| v.bounds.len())
+                    .sum::<usize>();
+            if after == before {
+                break;
+            }
+        }
+    }
+
+    /// 调用点：fresh 变量合一成具体类型后，检查从方案实例化来的全部边界。
+    fn validate_instantiated_bounds(&mut self) {
+        for i in 0..self.infer.vars.len() {
+            let v = TVar(i as u32);
+            let actual = self.infer.resolve(&Type::Var(v));
+            if let Type::Rigid(rigid) = &actual {
+                let bounds = self.infer.info(v).bounds.clone();
+                for bound in bounds {
+                    self.record_rigid_bound(rigid, bound.kind, &bound.ty, bound.span);
+                }
+                continue;
+            }
+            if matches!(actual, Type::Var(_) | Type::Error | Type::Abort) {
+                continue;
+            }
+            let info = self.infer.info(v).clone();
+            for bound in info.bounds {
+                let bound_ty = self.infer.resolve(&bound.ty);
+                if matches!(
+                    bound_ty,
+                    Type::Var(_) | Type::Rigid(_) | Type::Error | Type::Abort
+                ) {
+                    continue;
+                }
+                let (from, to, relation) = match bound.kind {
+                    BoundKind::Upper => (&actual, &bound_ty, "<:"),
+                    BoundKind::Lower => (&bound_ty, &actual, "<:"),
+                };
+                if self.is_subtype(from, to) {
+                    continue;
+                }
+                let (from_show, to_show) = self.show2(from, to);
+                let key = format!(
+                    "{}:{:?}:{from_show}:{to_show}:{}",
+                    info.span.start, bound.kind, bound.span.start
+                );
+                if !self.bound_errors.insert(key) {
+                    continue;
+                }
+                let diag = Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    info.span,
+                    format!("泛型实例化不满足约束：需要 `{from_show} {relation} {to_show}`"),
+                )
+                .with_label(bound.span, "这个约束来自泛型定义体")
+                .with_help("更换实参类型，或给函数写明确的具体类型签名");
+                self.diagnostics.push(diag);
+            }
+        }
+    }
+
+    fn validate_scheme_bound_cycles(&mut self, scheme: &Scheme) {
+        fn reaches(
+            current: TVar,
+            target: TVar,
+            edges: &HashMap<TVar, Vec<TVar>>,
+            visiting: &mut HashSet<TVar>,
+        ) -> bool {
+            if current == target {
+                return true;
+            }
+            if !visiting.insert(current) {
+                return false;
+            }
+            let found = edges
+                .get(&current)
+                .into_iter()
+                .flatten()
+                .any(|next| reaches(*next, target, edges, visiting));
+            visiting.remove(&current);
+            found
+        }
+
+        let mut edges: HashMap<TVar, Vec<TVar>> = HashMap::new();
+        for (var, bound) in &scheme.bounds {
+            edges.insert(*var, self.infer.free_vars(&bound.ty));
+        }
+        let mut reported = HashSet::new();
+        for (var, bound) in &scheme.bounds {
+            if reported.contains(var) {
+                continue;
+            }
+            let cyclic = edges
+                .get(var)
+                .into_iter()
+                .flatten()
+                .any(|next| reaches(*next, *var, &edges, &mut HashSet::new()));
+            if cyclic {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    bound.span,
+                    format!(
+                        "类型变量 `{}` 的上行约束形成循环，没有可实例化的有限答案",
+                        self.show(&Type::Var(*var))
+                    ),
+                );
+                reported.insert(*var);
+            }
+        }
     }
 
     /// 记一处中止效应。
@@ -358,7 +673,12 @@ impl Checker<'_> {
                         );
                         return Type::Error;
                     }
-                    return self.sum_type(owner, other, Vec::new());
+                    return match owner {
+                        TypeOwner::User(def) if self.is_newtype(def) => {
+                            Type::newtype(def, other, Vec::new())
+                        }
+                        _ => self.sum_type(owner, other, Vec::new()),
+                    };
                 }
                 if !name.is_upper() {
                     return match self.lookup_type_var(other) {
@@ -417,6 +737,52 @@ impl Checker<'_> {
         )
         .with_help(help);
         self.diagnostics.push(diag);
+    }
+
+    fn is_newtype(&self, def: DefId) -> bool {
+        matches!(
+            &self.decls[def.0].kind,
+            DeclKind::Type(TypeDecl {
+                representation: Some(_),
+                ..
+            })
+        )
+    }
+
+    fn instantiate_newtype_repr(&self, newtype: &NewtypeType) -> Option<Type> {
+        self.newtype_reprs[newtype.id.0].as_ref().map(|repr| {
+            substitute_rigids(repr, &self.type_param_rigids[newtype.id.0], &newtype.args)
+        })
+    }
+
+    fn flatten_owner(&self, parent: DefId, variant: &Variant) -> Option<TypeOwner> {
+        if variant.payload.is_some() {
+            return None;
+        }
+        self.resolution
+            .types
+            .get(&variant.name.name)
+            .copied()
+            .filter(|owner| *owner != TypeOwner::User(parent))
+    }
+
+    fn closed_owner_type(&self, owner: TypeOwner) -> Option<Type> {
+        if self.type_arity(owner) != 0 {
+            return None;
+        }
+        match owner {
+            TypeOwner::Option => Some(self.sum_type(TypeOwner::Option, "Option", Vec::new())),
+            TypeOwner::Result => Some(self.sum_type(TypeOwner::Result, "Result", Vec::new())),
+            TypeOwner::IntErr => Some(self.sum_type(TypeOwner::IntErr, "IntErr", Vec::new())),
+            TypeOwner::User(def) if self.is_newtype(def) => {
+                Some(Type::newtype(def, &self.decls[def.0].name.name, Vec::new()))
+            }
+            TypeOwner::User(def) => Some(self.sum_type(
+                TypeOwner::User(def),
+                &self.decls[def.0].name.name,
+                Vec::new(),
+            )),
+        }
     }
 
     fn type_arity(&self, owner: TypeOwner) -> usize {
@@ -492,7 +858,10 @@ impl Checker<'_> {
             return Type::Error;
         }
         let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
-        self.sum_type(owner, head_name, args)
+        match owner {
+            TypeOwner::User(def) if self.is_newtype(def) => Type::newtype(def, head_name, args),
+            _ => self.sum_type(owner, head_name, args),
+        }
     }
 
     /// 和类型应用。参数里有 `Error` 时整体仍是该和类型（不级联），参数照常保存。
@@ -569,7 +938,11 @@ impl Checker<'_> {
                         Type::Var(make(self, origin))
                     })
                     .collect();
-                self.sum_type(owner, &owner_name, args)
+                if self.is_newtype(def) {
+                    Type::newtype(def, &owner_name, args)
+                } else {
+                    self.sum_type(owner, &owner_name, args)
+                }
             }
         }
     }
@@ -648,7 +1021,24 @@ impl Checker<'_> {
         fn visit(checker: &Checker, ty: &Type, visiting: &mut Vec<DefId>) -> FnContent {
             match ty {
                 Type::Fn { .. } => FnContent::Function,
-                Type::Var(_) | Type::Rigid(_) => FnContent::Unknown,
+                Type::Var(_) => FnContent::Unknown,
+                Type::Rigid(r) => {
+                    let upper = checker
+                        .rigid_bounds
+                        .get(&r.id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|b| b.kind == BoundKind::Upper)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if upper.is_empty() {
+                        FnContent::Unknown
+                    } else {
+                        upper.iter().fold(FnContent::Data, |out, bound| {
+                            out.join(visit(checker, &bound.ty, visiting))
+                        })
+                    }
+                }
                 Type::List(elem) => visit(checker, elem, visiting),
                 Type::Tuple(elems) => elems.iter().fold(FnContent::Data, |out, t| {
                     out.join(visit(checker, t, visiting))
@@ -656,6 +1046,21 @@ impl Checker<'_> {
                 Type::Record(fields) => fields.iter().fold(FnContent::Data, |out, (_, t)| {
                     out.join(visit(checker, t, visiting))
                 }),
+                Type::Newtype(newtype) => {
+                    let mut out = newtype.args.iter().fold(FnContent::Data, |out, t| {
+                        out.join(visit(checker, t, visiting))
+                    });
+                    let def = newtype.id;
+                    if visiting.contains(&def) {
+                        return out;
+                    }
+                    visiting.push(def);
+                    if let Some(repr) = checker.instantiate_newtype_repr(newtype) {
+                        out = out.join(visit(checker, &repr, visiting));
+                    }
+                    visiting.pop();
+                    out
+                }
                 Type::Sum(sum) => {
                     let mut out = sum.args.iter().fold(FnContent::Data, |out, t| {
                         out.join(visit(checker, t, visiting))
@@ -689,6 +1094,16 @@ impl Checker<'_> {
                             out = out.join(content);
                         }
                     }
+                    // 裸变体的值可以是子类型的任意构造器，函数载荷检查也要沿边展开。
+                    if let DeclKind::Type(decl) = &checker.decls[def.0].kind {
+                        for variant in &decl.variants {
+                            if let Some(child) = checker.flatten_owner(def, variant) {
+                                if let Some(child_ty) = checker.closed_owner_type(child) {
+                                    out = out.join(visit(checker, &child_ty, visiting));
+                                }
+                            }
+                        }
+                    }
                     visiting.pop();
                     out
                 }
@@ -706,29 +1121,25 @@ impl Checker<'_> {
 
     /// 构造器属于哪个和类型：被匹配值 / 期望类型是否就是它。
     fn ctor_matches_sum(&self, id: CtorId, sum: &SumType) -> bool {
-        match self.ctor(id).owner {
+        let owner = self.ctor(id).owner;
+        let direct = match owner {
             TypeOwner::Option => sum.id == SumId::Option,
             TypeOwner::Result => sum.id == SumId::Result,
             TypeOwner::IntErr => sum.id == SumId::IntErr,
             TypeOwner::User(def) => sum.id == SumId::User(def),
+        };
+        if direct {
+            return true;
         }
+        self.closed_owner_type(owner)
+            .is_some_and(|child| self.is_subtype(&child, &Type::Sum(sum.clone())))
     }
 
     /// 这个和类型的全部构造器（按声明顺序）；用于穷尽性分析。
     fn sum_ctors(&self, sum: &SumType) -> Vec<CtorId> {
-        let id = sum.id;
         (0..self.resolution.ctors.len() as u32)
             .map(CtorId)
-            .filter(|&c| {
-                let owner = self.ctor(c).owner;
-                match (id, owner) {
-                    (SumId::Option, TypeOwner::Option)
-                    | (SumId::Result, TypeOwner::Result)
-                    | (SumId::IntErr, TypeOwner::IntErr) => true,
-                    (SumId::User(a), TypeOwner::User(b)) => a == b,
-                    _ => false,
-                }
-            })
+            .filter(|&c| self.ctor_matches_sum(c, sum))
             .collect()
     }
 
@@ -779,8 +1190,31 @@ impl Checker<'_> {
                 what: format!("类型 `{}`", decl.name.name),
             };
             self.push_scope(scope);
+            if let Some(representation) = &ty.representation {
+                self.newtype_reprs[i] = Some(self.resolve_type(representation));
+                self.pop_scope();
+                self.end();
+                continue;
+            }
             let mut payloads = Vec::with_capacity(ty.variants.len());
             for variant in &ty.variants {
+                if let Some(child) = self.flatten_owner(def, variant) {
+                    if !ty.params.is_empty() || self.type_arity(child) != 0 {
+                        self.unsupported(
+                            variant.span,
+                            "带泛型参数的裸变体平铺（先写非泛型错误类型）",
+                        );
+                    } else if matches!(child, TypeOwner::User(child_def) if self.is_newtype(child_def))
+                    {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            variant.span,
+                            "裸变体平铺的右边必须是和类型，不能是 newtype",
+                        );
+                    }
+                    payloads.push(None);
+                    continue;
+                }
                 let payload = match &variant.payload {
                     Some(VariantPayload::Positional(t)) => {
                         Some(PayloadType::Positional(self.resolve_type(t)))
@@ -817,6 +1251,149 @@ impl Checker<'_> {
             self.pop_scope();
             self.end();
         }
+        self.infer_variances();
+    }
+
+    /// 从用户类型的表示 / 变体载荷推断方差。普通数据位置协变，函数参数逆变；
+    /// 嵌套用户类型按当前估计组合。正递归会收敛；负递归振荡时拒绝，而不是猜一个
+    /// 可能绕过函数参数安全规则的答案。
+    fn infer_variances(&mut self) {
+        fn occurrence(
+            ty: &Type,
+            target: &RigidVar,
+            position: Variance,
+            current: &[Vec<Variance>],
+        ) -> Variance {
+            match ty {
+                Type::Rigid(r) if r == target => position,
+                Type::Rigid(_) | Type::Var(_) => Variance::Bivariant,
+                Type::List(elem) => occurrence(elem, target, position, current),
+                Type::Tuple(elems) => elems.iter().fold(Variance::Bivariant, |out, ty| {
+                    out.join(occurrence(ty, target, position, current))
+                }),
+                Type::Record(fields) => fields.iter().fold(Variance::Bivariant, |out, (_, ty)| {
+                    out.join(occurrence(ty, target, position, current))
+                }),
+                Type::Fn { params, ret, .. } => {
+                    let contra = position.compose(Variance::Contravariant);
+                    let params = params.iter().fold(Variance::Bivariant, |out, ty| {
+                        out.join(occurrence(ty, target, contra, current))
+                    });
+                    params.join(occurrence(ret, target, position, current))
+                }
+                Type::Sum(sum) => {
+                    sum.args
+                        .iter()
+                        .enumerate()
+                        .fold(Variance::Bivariant, |out, (i, arg)| {
+                            let nested = match sum.id {
+                                SumId::User(def) => current[def.0]
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(Variance::Invariant),
+                                SumId::Option | SumId::Result => Variance::Covariant,
+                                SumId::IntErr => Variance::Invariant,
+                            };
+                            out.join(occurrence(arg, target, position.compose(nested), current))
+                        })
+                }
+                Type::Newtype(newtype) => {
+                    newtype
+                        .args
+                        .iter()
+                        .enumerate()
+                        .fold(Variance::Bivariant, |out, (i, arg)| {
+                            let nested = current[newtype.id.0]
+                                .get(i)
+                                .copied()
+                                .unwrap_or(Variance::Invariant);
+                            out.join(occurrence(arg, target, position.compose(nested), current))
+                        })
+                }
+                Type::Int
+                | Type::Bool
+                | Type::Str
+                | Type::Char
+                | Type::Unit
+                | Type::Abort
+                | Type::Error => Variance::Bivariant,
+            }
+        }
+
+        let count = self.decls.len();
+        let mut stable = false;
+        let mut oscillating = HashSet::new();
+        for round in 0..(count * 2 + 2) {
+            let mut next = self.variances.clone();
+            for (i, decl) in self.decls.iter().enumerate() {
+                let DeclKind::Type(_) = &decl.kind else {
+                    continue;
+                };
+                for (p, rigid) in self.type_param_rigids[i].iter().enumerate() {
+                    let mut variance = Variance::Bivariant;
+                    if let Some(repr) = &self.newtype_reprs[i] {
+                        variance = variance.join(occurrence(
+                            repr,
+                            rigid,
+                            Variance::Covariant,
+                            &self.variances,
+                        ));
+                    }
+                    if let Some(payloads) = &self.payload_types[i] {
+                        for payload in payloads.iter().flatten() {
+                            let types = payload_types(&Some(payload.clone()));
+                            for ty in types {
+                                variance = variance.join(occurrence(
+                                    &ty,
+                                    rigid,
+                                    Variance::Covariant,
+                                    &self.variances,
+                                ));
+                            }
+                        }
+                    }
+                    next[i][p] = variance;
+                }
+            }
+            if next == self.variances {
+                stable = true;
+                break;
+            }
+            if round > count {
+                for (i, values) in next.iter().enumerate() {
+                    for (p, value) in values.iter().enumerate() {
+                        if Some(value) != self.variances[i].get(p) {
+                            oscillating.insert((i, p));
+                        }
+                    }
+                }
+            }
+            self.variances = next;
+        }
+        if stable {
+            return;
+        }
+        for (i, decl) in self.decls.iter().enumerate() {
+            let DeclKind::Type(ty) = &decl.kind else {
+                continue;
+            };
+            for (p_index, p) in ty.params.iter().enumerate() {
+                if !oscillating.contains(&(i, p_index)) {
+                    continue;
+                }
+                self.begin(DefId(i));
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    p.span,
+                    format!(
+                        "类型 `{}` 的参数 `{}` 形成不稳定的逆变递归，无法确定安全方差；把它改到不变位置或拆开递归定义",
+                        decl.name.name, p.name
+                    ),
+                );
+                self.end();
+                self.variances[i][p_index] = Variance::Invariant;
+            }
+        }
     }
 
     /// 第一遍：签名，按源码顺序。每个签名只解析一次，类型名错误只报一次；省略的返回
@@ -834,6 +1411,9 @@ impl Checker<'_> {
             };
             let ty = match &decl.kind {
                 DeclKind::Func(f) => {
+                    if f.owner.is_some() && f.params.is_empty() {
+                        self.error(codes::ARITY, decl.span, "方法至少要有接收者这个第一个参数");
+                    }
                     self.push_scope(TyScope::new(true, what));
                     let params: Vec<Type> =
                         f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
@@ -945,12 +1525,44 @@ impl Checker<'_> {
         ) {
             return;
         }
+        self.propagate_rigid_instances();
+        self.validate_instantiated_bounds();
+        self.validate_rigid_bounds(def);
         let ty = self.infer.resolve(&self.sigs[def.0]);
         let rigids = self.decl_rigids[def.0].clone();
-        let ty = self.infer.derigidify(&ty, &rigids, 1);
+        let (ty, rigid_map) = self.infer.derigidify_with_map(&ty, &rigids, 1);
         // 体已检查并 end 过（缓冲为空）：这里追加，不清 literals / reported，去重靠它们。
         self.current = def;
-        let scheme = self.generalize(&ty, 0);
+        let mut scheme = self.generalize(&ty, 0);
+        for rigid in &rigids {
+            let Some(&var) = rigid_map.get(&rigid.id) else {
+                continue;
+            };
+            if !scheme.vars.contains(&var) {
+                continue;
+            }
+            for bound in self
+                .rigid_bounds
+                .get(&rigid.id)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let bound_ty = rewrite(&bound.ty, &mut |leaf| match leaf {
+                    Type::Rigid(r) => rigid_map.get(&r.id).copied().map(Type::Var),
+                    _ => None,
+                });
+                scheme.bounds.push((
+                    var,
+                    TypeBound {
+                        kind: bound.kind,
+                        ty: bound_ty,
+                        span: bound.span,
+                    },
+                ));
+            }
+        }
+        self.validate_scheme_bound_cycles(&scheme);
+        self.validate_instantiated_bounds();
         self.end();
         self.sigs[def.0] = scheme.ty.clone();
         self.schemes[def.0] = Some(scheme);
@@ -967,7 +1579,33 @@ impl Checker<'_> {
         }
         let ty = self.sigs[def.0].clone();
         let rigids = self.decl_rigids[def.0].clone();
-        self.infer.instantiate_rigids(&ty, &rigids, span, origin)
+        let (ty, map) = self
+            .infer
+            .instantiate_rigids_with_map(&ty, &rigids, span, origin);
+        // SCC 内尚未形成 scheme：约束也随 rigid 实例化，不能只复制类型形状。
+        for rigid in &rigids {
+            let Some(&fresh) = map.get(&rigid.id) else {
+                continue;
+            };
+            self.rigid_instances.push((rigid.clone(), fresh));
+            for bound in self
+                .rigid_bounds
+                .get(&rigid.id)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let bound_ty = rewrite(&bound.ty, &mut |leaf| match leaf {
+                    Type::Rigid(r) => map.get(&r.id).copied().map(Type::Var),
+                    _ => None,
+                });
+                self.infer.vars[fresh.0 as usize].bounds.push(TypeBound {
+                    kind: bound.kind,
+                    ty: bound_ty,
+                    span: bound.span,
+                });
+            }
+        }
+        ty
     }
 
     fn local_ref(&mut self, local: LocalId, span: Span) -> Type {
@@ -1130,7 +1768,7 @@ impl Checker<'_> {
 
     /// `x <- expr` / `_ <- expr`：右边是 `Option T` 或 `Result T E`，绑定 `x: T`；
     /// `None` / `Err` 原样作为当前函数的返回值，所以函数必须返回同形状的类型
-    ///（`Result` 还要同一个错误类型；跨错误类型的平铺在 M6）。
+    ///（`Result` 的错误类型自 M6 起可按上行图平铺）。
     fn check_early_return(&mut self, e: &EarlyReturn) {
         let inferred = self.infer(&e.init);
         let ty = self.infer.resolve(&inferred);
@@ -1212,38 +1850,43 @@ impl Checker<'_> {
                 }
             },
             Some(s) => {
-                // 同形状：载荷类型合一；`Result` 还要同一个错误类型（跨错误类型的平铺在 M6）。
+                // None / Err 提前返回不要求成功载荷与外层相同；成功载荷仍按同一槽位合一。
+                let actual_ok = match &ty {
+                    Type::Sum(sum) => sum.args.first().cloned().unwrap_or(Type::Error),
+                    _ => Type::Error,
+                };
+                let expected_ok = s.args.first().cloned().unwrap_or(Type::Error);
+                if let Err(err) = self.infer.unify(&actual_ok, &expected_ok) {
+                    self.report_unify(err, &actual_ok, &expected_ok, span, "`<-` 的成功类型");
+                }
                 if shape == "Result" {
                     let declared_err = s.args.get(1).cloned().unwrap_or(Type::Error);
                     let err_ty = err_ty.clone().unwrap_or(Type::Error);
-                    if declared_err != Type::Error
+                    self.pin_expected_vars(&err_ty, &declared_err);
+                    let declared_err = self.infer.resolve(&declared_err);
+                    let err_ty = self.infer.resolve(&err_ty);
+                    let concrete = !matches!(declared_err, Type::Var(_) | Type::Rigid(_))
+                        && !matches!(err_ty, Type::Var(_) | Type::Rigid(_));
+                    if concrete
+                        && declared_err != Type::Error
                         && err_ty != Type::Error
-                        && self.infer.unify(&declared_err, &err_ty).is_err()
+                        && !self.is_subtype(&err_ty, &declared_err)
                     {
-                        let err = self.show(&err_ty);
-                        let ret = self.show(&ret);
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            e.span,
-                            format!(
-                                "`<-` 的右边错误类型是 `{err}`，但函数返回 `{ret}`：M4 只支持同错误类型的提前返回（跨错误类型的平铺在 M6，先用 `case` 自己处理）"
-                            ),
+                        let (err, declared) = self.show2(&err_ty, &declared_err);
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::TYPE_MISMATCH,
+                                e.span,
+                                format!(
+                                    "`<-` 的右边错误类型是 `{err}`，不能上行到函数声明的 `{declared}`"
+                                ),
+                            )
+                            .with_help("裸变体 `| F` 才能平铺上行；普通构造器要用 `map_err` 显式包装"),
                         );
-                        return;
+                    } else {
+                        // 具体类型查上行；rigid / 变量则记录或传播约束。
+                        self.expect_type(&err_ty, &declared_err, e.span, "`<-` 的错误类型");
                     }
-                }
-                if let Err(err) = self.infer.unify(&ret, &ty) {
-                    let shown = self.show(&ty);
-                    self.report_unify(
-                        err,
-                        &ty,
-                        &ret,
-                        span,
-                        &format!(
-                            "`<-` 的右边是 `{shown}`，遇到 `{}` 时要原样作为返回值，但函数返回",
-                            if shape == "Option" { "None" } else { "Err" }
-                        ),
-                    );
                 }
             }
         }
@@ -1291,8 +1934,7 @@ impl Checker<'_> {
                     lhs,
                     rhs,
                 } => {
-                    let actual = self.concat(expr.span, lhs, rhs);
-                    self.expect_type(&actual, &expected, expr.span, "这个表达式");
+                    self.check_concat(expr.span, lhs, rhs, &expected);
                 }
                 ExprKind::Var(Var::Ctor(ctor)) => {
                     let actual = self.ctor_value(expr.span, *ctor);
@@ -1315,7 +1957,18 @@ impl Checker<'_> {
                     let ExprKind::Var(Var::Builtin(builtin)) = callee.kind else {
                         unreachable!()
                     };
-                    let actual = self.builtin_call(builtin, callee.span, builtin_args, expr.span);
+                    let actual = self.builtin_call(
+                        builtin,
+                        callee.span,
+                        builtin_args,
+                        expr.span,
+                        Some(&expected),
+                        None,
+                    );
+                    self.expect_type(&actual, &expected, expr.span, "这个表达式");
+                }
+                ExprKind::Call { callee, args } => {
+                    let actual = self.call(expr.span, callee, args, Some(&expected));
                     self.expect_type(&actual, &expected, expr.span, "这个表达式");
                 }
                 _ => {
@@ -1452,6 +2105,12 @@ impl Checker<'_> {
             else_ty.clone()
         } else if else_ty == Type::Abort {
             then_ty.clone()
+        } else if !matches!(expected, Type::Error | Type::Abort | Type::Var(_))
+            && self.is_subtype(&then_ty, expected)
+            && self.is_subtype(&else_ty, expected)
+        {
+            // 两个分支分别上行到检查位的期望类型；推断位的分支仍要求等式。
+            expected.clone()
         } else if let Err(err) = self.infer.unify(&then_ty, &else_ty) {
             let (a, b) = self.show2(&then_ty, &else_ty);
             let _ = err;
@@ -1597,14 +2256,62 @@ impl Checker<'_> {
                 let ExprKind::Var(Var::Builtin(builtin)) = callee.kind else {
                     unreachable!()
                 };
-                self.builtin_call(builtin, callee.span, builtin_args, expr.span)
+                self.builtin_call(builtin, callee.span, builtin_args, expr.span, None, None)
             }
-            ExprKind::Call { callee, args } => self.call(expr.span, callee, args),
+            ExprKind::Call { callee, args } => self.call(expr.span, callee, args, None),
             ExprKind::If { cond, then, else_ } => {
                 self.check_if(expr.span, cond, then, else_.as_ref(), &Type::Error)
             }
             ExprKind::Case(case) => self.check_case(expr.span, case, None),
             ExprKind::Block(b) => self.block(b, None),
+            ExprKind::With { obj, fields } => {
+                let original = self.infer(obj);
+                let original = self.infer.resolve(&original);
+                let record = self.erase_newtypes(&original);
+                self.check_record_fields(fields);
+                match record {
+                    Type::Record(declared) => {
+                        for field in fields {
+                            match declared.iter().find(|(name, _)| name == &field.name.name) {
+                                Some((_, expected)) => {
+                                    let expected = expected.clone();
+                                    self.check(&field.value, &expected);
+                                }
+                                None => self.error(
+                                    codes::TYPE_MISMATCH,
+                                    field.name.span,
+                                    format!(
+                                        "`with` 的接收者 `{}` 没有字段 `{}`",
+                                        self.show(&original),
+                                        field.name.name
+                                    ),
+                                ),
+                            }
+                        }
+                        original
+                    }
+                    Type::Error => {
+                        for field in fields {
+                            self.infer(&field.value);
+                        }
+                        Type::Error
+                    }
+                    other => {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            obj.span,
+                            format!(
+                                "`with` 需要记录或记录 newtype，得到 `{}`",
+                                self.show(&other)
+                            ),
+                        );
+                        for field in fields {
+                            self.infer(&field.value);
+                        }
+                        Type::Error
+                    }
+                }
+            }
             ExprKind::Index { obj, index } => {
                 let obj_ty = self.infer(obj);
                 let idx_ty = self.infer(index);
@@ -1678,6 +2385,7 @@ impl Checker<'_> {
             ExprKind::Member { obj, name } => {
                 let obj_ty = self.infer(obj);
                 let obj_ty = self.infer.resolve(&obj_ty);
+                let obj_ty = self.erase_newtypes(&obj_ty);
                 match &obj_ty {
                     Type::Record(fields) => match fields.iter().find(|(n, _)| n == &name.name) {
                         Some((_, t)) => t.clone(),
@@ -1760,23 +2468,56 @@ impl Checker<'_> {
             return Type::Error;
         }
         let arg = &args[0];
+        if decl.transparent {
+            let TypeOwner::User(def) = decl.owner else {
+                self.internal(span, "内建构造器不能标记为透明 newtype");
+                return Type::Error;
+            };
+            let result = match expected.map(|t| self.infer.resolve(t)) {
+                Some(Type::Newtype(newtype)) if newtype.id == def => Type::Newtype(newtype),
+                _ => self.ctor_result(ctor, span, false),
+            };
+            let args = match &result {
+                Type::Newtype(newtype) => newtype.args.clone(),
+                _ => Vec::new(),
+            };
+            let arg_ty = self.newtype_reprs[def.0]
+                .clone()
+                .map(|repr| substitute_rigids(&repr, &self.type_param_rigids[def.0], &args))
+                .unwrap_or(Type::Error);
+            // 构造器实参是检查位：表示类型仍要匹配，但不能反过来把裸值当成 newtype。
+            self.check(arg, &arg_ty);
+            return result;
+        }
         match ctor {
             builtin_ctor::SOME => {
+                if let Some(Type::Sum(sum)) = expected.map(|t| self.infer.resolve(t)) {
+                    if sum.id == SumId::Option && sum.args.len() == 1 {
+                        self.check(arg, &sum.args[0]);
+                        return Type::Sum(sum);
+                    }
+                }
                 let t = self.infer(arg);
                 let t = self.infer.resolve(&t);
                 Type::sum(SumId::Option, "Option", vec![t])
             }
-            builtin_ctor::OK => {
+            builtin_ctor::OK | builtin_ctor::ERR => {
+                if let Some(Type::Sum(sum)) = expected.map(|t| self.infer.resolve(t)) {
+                    if sum.id == SumId::Result && sum.args.len() == 2 {
+                        let index = usize::from(ctor == builtin_ctor::ERR);
+                        self.check(arg, &sum.args[index]);
+                        return Type::Sum(sum);
+                    }
+                }
                 let t = self.infer(arg);
                 let t = self.infer.resolve(&t);
-                let e = self.literal_var(span, VarOrigin::Ok(t.clone()));
-                Type::sum(SumId::Result, "Result", vec![t, Type::Var(e)])
-            }
-            builtin_ctor::ERR => {
-                let t = self.infer(arg);
-                let t = self.infer.resolve(&t);
-                let ok = self.literal_var(span, VarOrigin::Err(t.clone()));
-                Type::sum(SumId::Result, "Result", vec![Type::Var(ok), t])
+                if ctor == builtin_ctor::OK {
+                    let e = self.literal_var(span, VarOrigin::Ok(t.clone()));
+                    Type::sum(SumId::Result, "Result", vec![t, Type::Var(e)])
+                } else {
+                    let ok = self.literal_var(span, VarOrigin::Err(t.clone()));
+                    Type::sum(SumId::Result, "Result", vec![Type::Var(ok), t])
+                }
             }
             _ if decl.takes_positional_arg() => {
                 let sum = self.expected_or_fresh_sum(ctor, expected, span);
@@ -1819,6 +2560,28 @@ impl Checker<'_> {
         match self.ctor_result(ctor, span, false) {
             Type::Sum(s) => s,
             _ => SumType::new(SumId::Option, "Option", Vec::new()),
+        }
+    }
+
+    /// 检查位的 `++`：期望类型先定操作数，所以 `[Meters] ++ [Int]` 可以按 `[Int]`
+    /// 检查；推断位仍走 `concat` 的 HM 等式，不偷偷选公共上行类型。
+    fn check_concat(&mut self, span: Span, lhs: &Expr, rhs: &Expr, expected: &Type) -> Type {
+        match self.infer.resolve(expected) {
+            Type::Str => {
+                self.check(lhs, &Type::Str);
+                self.check(rhs, &Type::Str);
+                Type::Str
+            }
+            Type::List(_) => {
+                self.check(lhs, expected);
+                self.check(rhs, expected);
+                self.infer.resolve(expected)
+            }
+            _ => {
+                let actual = self.concat(span, lhs, rhs);
+                self.expect_type(&actual, expected, span, "这个表达式");
+                actual
+            }
         }
     }
 
@@ -1954,6 +2717,7 @@ impl Checker<'_> {
                 let rt = self.infer(rhs);
                 for (t, at, side) in [(&lt, lhs.span, "左"), (&rt, rhs.span, "右")] {
                     let t = self.infer.resolve(t);
+                    let t = self.erase_newtypes(&t);
                     if !matches!(
                         t,
                         Type::Error | Type::Int | Type::Str | Type::Char | Type::Var(_)
@@ -1992,10 +2756,16 @@ impl Checker<'_> {
         }
     }
 
-    /// `==` `!=` `<` … 两边类型合一；不同就报。返回两边是否是同一类型（已报错的不算）。
+    /// `==` `!=` `<` … 两边类型相同，或一边能沿 newtype 表示边上行为另一边。
+    /// 这里不做双向宽松合一：`Meters` 与 `Feet` 即使表示相同也不能比较。
     fn same_operands(&mut self, span: Span, symbol: &str, lt: &Type, rt: &Type) -> bool {
         if *lt == Type::Error || *rt == Type::Error {
             return false;
+        }
+        self.pin_expected_vars(lt, rt);
+        self.pin_expected_vars(rt, lt);
+        if self.is_subtype(lt, rt) || self.is_subtype(rt, lt) {
+            return true;
         }
         match self.infer.unify(lt, rt) {
             Ok(()) => true,
@@ -2025,47 +2795,19 @@ impl Checker<'_> {
     /// 调用：顶层函数的直接调用与函数值的间接调用用同一套参数检查；区别只在 lower
     /// 发 `Call` 还是 `CallIndirect`。被调函数的效应并进当前函数体。被调方的类型还是
     /// 推断变量时，按实参个数把它定成函数类型。
-    fn call(&mut self, span: Span, callee: &Expr, args: &[Expr]) -> Type {
-        // `r.f(...)`：f 是记录的函数字段时按字段类型调用（字段访问是 UFCS 三级解析的
-        // 第 1 级）；字段不存在或非记录时是方法调用（UFCS / `with` 等内建方法），M6 才支持。
+    fn call(&mut self, span: Span, callee: &Expr, args: &[Expr], expected: Option<&Type>) -> Type {
+        // UFCS 第 1 级：记录（含 record newtype）的函数字段优先。
         if let ExprKind::Member { obj, name } = &callee.kind {
             let obj_ty = self.infer(obj);
             let obj_ty = self.infer.resolve(&obj_ty);
-            return match &obj_ty {
-                Type::Record(fields) => match fields.iter().find(|(n, _)| n == &name.name) {
-                    Some((_, t)) => {
-                        let field_ty = t.clone();
-                        self.apply_fn(callee.span, None, field_ty, args, span)
-                    }
-                    None => {
-                        let shown = self.show(&obj_ty);
-                        self.unsupported(
-                            name.span,
-                            format!(
-                                "方法调用 `{}.{}`（UFCS 与 `with` 等内建方法尚未支持）",
-                                shown, name.name
-                            ),
-                        );
-                        for arg in args {
-                            self.infer(arg);
-                        }
-                        Type::Error
-                    }
-                },
-                Type::Error => {
-                    for arg in args {
-                        self.infer(arg);
-                    }
-                    Type::Error
+            let record_ty = self.erase_newtypes(&obj_ty);
+            if let Type::Record(fields) = &record_ty {
+                if let Some((_, field_ty)) = fields.iter().find(|(n, _)| n == &name.name) {
+                    let field_ty = field_ty.clone();
+                    return self.apply_fn(callee.span, None, field_ty, args, span, expected, None);
                 }
-                _ => {
-                    self.unsupported(callee.span, "方法调用 / UFCS（`.` 目前只对记录字段开放）");
-                    for arg in args {
-                        self.infer(arg);
-                    }
-                    Type::Error
-                }
-            };
+            }
+            return self.ufcs_call(obj, name, &obj_ty, args, callee.span, span, expected);
         }
         let direct_name = match callee.kind {
             ExprKind::Var(Var::Top(def)) if matches!(self.decls[def.0].kind, DeclKind::Func(_)) => {
@@ -2074,10 +2816,263 @@ impl Checker<'_> {
             _ => None,
         };
         let callee_ty = self.infer(callee);
-        self.apply_fn(callee.span, direct_name, callee_ty, args, span)
+        self.apply_fn(
+            callee.span,
+            direct_name,
+            callee_ty,
+            args,
+            span,
+            expected,
+            None,
+        )
+    }
+
+    fn receiver_type_name(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Int => Some("Int".to_string()),
+            Type::Bool => Some("Bool".to_string()),
+            Type::Str => Some("String".to_string()),
+            Type::Char => Some("Char".to_string()),
+            Type::Sum(sum) => Some(sum.name.to_string()),
+            Type::Newtype(newtype) => Some(newtype.name.to_string()),
+            _ => None,
+        }
+    }
+
+    /// UFCS 专用的直接上行：普通图边之外，类型变量还能沿已收集的上界找 owner。
+    fn ufcs_supertypes(&self, ty: &Type) -> Vec<Type> {
+        let mut out = self.direct_supertypes(ty);
+        match ty {
+            Type::Rigid(r) => out.extend(
+                self.rigid_bounds
+                    .get(&r.id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.kind == BoundKind::Upper)
+                    .map(|b| b.ty.clone()),
+            ),
+            Type::Var(v) => out.extend(
+                self.infer
+                    .info(*v)
+                    .bounds
+                    .iter()
+                    .filter(|b| b.kind == BoundKind::Upper)
+                    .map(|b| b.ty.clone()),
+            ),
+            _ => {}
+        }
+        out
+    }
+
+    /// 按 BFS 深度找 `Type.name`；只在第一个有命中的深度返回候选。
+    fn method_candidates(&self, receiver: &Type, name: &str) -> Vec<DefId> {
+        let mut level = vec![self.infer.resolve(receiver)];
+        let mut seen = Vec::new();
+        loop {
+            let mut candidates = Vec::new();
+            let mut next = Vec::new();
+            for ty in level {
+                if seen.contains(&ty) {
+                    continue;
+                }
+                seen.push(ty.clone());
+                if let Some(owner) = Self::receiver_type_name(&ty) {
+                    if let Some(def) = self.resolution.methods.get(&(owner, name.to_string())) {
+                        candidates.push(*def);
+                    }
+                }
+                next.extend(
+                    self.ufcs_supertypes(&ty)
+                        .into_iter()
+                        .map(|t| self.infer.resolve(&t)),
+                );
+            }
+            candidates.sort_by_key(|def| def.0);
+            candidates.dedup();
+            if !candidates.is_empty() {
+                return candidates;
+            }
+            next.retain(|ty| !seen.contains(ty));
+            next.dedup();
+            if next.is_empty() {
+                return Vec::new();
+            }
+            level = next;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ufcs_call(
+        &mut self,
+        obj: &Expr,
+        name: &Ident,
+        obj_ty: &Type,
+        args: &[Expr],
+        callee_span: Span,
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Type {
+        if obj_ty == &Type::Error {
+            for arg in args {
+                self.infer(arg);
+            }
+            return Type::Error;
+        }
+        let candidates = self.method_candidates(obj_ty, &name.name);
+        if candidates.len() > 1 {
+            let candidate_names = candidates
+                .iter()
+                .map(|def| {
+                    let DeclKind::Func(f) = &self.decls[def.0].kind else {
+                        return String::new();
+                    };
+                    format!(
+                        "{}.{}",
+                        f.owner.as_ref().map_or("", |o| o.name.as_str()),
+                        self.decls[def.0].name.name
+                    )
+                })
+                .collect::<Vec<_>>();
+            let names = candidate_names.join("、");
+            self.diagnostics.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    name.span,
+                    format!("方法 `{}` 在同一上行深度有多个候选：{names}", name.name),
+                )
+                .with_help(format!(
+                    "写显式限定调用，例如 `{}(接收者, …)`",
+                    candidate_names.first().cloned().unwrap_or_default()
+                )),
+            );
+            for arg in args {
+                self.infer(arg);
+            }
+            return Type::Error;
+        }
+        if let Some(def) = candidates.first().copied() {
+            let owner = match &self.decls[def.0].kind {
+                DeclKind::Func(f) => f
+                    .owner
+                    .as_ref()
+                    .map(|owner| owner.name.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let method_name = format!("方法 `{owner}.{}`", name.name);
+            // 若同作用域自由函数能直接吃原接收者，方法候选会遮蔽它；警告但不阻止。
+            if let Some(free) = self.resolution.top.get(&name.name).copied() {
+                let free_ty = self.infer.resolve(&self.sigs[free.0]);
+                let accepts = free_ty
+                    .as_fn()
+                    .and_then(|(params, _, _)| params.first())
+                    .is_some_and(|param| self.is_subtype(obj_ty, param));
+                if accepts {
+                    self.warning(
+                        codes::UFCS_SHADOW,
+                        name.span,
+                        format!(
+                            "`{}()` 走了方法候选，作用域里的自由函数 `{}` 被遮蔽",
+                            name.name, name.name
+                        ),
+                    );
+                }
+            }
+            self.hints
+                .targets
+                .insert(callee_span, CallTarget::Method(def));
+            let callee_ty = self.top_ref(def, callee_span);
+            let all_args = std::iter::once(obj.clone())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>();
+            return self.apply_fn(
+                callee_span,
+                Some(method_name),
+                callee_ty,
+                &all_args,
+                span,
+                expected,
+                Some(obj_ty),
+            );
+        }
+
+        // 第 3 级：局部函数值 > 顶层自由函数 > 内建，接收者成为第一个实参。
+        if let Some(local) = self.resolution.ufcs_locals.get(&callee_span).copied() {
+            self.hints
+                .targets
+                .insert(callee_span, CallTarget::Local(local));
+            let callee_ty = self.local_ref(local, callee_span);
+            let all_args = std::iter::once(obj.clone())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>();
+            return self.apply_fn(
+                callee_span,
+                Some(format!("局部函数 `{}`", name.name)),
+                callee_ty,
+                &all_args,
+                span,
+                expected,
+                Some(obj_ty),
+            );
+        }
+        if let Some(def) = self.resolution.top.get(&name.name).copied() {
+            if matches!(self.decls[def.0].kind, DeclKind::Func(_)) {
+                self.hints
+                    .targets
+                    .insert(callee_span, CallTarget::Free(def));
+                let callee_ty = self.top_ref(def, callee_span);
+                let all_args = std::iter::once(obj.clone())
+                    .chain(args.iter().cloned())
+                    .collect::<Vec<_>>();
+                return self.apply_fn(
+                    callee_span,
+                    Some(format!("函数 `{}`", name.name)),
+                    callee_ty,
+                    &all_args,
+                    span,
+                    expected,
+                    Some(obj_ty),
+                );
+            }
+        }
+        let builtin = if name.name == "or"
+            && matches!(
+                self.erase_newtypes(obj_ty),
+                Type::Sum(SumType {
+                    id: SumId::Result,
+                    ..
+                })
+            ) {
+            Some(Builtin::ResultOr)
+        } else {
+            builtin_fn(&name.name)
+        };
+        if let Some(builtin) = builtin {
+            self.hints
+                .targets
+                .insert(callee_span, CallTarget::Builtin(builtin));
+            let all_args = std::iter::once(obj.clone())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>();
+            return self.builtin_call(builtin, name.span, &all_args, span, expected, Some(obj_ty));
+        }
+        let shown = self.show(obj_ty);
+        self.error(
+            codes::UNDEFINED_NAME,
+            name.span,
+            format!(
+                "类型 `{shown}` 的上行闭包里没有方法 `{0}`，作用域里也没有自由函数 `{0}`",
+                name.name
+            ),
+        );
+        for arg in args {
+            self.infer(arg);
+        }
+        Type::Error
     }
 
     /// 被调值已求出类型后的统一实参检查。
+    #[allow(clippy::too_many_arguments)]
     fn apply_fn(
         &mut self,
         callee_span: Span,
@@ -2085,7 +3080,10 @@ impl Checker<'_> {
         callee_ty: Type,
         args: &[Expr],
         span: Span,
+        expected: Option<&Type>,
+        known_first_arg: Option<&Type>,
     ) -> Type {
+        let diagnostics_before = self.diagnostics.len();
         let callee_ty = self.infer.resolve(&callee_ty);
         let what = match &direct_name {
             Some(name) => format!("函数 `{name}`"),
@@ -2108,6 +3106,7 @@ impl Checker<'_> {
             }
             _ => callee_ty,
         };
+        let callee_ty = self.erase_newtypes(&callee_ty);
         let Some((params, ret, effect)) = callee_ty.as_fn() else {
             if callee_ty != Type::Error {
                 self.error(
@@ -2119,6 +3118,10 @@ impl Checker<'_> {
             return Type::Error;
         };
         let (params, ret) = (params.to_vec(), ret.clone());
+        // 实例化顺序：期望返回类型先定，再非 lambda 实参，最后 lambda。
+        if let Some(expected) = expected {
+            self.pin_expected_vars(&ret, expected);
+        }
         if args.len() != params.len() {
             let args_span = args
                 .first()
@@ -2134,12 +3137,33 @@ impl Checker<'_> {
                 ),
             );
         }
-        for (arg, param_ty) in args.iter().zip(&params) {
-            self.check(arg, param_ty);
+        for (index, (arg, param_ty)) in args.iter().zip(&params).enumerate() {
+            if !matches!(arg.kind, ExprKind::Lambda { .. }) {
+                if index == 0 {
+                    if let Some(actual) = known_first_arg {
+                        self.expect_type(actual, param_ty, arg.span, "UFCS 接收者");
+                        continue;
+                    }
+                }
+                self.check(arg, param_ty);
+            }
+        }
+        for (index, (arg, param_ty)) in args.iter().zip(&params).enumerate() {
+            if matches!(arg.kind, ExprKind::Lambda { .. }) {
+                if index == 0 {
+                    if let Some(actual) = known_first_arg {
+                        self.expect_type(actual, param_ty, arg.span, "UFCS 接收者");
+                        continue;
+                    }
+                }
+                self.check(arg, param_ty);
+            }
         }
         // 多出来的实参没有参数类型可对，但里面的错误（未定义、类型不符）仍要报。
-        for extra in args.iter().skip(params.len()) {
-            self.infer(extra);
+        for (index, extra) in args.iter().enumerate().skip(params.len()) {
+            if !(known_first_arg.is_some() && index == 0) {
+                self.infer(extra);
+            }
         }
         // 调用效应传播：`~>` 的被调函数把中止染给调用方（设计：中止染色）。
         if effect.abort {
@@ -2152,7 +3176,14 @@ impl Checker<'_> {
         if effect.world {
             self.effect.world = true;
         }
-        ret
+        if self.diagnostics[diagnostics_before..]
+            .iter()
+            .any(Diagnostic::is_error)
+        {
+            Type::Error
+        } else {
+            self.infer.resolve(&ret)
+        }
     }
 
     /// 内建函数：类型按实参确定（没有字典，逐个写死）。元素类型不被约束的 `length` /
@@ -2163,6 +3194,8 @@ impl Checker<'_> {
         _name_span: Span,
         args: &[Expr],
         span: Span,
+        expected: Option<&Type>,
+        known_receiver: Option<&Type>,
     ) -> Type {
         let name = builtin_name(builtin);
         let arity = match builtin {
@@ -2173,9 +3206,21 @@ impl Checker<'_> {
             | Builtin::Sum
             | Builtin::Min
             | Builtin::Max
+            | Builtin::IntAbs
+            | Builtin::BoolNot
             | Builtin::Abort
             | Builtin::Assert => 1,
-            Builtin::Get | Builtin::Contains | Builtin::IntDiv | Builtin::IntRem => 2,
+            Builtin::Get
+            | Builtin::Contains
+            | Builtin::IntDiv
+            | Builtin::IntRem
+            | Builtin::ListMap
+            | Builtin::ListFilter
+            | Builtin::OptionOr
+            | Builtin::ResultOr
+            | Builtin::OptionOkOr
+            | Builtin::ResultMapErr => 2,
+            Builtin::ListFold => 3,
         };
         if args.len() != arity {
             self.error(
@@ -2193,17 +3238,17 @@ impl Checker<'_> {
         }
         match builtin {
             Builtin::Abort => {
-                self.check(&args[0], &Type::Str);
+                self.check_builtin_receiver(&args[0], &Type::Str, known_receiver);
                 self.aborting(span, "`abort` 不返回");
                 Type::Abort
             }
             Builtin::Assert => {
-                self.check(&args[0], &Type::Bool);
+                self.check_builtin_receiver(&args[0], &Type::Bool, known_receiver);
                 self.aborting(span, "`assert` 可能失败");
                 Type::Unit
             }
             Builtin::Length => {
-                let t = self.container_arg(&args[0], name);
+                let t = self.container_arg(&args[0], name, known_receiver);
                 if matches!(t, Type::Error) {
                     Type::Error
                 } else {
@@ -2212,7 +3257,7 @@ impl Checker<'_> {
             }
             Builtin::Reverse => {
                 // String 不是 [Char]：reverse 只属于 list（tour.eko 容器函数节）。
-                let t = self.infer(&args[0]);
+                let t = self.builtin_receiver(&args[0], known_receiver);
                 match self.infer.resolve(&t) {
                     Type::List(_) | Type::Error => t,
                     Type::Var(_) => {
@@ -2241,9 +3286,9 @@ impl Checker<'_> {
                     self.expect_type(&idx, &Type::Int, args[1].span, "`get` 的下标");
                 }
                 let t = if builtin == Builtin::Get {
-                    self.container_arg(&args[0], name)
+                    self.container_arg(&args[0], name, known_receiver)
                 } else {
-                    let t = self.infer(&args[0]);
+                    let t = self.builtin_receiver(&args[0], known_receiver);
                     match self.infer.resolve(&t) {
                         Type::List(_) | Type::Error => t,
                         Type::Var(_) => {
@@ -2275,7 +3320,7 @@ impl Checker<'_> {
                 }
             }
             Builtin::Sum | Builtin::Min | Builtin::Max => {
-                let t = self.infer(&args[0]);
+                let t = self.builtin_receiver(&args[0], known_receiver);
                 self.expect_type(
                     &t,
                     &Type::list(Type::Int),
@@ -2289,7 +3334,7 @@ impl Checker<'_> {
                 }
             }
             Builtin::Contains => {
-                let t = self.infer(&args[0]);
+                let t = self.builtin_receiver(&args[0], known_receiver);
                 let elem = match self.infer.resolve(&t) {
                     Type::List(elem) => *elem,
                     Type::Error => {
@@ -2343,8 +3388,190 @@ impl Checker<'_> {
                 }
                 Type::Bool
             }
+            Builtin::IntAbs => {
+                let t = self.builtin_receiver(&args[0], known_receiver);
+                self.expect_type(&t, &Type::Int, args[0].span, "`abs` 的实参");
+                // 一元 `(a) -> a`：owner Int 是上界，调用点的牌子保留。
+                self.infer.resolve(&t)
+            }
+            Builtin::BoolNot => {
+                self.check_builtin_receiver(&args[0], &Type::Bool, known_receiver);
+                Type::Bool
+            }
+            Builtin::OptionOr | Builtin::ResultOr => {
+                let receiver = self.builtin_receiver(&args[0], known_receiver);
+                let receiver = self.infer.resolve(&receiver);
+                let wanted = if builtin == Builtin::OptionOr {
+                    SumId::Option
+                } else {
+                    SumId::Result
+                };
+                let Type::Sum(sum) = &receiver else {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        args[0].span,
+                        format!(
+                            "`or` 的接收者需要 Option / Result，得到 `{}`",
+                            self.show(&receiver)
+                        ),
+                    );
+                    return Type::Error;
+                };
+                if sum.id != wanted || sum.args.is_empty() {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        args[0].span,
+                        format!("`or` 的接收者类型不对：`{}`", self.show(&receiver)),
+                    );
+                    return Type::Error;
+                }
+                let elem = sum.args[0].clone();
+                if let Some(expected) = expected {
+                    // 接收者的成功通道也必须能进入结果类型；不能只检查 fallback。
+                    self.expect_type(&elem, expected, args[0].span, "`or` 的接收者载荷");
+                    // 检查位由结果期望类型引导 fallback；协变允许 Option Meters 出 Int。
+                    self.check(&args[1], expected);
+                    self.infer.resolve(expected)
+                } else {
+                    // 推断位不搜索元素的上行：`Option Meters.or(0)` 仍是等式错误。
+                    let fallback = self.infer(&args[1]);
+                    if let Err(err) = self.infer.unify(&elem, &fallback) {
+                        self.report_unify(err, &fallback, &elem, args[1].span, "`or` 的 fallback");
+                    }
+                    self.infer.resolve(&elem)
+                }
+            }
+            Builtin::OptionOkOr => {
+                let receiver = self.builtin_receiver(&args[0], known_receiver);
+                let receiver = self.infer.resolve(&receiver);
+                let Type::Sum(sum) = &receiver else {
+                    self.error(codes::TYPE_MISMATCH, args[0].span, "`ok_or` 需要 Option");
+                    return Type::Error;
+                };
+                if sum.id != SumId::Option || sum.args.len() != 1 {
+                    self.error(codes::TYPE_MISMATCH, args[0].span, "`ok_or` 需要 Option");
+                    return Type::Error;
+                }
+                if let Some(Type::Sum(expected_sum)) = expected.map(|t| self.infer.resolve(t)) {
+                    if expected_sum.id == SumId::Result && expected_sum.args.len() == 2 {
+                        self.expect_type(
+                            &sum.args[0],
+                            &expected_sum.args[0],
+                            args[0].span,
+                            "`ok_or` 的成功类型",
+                        );
+                        self.check(&args[1], &expected_sum.args[1]);
+                        return Type::Sum(expected_sum);
+                    }
+                }
+                let err = self.infer(&args[1]);
+                Type::sum(SumId::Result, "Result", vec![sum.args[0].clone(), err])
+            }
+            Builtin::ResultMapErr => {
+                let receiver = known_receiver
+                    .cloned()
+                    .unwrap_or_else(|| self.infer(&args[0]));
+                if let Some(expected) = expected {
+                    // map_err 保留成功通道，期望 Result 可以先确定 `Err …` 的成功变量。
+                    self.pin_expected_vars(&receiver, expected);
+                }
+                let receiver = self.infer.resolve(&receiver);
+                let Type::Sum(sum) = &receiver else {
+                    self.error(codes::TYPE_MISMATCH, args[0].span, "`map_err` 需要 Result");
+                    return Type::Error;
+                };
+                if sum.id != SumId::Result || sum.args.len() != 2 {
+                    self.error(codes::TYPE_MISMATCH, args[0].span, "`map_err` 需要 Result");
+                    return Type::Error;
+                }
+                let expected_result = match expected.map(|t| self.infer.resolve(t)) {
+                    Some(Type::Sum(s)) if s.id == SumId::Result && s.args.len() == 2 => Some(s),
+                    _ => None,
+                };
+                if let Some(expected_sum) = &expected_result {
+                    self.expect_type(
+                        &sum.args[0],
+                        &expected_sum.args[0],
+                        args[0].span,
+                        "`map_err` 保留的成功类型",
+                    );
+                }
+                let new_err = expected_result
+                    .as_ref()
+                    .map(|s| s.args[1].clone())
+                    .unwrap_or_else(|| {
+                        Type::Var(
+                            self.infer
+                                .fresh_here(span, VarOrigin::Call("map_err".into())),
+                        )
+                    });
+                let callback = Type::fn_(vec![sum.args[1].clone()], new_err, Effect::PURE);
+                self.check(&args[1], &callback);
+                expected_result.map(Type::Sum).unwrap_or_else(|| {
+                    let new_err = callback
+                        .as_fn()
+                        .map(|(_, r, _)| r.clone())
+                        .unwrap_or(Type::Error);
+                    Type::sum(SumId::Result, "Result", vec![sum.args[0].clone(), new_err])
+                })
+            }
+            Builtin::ListMap | Builtin::ListFilter => {
+                let receiver = self.builtin_receiver(&args[0], known_receiver);
+                let receiver = self.infer.resolve(&receiver);
+                let Type::List(elem) = &receiver else {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        args[0].span,
+                        format!("`{name}` 需要 list，得到 `{}`", self.show(&receiver)),
+                    );
+                    return Type::Error;
+                };
+                let expected_list = match expected.map(|t| self.infer.resolve(t)) {
+                    Some(Type::List(t)) => Some(t),
+                    _ => None,
+                };
+                if builtin == Builtin::ListFilter {
+                    let callback = Type::fn_(vec![*elem.clone()], Type::Bool, Effect::PURE);
+                    self.check(&args[1], &callback);
+                    if let Some(expected_elem) = &expected_list {
+                        self.expect_type(elem, expected_elem, args[0].span, "`filter` 的结果元素");
+                    }
+                    expected_list.map(Type::List).unwrap_or(receiver)
+                } else {
+                    let out = expected_list.clone().map(|t| *t).unwrap_or_else(|| {
+                        Type::Var(self.infer.fresh_here(span, VarOrigin::Call("map".into())))
+                    });
+                    let callback = Type::fn_(vec![*elem.clone()], out, Effect::PURE);
+                    self.check(&args[1], &callback);
+                    let out = callback
+                        .as_fn()
+                        .map(|(_, r, _)| r.clone())
+                        .unwrap_or(Type::Error);
+                    Type::list(out)
+                }
+            }
+            Builtin::ListFold => {
+                let receiver = self.builtin_receiver(&args[0], known_receiver);
+                let receiver = self.infer.resolve(&receiver);
+                let Type::List(elem) = &receiver else {
+                    self.error(codes::TYPE_MISMATCH, args[0].span, "`fold` 需要 list");
+                    return Type::Error;
+                };
+                let acc = if let Some(expected) = expected {
+                    self.check(&args[1], expected);
+                    self.infer.resolve(expected)
+                } else {
+                    self.infer(&args[1])
+                };
+                let callback = Type::fn_(vec![acc.clone(), *elem.clone()], acc, Effect::PURE);
+                self.check(&args[2], &callback);
+                callback
+                    .as_fn()
+                    .map(|(_, r, _)| r.clone())
+                    .unwrap_or(Type::Error)
+            }
             Builtin::IntDiv | Builtin::IntRem => {
-                self.check(&args[0], &Type::Int);
+                self.check_builtin_receiver(&args[0], &Type::Int, known_receiver);
                 self.check(&args[1], &Type::Int);
                 Type::sum(
                     SumId::Result,
@@ -2358,9 +3585,26 @@ impl Checker<'_> {
         }
     }
 
+    fn builtin_receiver(&mut self, expr: &Expr, known_receiver: Option<&Type>) -> Type {
+        known_receiver.cloned().unwrap_or_else(|| self.infer(expr))
+    }
+
+    fn check_builtin_receiver(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        known_receiver: Option<&Type>,
+    ) {
+        if let Some(actual) = known_receiver {
+            self.expect_type(&actual.clone(), expected, expr.span, "UFCS 接收者");
+        } else {
+            self.check(expr, expected);
+        }
+    }
+
     /// 内建函数的第一个参数必须是 list 或 String；返回它的类型（list 带元素类型）。
-    fn container_arg(&mut self, arg: &Expr, name: &str) -> Type {
-        let t = self.infer(arg);
+    fn container_arg(&mut self, arg: &Expr, name: &str, known_receiver: Option<&Type>) -> Type {
+        let t = self.builtin_receiver(arg, known_receiver);
         let t = self.infer.resolve(&t);
         match t {
             Type::List(_) | Type::Str | Type::Error => t,
@@ -2677,7 +3921,201 @@ impl Checker<'_> {
         let _ = self.infer.unify(a, b);
     }
 
-    /// 检查位的最终比对：合一；函数类型允许效应子类型（纯函数值给 `~>` 参数位）。
+    /// 沿 newtype 表示边擦除牌子。只展开顶层表示边，不把容器或函数内部改写掉；
+    /// 循环定义由 `seen` 截断，不能让用户类型声明让检查器死循环。
+    fn erase_newtypes(&self, ty: &Type) -> Type {
+        let mut current = self.infer.resolve(ty);
+        let mut seen = HashSet::new();
+        loop {
+            let Type::Newtype(newtype) = &current else {
+                return current;
+            };
+            if !seen.insert(newtype.id) {
+                return current;
+            }
+            let Some(repr) = self.instantiate_newtype_repr(newtype) else {
+                return current;
+            };
+            current = self.infer.resolve(&repr);
+        }
+    }
+
+    /// 检查前先让期望类型里可确定的变量跟随实际形状；具体组件仍交给上行图，
+    /// 因而 `Result ?a IntErr` 到 `Result Int AppErr` 会先定 `?a := Int`，再查错误边。
+    fn pin_expected_vars(&mut self, actual: &Type, expected: &Type) {
+        let actual = self.infer.resolve(actual);
+        let expected = self.infer.resolve(expected);
+        match (&actual, &expected) {
+            (Type::Var(_), _) | (_, Type::Var(_)) => {
+                self.quiet_unify(&actual, &expected);
+            }
+            (Type::List(a), Type::List(e)) => self.pin_expected_vars(a, e),
+            (Type::Tuple(a), Type::Tuple(e)) => {
+                for (a, e) in a.iter().zip(e) {
+                    self.pin_expected_vars(a, e);
+                }
+            }
+            (Type::Record(a), Type::Record(e)) => {
+                for ((_, a), (_, e)) in a.iter().zip(e) {
+                    self.pin_expected_vars(a, e);
+                }
+            }
+            (Type::Sum(a), Type::Sum(e)) if a.id == e.id => {
+                for (a, e) in a.args.iter().zip(&e.args) {
+                    self.pin_expected_vars(a, e);
+                }
+            }
+            (Type::Newtype(a), Type::Newtype(e)) if a.id == e.id => {
+                for (a, e) in a.args.iter().zip(&e.args) {
+                    self.pin_expected_vars(a, e);
+                }
+            }
+            (
+                Type::Fn {
+                    params: ap,
+                    ret: ar,
+                    ..
+                },
+                Type::Fn {
+                    params: ep,
+                    ret: er,
+                    ..
+                },
+            ) => {
+                for (a, e) in ap.iter().zip(ep) {
+                    self.pin_expected_vars(a, e);
+                }
+                self.pin_expected_vars(ar, er);
+            }
+            _ => {}
+        }
+    }
+
+    /// 具体类型的上行：表示边取传递闭包，同一路径上再按结构应用方差。
+    /// 不修改推断替换表；类型变量约束由检查位另行记录。
+    fn is_subtype(&self, actual: &Type, expected: &Type) -> bool {
+        let expected = self.infer.resolve(expected);
+        let mut pending = vec![self.infer.resolve(actual)];
+        let mut seen = Vec::new();
+        while let Some(current) = pending.pop() {
+            if seen.contains(&current) {
+                continue;
+            }
+            seen.push(current.clone());
+            if self.subtype_shallow(&current, &expected) {
+                return true;
+            }
+            pending.extend(
+                self.direct_supertypes(&current)
+                    .into_iter()
+                    .map(|ty| self.infer.resolve(&ty)),
+            );
+        }
+        false
+    }
+
+    /// 上行图的直接出边：newtype 的表示边，以及和类型 `| Child` 的裸变体边。
+    fn direct_supertypes(&self, ty: &Type) -> Vec<Type> {
+        let mut out = Vec::new();
+        if let Type::Newtype(newtype) = ty {
+            if let Some(repr) = self.instantiate_newtype_repr(newtype) {
+                out.push(repr);
+            }
+        }
+        for (i, decl) in self.decls.iter().enumerate() {
+            let DeclKind::Type(decl_ty) = &decl.kind else {
+                continue;
+            };
+            if decl_ty.representation.is_some() || !decl_ty.params.is_empty() {
+                continue;
+            }
+            let parent = self.sum_type(TypeOwner::User(DefId(i)), &decl.name.name, Vec::new());
+            for variant in &decl_ty.variants {
+                let Some(child) = self.flatten_owner(DefId(i), variant) else {
+                    continue;
+                };
+                if self.closed_owner_type(child).as_ref() == Some(ty) {
+                    out.push(parent.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 不展开当前节点表示边的一层子类型判断；子组件递归调用 `is_subtype`。
+    fn subtype_shallow(&self, actual: &Type, expected: &Type) -> bool {
+        if actual == expected
+            || matches!(actual, Type::Error | Type::Abort)
+            || matches!(expected, Type::Error | Type::Abort)
+        {
+            return true;
+        }
+        match (actual, expected) {
+            (Type::List(a), Type::List(b)) => self.is_subtype(a, b),
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.is_subtype(a, b))
+            }
+            (Type::Record(a), Type::Record(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((an, a), (bn, b))| an == bn && self.is_subtype(a, b))
+            }
+            (
+                Type::Fn {
+                    params: ap,
+                    ret: ar,
+                    effect: ae,
+                },
+                Type::Fn {
+                    params: ep,
+                    ret: er,
+                    effect: ee,
+                },
+            ) => {
+                ap.len() == ep.len()
+                    && ee.allows(*ae)
+                    && ap.iter().zip(ep).all(|(a, e)| self.is_subtype(e, a))
+                    && self.is_subtype(ar, er)
+            }
+            (Type::Sum(a), Type::Sum(b)) if a.id == b.id => {
+                let variances: Vec<Variance> = match a.id {
+                    SumId::Option | SumId::Result => {
+                        vec![Variance::Covariant; a.args.len()]
+                    }
+                    SumId::IntErr => Vec::new(),
+                    SumId::User(def) => self.variances[def.0].clone(),
+                };
+                self.variant_args_subtype(&a.args, &b.args, &variances)
+            }
+            (Type::Newtype(a), Type::Newtype(b)) if a.id == b.id => {
+                self.variant_args_subtype(&a.args, &b.args, &self.variances[a.id.0])
+            }
+            _ => false,
+        }
+    }
+
+    fn variant_args_subtype(
+        &self,
+        actual: &[Type],
+        expected: &[Type],
+        variances: &[Variance],
+    ) -> bool {
+        actual.len() == expected.len()
+            && actual.len() == variances.len()
+            && actual
+                .iter()
+                .zip(expected)
+                .zip(variances)
+                .all(|((a, e), variance)| match variance {
+                    Variance::Bivariant => true,
+                    Variance::Covariant => self.is_subtype(a, e),
+                    Variance::Contravariant => self.is_subtype(e, a),
+                    Variance::Invariant => a == e,
+                })
+    }
+
+    /// 检查位的最终比对：先查具体类型上行，再做 HM 等式合一；函数类型另允许效应子类型。
     fn expect_type(&mut self, actual: &Type, expected: &Type, span: Span, what: impl AsRef<str>) {
         let expected = self.infer.resolve(expected);
         let actual = self.infer.resolve(actual);
@@ -2688,7 +4126,24 @@ impl Checker<'_> {
         {
             return;
         }
-        // `abort(…)` 不返回：可以出现在任何类型的位置。
+        // `abort(…)` 不返回：可以出现在任何类型的位置。先固定期望变量，再查具体上行。
+        self.pin_expected_vars(&actual, &expected);
+        let actual = self.infer.resolve(&actual);
+        let expected = self.infer.resolve(&expected);
+        if self.is_subtype(&actual, &expected) {
+            return;
+        }
+        match (&actual, &expected) {
+            (Type::Rigid(r), ty) if !matches!(ty, Type::Var(_) | Type::Rigid(_)) => {
+                self.record_rigid_bound(r, BoundKind::Upper, ty, span);
+                return;
+            }
+            (ty, Type::Rigid(r)) if !matches!(ty, Type::Var(_) | Type::Rigid(_)) => {
+                self.record_rigid_bound(r, BoundKind::Lower, ty, span);
+                return;
+            }
+            _ => {}
+        }
         // 函数类型的效应是子类型（types.eko）：纯函数值可以给 `~>` 的参数位，反过来不行。
         if let (Some((ap, ar, ae)), Some((ep, er, ee))) = (actual.as_fn(), expected.as_fn()) {
             if ap.len() == ep.len() && ae != ee && ee.allows(ae) {
@@ -2798,6 +4253,7 @@ impl Checker<'_> {
             return Scheme {
                 vars: Vec::new(),
                 ty: Type::Error,
+                bounds: Vec::new(),
             };
         }
         scheme
@@ -2926,6 +4382,47 @@ impl Checker<'_> {
                 }
                 true
             }
+            PatternKind::Typed {
+                name: _,
+                ty: annotation,
+                local,
+            } => {
+                let narrowed = self.resolve_type(annotation);
+                if let Some(local) = local {
+                    self.local_types[local.0] = narrowed.clone();
+                }
+                let Some(scrutinee) = ty else {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        pattern.span,
+                        "`case:` 没有被匹配值，类型分组模式只能用于 `case 值:`",
+                    );
+                    return false;
+                };
+                if narrowed == Type::Error || *scrutinee == Type::Error {
+                    return false;
+                }
+                if !matches!(narrowed, Type::Sum(_)) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        annotation.span,
+                        format!("类型分组模式需要和类型，得到 `{}`", self.show(&narrowed)),
+                    );
+                    return false;
+                }
+                if matches!(scrutinee, Type::Var(_)) {
+                    self.quiet_unify(scrutinee, &narrowed);
+                } else if !self.is_subtype(&narrowed, scrutinee) {
+                    let (narrowed, scrutinee) = self.show2(&narrowed, scrutinee);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        pattern.span,
+                        format!("分组类型 `{narrowed}` 不是被匹配类型 `{scrutinee}` 的子类型"),
+                    );
+                    return false;
+                }
+                true
+            }
             PatternKind::Lit(lit) => {
                 let want = match lit {
                     Lit::Int(_) => Type::Int,
@@ -3027,6 +4524,14 @@ impl Checker<'_> {
         };
         let decl = self.ctor(ctor);
         let name = decl.name.clone();
+        if decl.transparent {
+            self.unsupported(span, "newtype 构造器模式");
+            self.bindings_error(&c.args);
+            for f in &c.fields {
+                self.bindings_error(std::slice::from_ref(&f.pattern));
+            }
+            return false;
+        }
         let Some(ty) = ty else {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -3228,6 +4733,9 @@ impl Checker<'_> {
             match &p.kind {
                 PatternKind::Binding {
                     local: Some(id), ..
+                }
+                | PatternKind::Typed {
+                    local: Some(id), ..
                 } => checker.local_types[id.0] = Type::Error,
                 PatternKind::Ctor(c) => {
                     for arg in &c.args {
@@ -3343,17 +4851,39 @@ impl Checker<'_> {
             if before.is_empty() {
                 continue;
             }
-            let row: Vec<Pat> = if ty.is_some() {
-                vec![Pat::Ast(pattern)]
+            let reachable = if let Some(ctors) = self.typed_pattern_ctors(pattern) {
+                // 一个分组只要还有一个实际构造器没被前面覆盖，就仍然可达。
+                ctors.into_iter().any(|ctor| {
+                    self.witness(
+                        &types,
+                        &before,
+                        if ty.is_some() {
+                            vec![Pat::Ctor(ctor)]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                    .is_some()
+                })
             } else {
-                Vec::new()
+                self.witness(
+                    &types,
+                    &before,
+                    if ty.is_some() {
+                        vec![Pat::Ast(pattern)]
+                    } else {
+                        Vec::new()
+                    },
+                )
+                .is_some()
             };
-            if self.witness(&types, &before, row).is_some() {
+            if reachable {
                 continue;
             }
             // 找出单独就能覆盖它的那个分支，给相关位置。
             let cover = rows[..i].iter().rev().find(|(guarded, p)| {
                 !guarded
+                    && !matches!(pattern.kind, PatternKind::Typed { .. })
                     && self
                         .witness(
                             &types,
@@ -3409,7 +4939,7 @@ impl Checker<'_> {
                 // 首列全是通配 / 绑定：去掉这一列继续比（不按构造器拆分）。拆分会让递归类型
                 //（`Node {left: Tree a, …}`）无限展开：`Leaf` 已覆盖后还要问“`Node` 的 `left`
                 // 位有没有没覆盖的 `Tree`”，又是同一个问题。
-                if matrix.iter().all(|row| self.head_of(row[0]).is_none()) {
+                if matrix.iter().all(|row| self.is_default_pat(row[0])) {
                     return self.drop_column(types, matrix, v);
                 }
                 match self.type_heads(ty0) {
@@ -3436,7 +4966,7 @@ impl Checker<'_> {
                     None => {
                         let default: Vec<Vec<Pat>> = matrix
                             .iter()
-                            .filter(|row| self.head_of(row[0]).is_none())
+                            .filter(|row| self.is_default_pat(row[0]))
                             .map(|row| row[1..].to_vec())
                             .collect();
                         let witness = self.witness(&types[1..], &default, v[1..].to_vec())?;
@@ -3506,16 +5036,46 @@ impl Checker<'_> {
         }
     }
 
+    fn is_default_pat(&self, pat: Pat) -> bool {
+        matches!(
+            pat,
+            Pat::Wild
+                | Pat::Ast(Pattern {
+                    kind: PatternKind::Wild | PatternKind::Binding { .. } | PatternKind::Error,
+                    ..
+                })
+        )
+    }
+
+    fn typed_pattern_ctors(&self, pattern: &Pattern) -> Option<Vec<CtorId>> {
+        let PatternKind::Typed {
+            local: Some(local), ..
+        } = &pattern.kind
+        else {
+            return None;
+        };
+        match &self.local_types[local.0] {
+            Type::Sum(sum) => Some(self.sum_ctors(sum)),
+            _ => Some(Vec::new()),
+        }
+    }
+
     /// 模式头与它的子模式（按声明位置）。通配 / 绑定 / 已报错的模式返回 `None`。
     /// 记录载荷按**声明顺序**展开成字段数个位置：具名字段按名字落位，`_` 按书写位置，
     /// `..` 与没列出的字段是通配；`Rect _` / `Rect r` 这种整体位置模式展开成
     /// `字段数` 个位置，第一个是该模式，其余通配。
     fn head_of<'a>(&self, pat: Pat<'a>) -> Option<(Head, Vec<Pat<'a>>)> {
+        if let Pat::Ctor(ctor) = pat {
+            return Some((Head::Ctor(ctor), Vec::new()));
+        }
         let Pat::Ast(pattern) = pat else {
             return None;
         };
         match &pattern.kind {
-            PatternKind::Wild | PatternKind::Binding { .. } | PatternKind::Error => None,
+            PatternKind::Wild
+            | PatternKind::Binding { .. }
+            | PatternKind::Typed { .. }
+            | PatternKind::Error => None,
             PatternKind::Lit(lit) => Some((Head::Lit(lit.clone()), Vec::new())),
             PatternKind::Tuple(elems) => Some((
                 Head::Tuple(elems.len()),
@@ -3554,6 +5114,26 @@ impl Checker<'_> {
     ) -> Vec<Vec<Pat<'a>>> {
         let mut out = Vec::new();
         for row in matrix {
+            if let Pat::Ast(
+                pattern @ Pattern {
+                    kind: PatternKind::Typed { .. },
+                    ..
+                },
+            ) = row[0]
+            {
+                let matches = match head {
+                    Head::Ctor(ctor) => self
+                        .typed_pattern_ctors(pattern)
+                        .is_some_and(|ctors| ctors.contains(ctor)),
+                    _ => false,
+                };
+                if matches {
+                    let mut new_row = vec![Pat::Wild; arity];
+                    new_row.extend_from_slice(&row[1..]);
+                    out.push(new_row);
+                }
+                continue;
+            }
             match self.head_of(row[0]) {
                 None => {
                     let mut new_row = vec![Pat::Wild; arity];
@@ -3622,6 +5202,7 @@ impl Checker<'_> {
         match &pattern.kind {
             PatternKind::Wild | PatternKind::Error => "_".to_string(),
             PatternKind::Binding { name, .. } => name.name.clone(),
+            PatternKind::Typed { name, ty, .. } => format!("{}: {:?}", name.name, ty.kind),
             PatternKind::Lit(Lit::Int(n)) => n.clone(),
             PatternKind::Lit(Lit::Bool(b)) => b.to_string(),
             PatternKind::Lit(Lit::Char(c)) => format!("'{c}'"),
@@ -3672,6 +5253,7 @@ fn for_each_rigid(t: &Type, f: &mut dyn FnMut(&RigidVar)) {
         Type::Tuple(elems) => elems.iter().for_each(|t| for_each_rigid(t, f)),
         Type::Record(fields) => fields.iter().for_each(|(_, t)| for_each_rigid(t, f)),
         Type::Sum(sum) => sum.args.iter().for_each(|t| for_each_rigid(t, f)),
+        Type::Newtype(newtype) => newtype.args.iter().for_each(|t| for_each_rigid(t, f)),
         Type::Fn { params, ret, .. } => {
             params.iter().for_each(|t| for_each_rigid(t, f));
             for_each_rigid(ret, f);
@@ -3713,6 +5295,14 @@ fn builtin_name(builtin: Builtin) -> &'static str {
         Builtin::Max => "max",
         Builtin::IntDiv => "Int.div",
         Builtin::IntRem => "Int.rem",
+        Builtin::IntAbs => "Int.abs",
+        Builtin::BoolNot => "not",
+        Builtin::ListMap => "map",
+        Builtin::ListFilter => "filter",
+        Builtin::ListFold => "fold",
+        Builtin::OptionOr | Builtin::ResultOr => "or",
+        Builtin::OptionOkOr => "ok_or",
+        Builtin::ResultMapErr => "map_err",
         Builtin::Abort => "abort",
         Builtin::Assert => "assert",
     }
@@ -3730,6 +5320,8 @@ fn fit_subs(subs: Vec<Pat>, arity: usize) -> Vec<Pat> {
 #[derive(Clone, Copy, Debug)]
 enum Pat<'a> {
     Wild,
+    /// 类型分组在不可达分析里展开成单个构造器。
+    Ctor(CtorId),
     Ast(&'a Pattern),
 }
 
@@ -3738,6 +5330,19 @@ impl Pat<'_> {
         match self {
             Pat::Wild => Pattern {
                 kind: PatternKind::Wild,
+                span: Span::default(),
+            },
+            Pat::Ctor(ctor) => Pattern {
+                kind: PatternKind::Ctor(Box::new(CtorPattern {
+                    name: Ident {
+                        name: String::new(),
+                        span: Span::default(),
+                    },
+                    ctor: Some(ctor),
+                    args: Vec::new(),
+                    fields: Vec::new(),
+                    rest: false,
+                })),
                 span: Span::default(),
             },
             Pat::Ast(p) => p.clone(),
@@ -3848,6 +5453,12 @@ fn expr_refs(expr: &Expr, out: &mut Vec<usize>) {
         ExprKind::Record(fields) => {
             for f in fields {
                 expr_refs(&f.value, out);
+            }
+        }
+        ExprKind::With { obj, fields } => {
+            expr_refs(obj, out);
+            for field in fields {
+                expr_refs(&field.value, out);
             }
         }
         ExprKind::Lit(_)
@@ -4038,7 +5649,7 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
     fn unsupported_features_are_explicit_not_misparsed() {
         let cases: Vec<(&str, &str)> = vec![
             ("f: (a: Int) -> Int = a ^ 2\n", "^"),
-            ("f: (s: String) -> Int = s.length()\n", "UFCS"),
+            ("f: (s: String) -> Int = s.no_such()\n", "没有方法"),
             ("f: (p: Point) -> Int = 1\n", "未知类型 `Point`"),
             ("f: (g: (Int) ?-> Int) -> Int = 1\n", "E4001"),
             ("f: (g: (Int) !?-> Int) -> Int = 1\n", "E4001"),
@@ -4046,13 +5657,13 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
                 "f: (g: (Int) -> Int) -> Int = if g == g: 1 else: 2\n",
                 "函数值的相等比较",
             ),
-            ("f: () -> Int = map([1], (x): x)\n", "E2002"),
+            ("f: () -> Int = frobnicate([1], (x): x)\n", "E2002"),
             ("f: (o: Option) -> Int = 1\n", "类型参数"),
             ("f: (o: Option Int Int) -> Int = 1\n", "类型参数"),
             ("f: (o: Result Int) -> Int = 1\n", "类型参数"),
             ("f: (o: Tree Int) -> Int = 1\n", "未知类型 `Tree`"),
             ("f: (o: Tree) -> Int = 1\n", "未知类型 `Tree`"),
-            ("Point: type = Int\nf: () -> Int = 1\n", "E4001"),
+            ("Point: type a = extern\nf: () -> Int = 1\n", "E4001"),
         ];
         for (src, needle) in cases {
             let diags = full_check(src);
@@ -4243,6 +5854,8 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
             "f: (g: (Int) -> Int) -> Bool = [[g]] != [[g]]\n",
             "f: (g: (Int) -> Int) -> Bool = Some g == Some g\n",
             "f: (g: (Int) -> Int) -> Bool = contains([g], g)\n",
+            // 裸变体也不能把含函数的子类型载荷藏进父类型。
+            "FnErr: type =\n    | Call ((Int) -> Int)\nAppErr: type =\n    | FnErr\nf: (e: AppErr) -> Bool = e == e\n",
             // 插值同样拒绝函数值（显示语义设计未定）
             "f: (g: (Int) -> Int) -> String = \"{g}\"\n",
             "f: (g: (Int) -> Int) -> String =\n    xs: [(Int) -> Int] = [g]\n    \"{xs}\"\n",
@@ -4255,12 +5868,12 @@ main: () -> Int = double(21) + factorial(3) * max(big, -1) - -3
                 "{src}: {diags:#?}"
             );
         }
-        // 方法调用（UFCS / with）与非记录字段访问仍是明确的 E4001
-        let diags = full_check("f: (p: {x: Int}) -> Int = p.with(1)\n");
+        // with 的未知字段是静态类型错误；非记录上的纯字段读取仍不是 UFCS 调用。
+        let diags = full_check("f: (p: {x: Int}) -> Int = p.with(y: 1)\n");
         assert!(
             diags
                 .iter()
-                .any(|d| d.code == "E4001" && d.message.contains("with")),
+                .any(|d| d.code == codes::TYPE_MISMATCH && d.message.contains("with")),
             "{diags:#?}"
         );
         let diags = full_check("f: (x: Int) -> Int = x.foo\n");
@@ -4405,12 +6018,12 @@ main: () -> String =
         // 同一个 id 在同一表达式里取不同类型；函数类型的值也行
         let src = "id: (x: a) -> a = x\nmain: () -> Int = id((n): n * 2)(20) + id(2)\n";
         assert_eq!(codes(src), Vec::<&str>::new(), "{:#?}", full_check(src));
-        // 签名里的类型变量在定义体内 rigid：不能被单态化成 Int
-        let d = first_diag("id: (x: a) -> a = x + 1\nmain: () -> Int = 0\n");
+        // M6：运算给 rigid 记录 `a <: Int`，不再在定义处把 a 单态化；
+        // 约束随方案实例化，错误实参在调用点被拒绝。
+        assert!(full_check("id: (x: a) -> a = x + 1\nmain: () -> Int = 0\n").is_empty());
+        let d = first_diag("id: (x: a) -> a = x + 1\nmain: () -> String = id(\"x\")\n");
         assert_eq!(d.code, codes::TYPE_MISMATCH);
-        assert_eq!(d.span, Some(Span::new(18, 19)));
-        assert!(d.message.contains("`a`"), "{d:#?}");
-        assert!(d.labels.iter().any(|l| l.span == Span::new(8, 9)), "{d:#?}");
+        assert!(d.message.contains("约束"), "{d:#?}");
         // 两个不同的类型变量不能互换
         let d = first_diag("f: (x: a, y: b) -> a = y\nmain: () -> Int = 0\n");
         assert!(

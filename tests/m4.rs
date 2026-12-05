@@ -884,7 +884,7 @@ fn early_return_misuse_is_a_static_error() {
         2,
         &[&["Option", "Result"], &["Int"]],
     );
-    // 错误类型不同：M4 不做平铺（上行图在 M6），必须拒绝而不是静默放行
+    // 没有裸变体边的错误类型不能平铺，必须拒绝而不是静默放行
     assert_static_error(
         "arrow-error-type-mismatch",
         r#"Other: type =
@@ -1221,46 +1221,24 @@ main: () ~> String =
 #[test]
 fn m6_and_later_features_remain_unsupported() {
     let cases: &[(&str, &str)] = &[
-        // newtype（M6）
-        (
-            "newtype",
-            "Point: type = {x: Int, y: Int}\nmain: () -> Int = 0\n",
-        ),
-        // 方法声明 / UFCS（M6）
-        (
-            "method-decl",
-            "Shape: type =\n    | Circle Int\n\nShape.area: (s: Shape) -> Int = 1\nmain: () -> Int = 0\n",
-        ),
-        (
-            "ufcs",
-            "f: (xs: [Int]) -> Int = xs.length()\nmain: () -> Int = 0\n",
-        ),
-        (
-            "ufcs-map",
-            "f: (xs: [Int]) -> [Int] = xs.map((x): x * 2)\nmain: () -> Int = 0\n",
-        ),
+        // 方法声明与 UFCS 自 M6 起由 tests/m6.rs 验收。
         // `?` 效应（M7d）
         (
             "variable-arrow",
             "f: (g: () ?-> Int) -> Int = 1\nmain: () -> Int = 0\n",
         ),
-        ("var", "f: () -> Int =\n    var x: Int = 0\n    x\nmain: () -> Int = f()\n"),
+        (
+            "var",
+            "f: () -> Int =\n    var x: Int = 0\n    x\nmain: () -> Int = f()\n",
+        ),
         // 幂与测试声明
         ("pow", "f: (x: Int) ~> Int = x ^ 2\nmain: () -> Int = 0\n"),
-        (
-            "test",
-            "main: () -> Int = 0\ntest_x: test = assert(True)\n",
-        ),
+        ("test", "main: () -> Int = 0\ntest_x: test = assert(True)\n"),
     ];
     for (name, src) in cases {
         assert_unsupported(name, src);
     }
-    // 跨错误类型平铺（上行图，M6）：裸变体 `| IntErr` 必须被拒绝——
-    // 不能当成一个叫 IntErr 的无载荷构造器静默接受；dict / set 仍不认识
-    assert_rejected_cleanly(
-        "bare-variant",
-        "ParseErr: type =\n    | IntErr\n    | Negative Int\n\nmain: () -> Int = 0\n",
-    );
+    // dict / set 仍不认识；裸变体平铺自 M6 起由 tests/m6.rs 验收。
     assert_rejected_cleanly("dict", "d: #{Int} = #{1, 2}\nmain: () -> Int = 0\n");
 }
 

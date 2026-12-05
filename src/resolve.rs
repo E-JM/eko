@@ -59,6 +59,8 @@ pub struct CtorDecl {
     pub span: Span,
     pub owner: TypeOwner,
     pub index: usize,
+    /// newtype 的同名构造器：检查时返回牌子类型，代码生成只保留载荷（M6）。
+    pub transparent: bool,
     /// 位置载荷的类型（用户类型）。内建构造器的载荷类型由检查器按类型参数确定，
     /// 这里是 `None`。
     pub payload: Option<Type>,
@@ -91,6 +93,10 @@ pub struct Resolution {
     pub ctor_names: HashMap<String, CtorId>,
     /// 全部构造器，按 `CtorId` 下标；前 `builtin_ctor::COUNT` 个是内建的。
     pub ctors: Vec<CtorDecl>,
+    /// `(Type, name)` → 方法声明（M6 UFCS）；方法与自由函数命名空间分开。
+    pub methods: HashMap<(String, String), DefId>,
+    /// `x.f` 的 Span → 当前作用域可见的局部 f（UFCS 第 3 级候选）。
+    pub ufcs_locals: HashMap<Span, LocalId>,
     /// 全部局部变量，按 `LocalId` 下标。
     pub locals: Vec<LocalDecl>,
     pub diagnostics: Vec<Diagnostic>,
@@ -109,13 +115,14 @@ fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
         span: Span::default(),
         owner,
         index,
+        transparent: false,
         payload: None,
         fields: None,
     }
 }
 
 /// 内建函数名 → `Builtin`（用户没有同名声明时才用）。
-fn builtin_fn(name: &str) -> Option<Builtin> {
+pub(crate) fn builtin_fn(name: &str) -> Option<Builtin> {
     Some(match name {
         "length" => Builtin::Length,
         "reverse" => Builtin::Reverse,
@@ -126,6 +133,14 @@ fn builtin_fn(name: &str) -> Option<Builtin> {
         "contains" => Builtin::Contains,
         "min" => Builtin::Min,
         "max" => Builtin::Max,
+        "abs" => Builtin::IntAbs,
+        "not" => Builtin::BoolNot,
+        "map" => Builtin::ListMap,
+        "filter" => Builtin::ListFilter,
+        "fold" => Builtin::ListFold,
+        "or" => Builtin::OptionOr,
+        "ok_or" => Builtin::OptionOkOr,
+        "map_err" => Builtin::ResultMapErr,
         "abort" => Builtin::Abort,
         "assert" => Builtin::Assert,
         _ => return None,
@@ -168,6 +183,9 @@ pub fn resolve(program: &mut Program) -> Resolution {
     // 不能抢先于同名构造器（`Foo: type = | Foo`）。
     let mut declared_names: HashMap<String, DefId> = HashMap::new();
     for (i, (name, span)) in names.iter().enumerate() {
+        if matches!(&program.decls[i].kind, DeclKind::Func(f) if f.owner.is_some()) {
+            continue;
+        }
         if let Some(first) = declared_names.get(name) {
             let diag = Diagnostic::error(codes::DUPLICATE_DEF, *span, format!("重复定义 `{name}`"))
                 .with_label(names[first.0].1, "第一次在这里定义");
@@ -176,20 +194,25 @@ pub fn resolve(program: &mut Program) -> Resolution {
         }
         let def = DefId(i);
         declared_names.insert(name.clone(), def);
-        if !matches!(program.decls[i].kind, DeclKind::Type(_)) {
-            res.top.insert(name.clone(), def);
+        match &program.decls[i].kind {
+            DeclKind::Type(_) => {}
+            DeclKind::Func(f) if f.owner.is_some() => {}
+            _ => {
+                res.top.insert(name.clone(), def);
+            }
         }
     }
 
-    // 类型声明：类型名与构造器名先于所有函数体登记（类型是静态的，允许前向引用）。
-    // 类型名与值 / 构造器名共用顶层命名空间（都是声明名）；构造器与类型可以同名
-    // （`Foo: type = | Foo`：类型位与表达式位不混），构造器与值不能。
+    // 先登记全部类型名，再登记构造器：裸变体平铺可以引用后声明的类型。
     for (i, decl) in program.decls.iter().enumerate() {
-        let DeclKind::Type(ty) = &decl.kind else {
+        if !matches!(decl.kind, DeclKind::Type(_)) {
             continue;
-        };
-        let def = DefId(i);
-        if res.types.contains_key(&decl.name.name) {
+        }
+        let builtin = matches!(
+            decl.name.name.as_str(),
+            "Int" | "Bool" | "String" | "Char" | "Option" | "Result" | "IntErr"
+        );
+        if builtin || res.types.contains_key(&decl.name.name) {
             let mut diag = Diagnostic::error(
                 codes::DUPLICATE_DEF,
                 decl.name.span,
@@ -202,17 +225,48 @@ pub fn resolve(program: &mut Program) -> Resolution {
             continue;
         }
         res.types
-            .insert(decl.name.name.clone(), TypeOwner::User(def));
+            .insert(decl.name.name.clone(), TypeOwner::User(DefId(i)));
+    }
+
+    // 构造器随后登记。类型名与值 / 构造器名共用顶层命名空间；构造器与类型可以同名
+    // （`Foo: type = | Foo`：类型位与表达式位不混），构造器与值不能。
+    for (i, decl) in program.decls.iter().enumerate() {
+        let DeclKind::Type(ty) = &decl.kind else {
+            continue;
+        };
+        let def = DefId(i);
+        let mut declared_ctors = Vec::with_capacity(ty.variants.len() + 1);
+        if let Some(representation) = &ty.representation {
+            // newtype 的类型名在类型位、同名构造器在表达式位；运行时没有额外标签。
+            declared_ctors.push(CtorDecl {
+                name: decl.name.name.clone(),
+                span: decl.name.span,
+                owner: TypeOwner::User(def),
+                index: 0,
+                transparent: true,
+                payload: Some(representation.clone()),
+                fields: None,
+            });
+        }
         for (index, variant) in ty.variants.iter().enumerate() {
             if variant.name.name.is_empty() {
                 continue;
             }
-            let id = CtorId(res.ctors.len() as u32);
-            let decl_ctor = CtorDecl {
+            let flatten = variant.payload.is_none()
+                && res
+                    .types
+                    .get(&variant.name.name)
+                    .is_some_and(|owner| *owner != TypeOwner::User(def));
+            if flatten {
+                // `| IntErr` 是上行边，不是无载荷构造器；不给它分配 CtorId。
+                continue;
+            }
+            declared_ctors.push(CtorDecl {
                 name: variant.name.name.clone(),
                 span: variant.name.span,
                 owner: TypeOwner::User(def),
                 index,
+                transparent: false,
                 payload: match &variant.payload {
                     Some(VariantPayload::Positional(t)) => Some(t.clone()),
                     _ => None,
@@ -221,22 +275,25 @@ pub fn resolve(program: &mut Program) -> Resolution {
                     Some(VariantPayload::Record(fields)) => Some(fields.clone()),
                     _ => None,
                 },
-            };
-            // 构造器名全程序唯一：不能撞别的构造器 / 内建构造器、顶层值，也不能撞类型名
-            //（`| IntErr` 是 M6 的裸变体平铺，不是叫 IntErr 的空构造器；只有与自己的类型同名
-            // 留给 M6 的 newtype）。
+            });
+        }
+        for decl_ctor in declared_ctors {
+            let id = CtorId(res.ctors.len() as u32);
+            let ctor_name = decl_ctor.name.clone();
+            let ctor_span = decl_ctor.span;
+            // 构造器名全程序唯一：不能撞别的构造器 / 内建构造器、顶层值，也不能撞类型名。
+            // 与自己的类型同名合法（和类型 `Foo: type = | Foo` 与 newtype 都一样）。
             let type_clash = res
                 .types
-                .get(&variant.name.name)
+                .get(&ctor_name)
                 .filter(|owner| **owner != TypeOwner::User(def))
                 .copied();
-            let clash = if res.ctor_names.contains_key(&variant.name.name)
-                || builtin_ctor_name(&variant.name.name)
+            let clash = if res.ctor_names.contains_key(&ctor_name) || builtin_ctor_name(&ctor_name)
             {
                 Some(("构造器", "另一个构造器"))
             } else if type_clash.is_some() {
                 Some(("构造器", "类型名"))
-            } else if res.top.contains_key(&variant.name.name) {
+            } else if res.top.contains_key(&ctor_name) {
                 Some(("构造器", "顶层绑定 / 函数"))
             } else {
                 None
@@ -244,18 +301,17 @@ pub fn resolve(program: &mut Program) -> Resolution {
             if let Some((what, other)) = clash {
                 let first = res
                     .ctor_names
-                    .get(&variant.name.name)
+                    .get(&ctor_name)
                     .map(|id| res.ctors[id.0 as usize].span);
                 let mut diag = Diagnostic::error(
                     codes::DUPLICATE_DEF,
-                    variant.name.span,
-                    format!("{what} `{}` 与{other}重名", variant.name.name),
+                    ctor_span,
+                    format!("{what} `{ctor_name}` 与{other}重名"),
                 );
                 if let Some(owner) = type_clash {
                     let builtin = !matches!(owner, TypeOwner::User(_));
                     diag = diag.with_help(format!(
-                        "`{}` 是{}类型，不是构造器{}",
-                        variant.name.name,
+                        "`{ctor_name}` 是{}类型，不是构造器{}",
                         if builtin { "内建" } else { "" },
                         if builtin {
                             "（和类型的裸变体平铺 `| IntErr` 在 M6）"
@@ -263,18 +319,51 @@ pub fn resolve(program: &mut Program) -> Resolution {
                             ""
                         }
                     ));
-                } else if first == Some(Span::default()) || builtin_ctor_name(&variant.name.name) {
-                    diag = diag.with_help(format!("`{}` 是内建构造器", variant.name.name));
+                } else if first == Some(Span::default()) || builtin_ctor_name(&ctor_name) {
+                    diag = diag.with_help(format!("`{ctor_name}` 是内建构造器"));
                 } else if let Some(span) = first {
                     diag = diag.with_label(span, "第一次在这里定义");
-                } else if let Some(&d) = res.top.get(&variant.name.name) {
+                } else if let Some(&d) = res.top.get(&ctor_name) {
                     diag = diag.with_label(names[d.0].1, "这里也有同名声明");
                 }
                 res.diagnostics.push(diag);
                 continue;
             }
             res.ctors.push(decl_ctor);
-            res.ctor_names.insert(variant.name.name.clone(), id);
+            res.ctor_names.insert(ctor_name, id);
+        }
+    }
+
+    // 方法表：owner 必须是已声明类型或内建基础类型；同 owner 同名字冲突。
+    for (i, decl) in program.decls.iter().enumerate() {
+        let DeclKind::Func(f) = &decl.kind else {
+            continue;
+        };
+        let Some(owner) = &f.owner else {
+            continue;
+        };
+        let known = matches!(owner.name.as_str(), "Int" | "Bool" | "String" | "Char")
+            || res.types.contains_key(&owner.name);
+        if !known {
+            res.diagnostics.push(Diagnostic::error(
+                codes::UNKNOWN_TYPE,
+                owner.span,
+                format!("方法 owner `{}` 不是已知类型", owner.name),
+            ));
+            continue;
+        }
+        let key = (owner.name.clone(), decl.name.name.clone());
+        if let Some(first) = res.methods.get(&key) {
+            res.diagnostics.push(
+                Diagnostic::error(
+                    codes::DUPLICATE_DEF,
+                    decl.name.span,
+                    format!("方法 `{}.{}` 重复定义", owner.name, decl.name.name),
+                )
+                .with_label(names[first.0].1, "第一次在这里定义"),
+            );
+        } else {
+            res.methods.insert(key, DefId(i));
         }
     }
 
@@ -398,6 +487,12 @@ fn expr_top_refs(expr: &Expr, out: &mut Vec<DefId>) {
         ExprKind::Record(fields) => {
             for f in fields {
                 expr_top_refs(&f.value, out);
+            }
+        }
+        ExprKind::With { obj, fields } => {
+            expr_top_refs(obj, out);
+            for field in fields {
+                expr_top_refs(&field.value, out);
             }
         }
         ExprKind::Lit(_)
@@ -665,6 +760,9 @@ impl Resolution {
                 }
             }
             ExprKind::Member { obj, name } => {
+                if let Some(local) = lookup_local(scopes, &name.name) {
+                    self.ufcs_locals.insert(expr.span, local);
+                }
                 // `Int.div` / `Int.rem`：stdlib 的 total 孪生，限定名在名称解析就落到内建。
                 if let ExprKind::Name(owner) = &obj.kind {
                     if owner.name == "Int" && matches!(name.name.as_str(), "div" | "rem") {
@@ -673,6 +771,25 @@ impl Resolution {
                         } else {
                             Builtin::IntRem
                         }));
+                        return;
+                    }
+                    let builtin = match (owner.name.as_str(), name.name.as_str()) {
+                        ("Int", "abs") => Some(Builtin::IntAbs),
+                        ("Bool", "not") => Some(Builtin::BoolNot),
+                        ("Option", "or") => Some(Builtin::OptionOr),
+                        ("Result", "or") => Some(Builtin::ResultOr),
+                        ("Option", "ok_or") => Some(Builtin::OptionOkOr),
+                        ("Result", "map_err") => Some(Builtin::ResultMapErr),
+                        _ => None,
+                    };
+                    if let Some(builtin) = builtin {
+                        expr.kind = ExprKind::Var(Var::Builtin(builtin));
+                        return;
+                    }
+                    if let Some(&method) =
+                        self.methods.get(&(owner.name.clone(), name.name.clone()))
+                    {
+                        expr.kind = ExprKind::Var(Var::Top(method));
                         return;
                     }
                 }
@@ -700,6 +817,12 @@ impl Resolution {
                     self.resolve_expr(&mut f.value, scopes, ctx);
                 }
             }
+            ExprKind::With { obj, fields } => {
+                self.resolve_expr(obj, scopes, ctx);
+                for field in fields {
+                    self.resolve_expr(&mut field.value, scopes, ctx);
+                }
+            }
             ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Error => {}
         }
     }
@@ -708,6 +831,11 @@ impl Resolution {
     fn resolve_pattern(&mut self, pattern: &mut Pattern, scopes: &mut Scopes) {
         match &mut pattern.kind {
             PatternKind::Binding { name, local } => {
+                let id = self.declare_local(name, LocalKind::Pattern);
+                *local = Some(id);
+                self.bind(scopes, name, id);
+            }
+            PatternKind::Typed { name, local, .. } => {
                 let id = self.declare_local(name, LocalKind::Pattern);
                 *local = Some(id);
                 self.bind(scopes, name, id);
@@ -1135,6 +1263,7 @@ mod tests {
                 span: Span::new(21, 27),
                 owner: TypeOwner::User(DefId(0)),
                 index: 0,
+                transparent: false,
                 payload: Some(Type {
                     kind: TypeKind::Name(Ident {
                         name: "Int".into(),

@@ -1,0 +1,41 @@
+// M6：newtype、上行与方差、错误平铺、UFCS 和 with。
+Meters: type = Int
+Feet: type = Int
+Millimeters: type = Meters
+Pt: type = {x: Int, y: Int}
+Op: type = (Int, Int) -> Int
+
+m: Meters = Meters (0 - 3)
+add_op: Op = Op (a, b): a + b
+
+ParseErr: type =
+    | IntErr
+    | Negative Int
+AppErr: type =
+    | ParseErr
+    | Timeout
+
+AppErr.group: (e: AppErr) -> String =
+    case e:
+        pe: ParseErr -> "parse"
+        Timeout -> "timeout"
+
+double: (x: Int) -> Int = x * 2
+apply_op: (op: Op, a: Int, b: Int) -> Int = op(a, b)
+apply_plain: (op: (Int, Int) -> Int, a: Int, b: Int) -> Int = op(a, b)
+m_total: (ms: [Meters]) -> Meters = ms.fold(Meters 0, (acc, n): Meters (acc + n))
+positives: (xs: [a]) -> [a] = xs.filter((x): x.abs() == x)
+shift: (p: Pt, dx: Int) -> Pt = p.with(x: p.x + dx)
+parse_div: (n: Int, d: Int) -> Result Int ParseErr =
+    q <- Int.div(n, d)
+    Ok q
+load_div: (n: Int, d: Int) -> Result Int AppErr =
+    q <- parse_div(n, d)
+    Ok q
+
+main: () -> String =
+    p: Pt = Pt {x: 1, y: 2}
+    shifted: Pt = shift(p, 10)
+    mm: Millimeters = Millimeters (Meters 21)
+    abs_m: Meters = m.abs()
+    "{m}, {double(m)}, {m == -3}, {Meters 3 == 3}, {Pt {x: 1, y: 2} == {x: 1, y: 2}}, {p.x}, {shifted.x}, {apply_op(add_op, 2, 3)}, {apply_plain(add_op, 4, 5)}, {add_op(6, 7)}, {double(mm)}, {Meters 1 + 2}, {m_total([Meters 1, Meters 2])}, {abs_m}, {positives([Meters (0 - 2), Meters 5])}, {load_div(8, 2)}, {load_div(1, 0)}, {DivByZero.group()}"

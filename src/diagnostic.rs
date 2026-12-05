@@ -36,6 +36,8 @@ pub mod codes {
     pub const UNREACHABLE: &str = "E3009";
     /// 声明的箭头装不下函数体的效应（如 `->` 的函数体可能中止）。
     pub const EFFECT_MISMATCH: &str = "E3010";
+    /// UFCS 方法候选遮蔽了可直接接收原值的自由函数。
+    pub const UFCS_SHADOW: &str = "E3011";
     // 支持范围
     pub const UNSUPPORTED: &str = "E4001";
     // 运行时 / 内部
@@ -48,8 +50,7 @@ pub mod codes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     Error,
-    /// 还没有会产生警告的规则（效应过宽的警告在 M7）；级别与管道现在就分开。
-    #[allow(dead_code)]
+    /// 警告不阻止代码生成；例如 UFCS 方法遮蔽自由函数（M6）。
     Warning,
     /// VM 中止（M4）：`~>` 通道真的停了。是用户可见的运行时失败，退出码 1，
     /// 渲染成 `panic[…]`，与 Rust panic（编译器 bug）区分。
@@ -78,6 +79,17 @@ impl Diagnostic {
     pub fn error(code: &'static str, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic {
             level: Level::Error,
+            code,
+            message: message.into(),
+            span: Some(span),
+            labels: Vec::new(),
+            help: None,
+        }
+    }
+
+    pub fn warning(code: &'static str, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            level: Level::Warning,
             code,
             message: message.into(),
             span: Some(span),

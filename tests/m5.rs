@@ -259,14 +259,21 @@ fn occurs_check_names_the_constraint_not_variable_numbers() {
 
 #[test]
 fn rigid_type_variables_are_fixed_inside_the_definition() {
-    let err = assert_static_error(
-        "rigid",
-        "id: (x: a) -> a = x + 1\nmain: () -> Int = 0\n",
-        1,
-        &[&["`a`"], &["Int"], &["E3001"]],
+    // M6：定义体里的运算变成随方案保存的 `a <: Int`，不是把 rigid 直接单态化。
+    let out = eko(&[
+        "check",
+        &temp(
+            "rigid-bound",
+            "id: (x: a) -> a = x + 1\nmain: () -> Int = 0\n",
+        ),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_static_error(
+        "rigid-bound-violation",
+        "id: (x: a) -> a = x + 1\nmain: () -> String = id(\"x\")\n",
+        2,
+        &[&["约束"], &["String"], &["Int"]],
     );
-    assert!(err.contains("1:9"), "标签指到签名里声明 a 的位置：\n{err}");
-    assert!(err.contains("help"), "{err}");
     // 两个不同的类型变量不能互换
     let err = assert_static_error(
         "rigid-two",

@@ -200,11 +200,79 @@ fn container_len(obj: &Value) -> usize {
     }
 }
 
+/// 从内建高阶函数调用 eko 闭包。生成一个很小的 trampoline chunk，实参与捕获仍由
+/// 普通 `CallIndirect` 处理；回调里的 panic / internal error 原样传播。
+#[allow(clippy::too_many_arguments)]
+fn execute_callback(
+    program: &BytecodeProgram,
+    closure: &Rc<Closure>,
+    args: Vec<Value>,
+    span: Option<Span>,
+    current_depth: usize,
+    callback_depth: usize,
+    top_values: &mut [TopValueState],
+    eval_counts: Option<&mut [usize]>,
+) -> Result<Value, RunError> {
+    if callback_depth >= MAX_CALLBACK_NESTING {
+        return Err(RunError::Runtime {
+            message: format!("嵌套内建回调超过 {MAX_CALLBACK_NESTING} 层（编译器健壮性限制）"),
+            span,
+        });
+    }
+    let mut constants = vec![Value::Closure(closure.clone())];
+    let argc = args.len() as u32;
+    constants.extend(args);
+    let mut code: Vec<Instr> = (0..constants.len() as u32).map(Instr::Const).collect();
+    code.extend([Instr::CallIndirect { argc }, Instr::Return]);
+    let spans = vec![Span::default(); code.len()];
+    let chunk = Chunk {
+        name: "builtin.callback".to_string(),
+        params: 0,
+        captures: 0,
+        n_locals: 0,
+        code,
+        spans,
+        constants,
+    };
+    // trampoline 是独立入口，不修改也不克隆原 program；顶层值缓存与调用预算共享。
+    execute_inner(
+        program,
+        CALLBACK_ENTRY,
+        eval_counts,
+        current_depth,
+        callback_depth + 1,
+        top_values,
+        Some(&chunk),
+    )
+}
+
 /// 内建函数：实参类型由检查器保证，不对只可能是编译器 bug。
-fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+fn builtin(
+    program: &BytecodeProgram,
+    op: Builtin,
+    args: Vec<Value>,
+    span: Option<Span>,
+    current_depth: usize,
+    callback_depth: usize,
+    top_values: &mut [TopValueState],
+    mut eval_counts: Option<&mut [usize]>,
+) -> Result<Value, RunError> {
     let some = |v: Value| Value::variant(builtin_ctor::SOME.0, "Some", Some(v));
     let none = || Value::variant(builtin_ctor::NONE.0, "None", None);
     let ok = |v: Value| Value::variant(builtin_ctor::OK.0, "Ok", Some(v));
+    let mut callback = |f: &Rc<Closure>, args| {
+        execute_callback(
+            program,
+            f,
+            args,
+            span,
+            current_depth,
+            callback_depth,
+            top_values,
+            eval_counts.as_deref_mut(),
+        )
+    };
     match (op, args.as_slice()) {
         (Builtin::Length, [Value::List(items)]) => Ok(Value::Int(items.len().into())),
         (Builtin::Length, [Value::Str(s)]) => Ok(Value::Int(s.chars().count().into())),
@@ -220,9 +288,9 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
         // `get` / `first` / `last` 是 `[]` 的 total 孪生：越界给 None，负下标与 [] 一致。
         (Builtin::Get, [obj @ (Value::List(_) | Value::Str(_)), Value::Int(i)]) => {
             Ok(match resolve_index(i, container_len(obj)) {
-                Some(_) => {
-                    some(index_value(obj.clone(), i, None).map_err(|_| "get 越界".to_string())?)
-                }
+                Some(_) => some(
+                    index_value(obj.clone(), i, None).map_err(|_| internal("get 越界", span))?,
+                ),
                 None => none(),
             })
         }
@@ -232,7 +300,7 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             } else {
                 some(
                     index_value(obj.clone(), &BigInt::from(0), None)
-                        .map_err(|_| "first 越界".to_string())?,
+                        .map_err(|_| internal("first 越界", span))?,
                 )
             })
         }
@@ -242,7 +310,7 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             } else {
                 some(
                     index_value(obj.clone(), &BigInt::from(-1), None)
-                        .map_err(|_| "last 越界".to_string())?,
+                        .map_err(|_| internal("last 越界", span))?,
                 )
             })
         }
@@ -250,7 +318,7 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             let mut total = BigInt::from(0);
             for item in items.iter() {
                 let Value::Int(n) = item else {
-                    return Err(format!("`sum` 的元素不是 Int：{item:?}"));
+                    return Err(internal(format!("`sum` 的元素不是 Int：{item:?}"), span));
                 };
                 total += n;
             }
@@ -260,7 +328,10 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             let mut best: Option<BigInt> = None;
             for item in items.iter() {
                 let Value::Int(n) = item else {
-                    return Err(format!("`min` / `max` 的元素不是 Int：{item:?}"));
+                    return Err(internal(
+                        format!("`min` / `max` 的元素不是 Int：{item:?}"),
+                        span,
+                    ));
                 };
                 let better = match &best {
                     None => true,
@@ -276,9 +347,77 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
         (Builtin::Contains, [Value::List(items), needle]) => {
             // `contains` 也是相等比较，不能让闭包经 `PartialEq` 退化成指针比较。
             if needle.contains_closure() || items.iter().any(Value::contains_closure) {
-                return Err("`contains` 的 list 含闭包，函数值不可比较".to_string());
+                return Err(internal("`contains` 的 list 含闭包，函数值不可比较", span));
             }
             Ok(Value::Bool(items.contains(needle)))
+        }
+        (Builtin::IntAbs, [Value::Int(n)]) => Ok(Value::Int(n.abs())),
+        (Builtin::BoolNot, [Value::Bool(b)]) => Ok(Value::Bool(!b)),
+        (Builtin::ListMap, [Value::List(items), Value::Closure(f)]) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(callback(f, vec![item.clone()])?);
+            }
+            Ok(Value::List(Rc::new(out)))
+        }
+        (Builtin::ListFilter, [Value::List(items), Value::Closure(f)]) => {
+            let mut out = Vec::new();
+            for item in items.iter() {
+                match callback(f, vec![item.clone()])? {
+                    Value::Bool(true) => out.push(item.clone()),
+                    Value::Bool(false) => {}
+                    other => {
+                        return Err(internal(
+                            format!("`filter` 的回调没有返回 Bool：{other:?}"),
+                            span,
+                        ))
+                    }
+                }
+            }
+            Ok(Value::List(Rc::new(out)))
+        }
+        (Builtin::ListFold, [Value::List(items), init, Value::Closure(f)]) => {
+            let mut acc = init.clone();
+            for item in items.iter() {
+                acc = callback(f, vec![acc, item.clone()])?;
+            }
+            Ok(acc)
+        }
+        (Builtin::OptionOr, [Value::Variant(v), fallback]) if v.ctor == builtin_ctor::NONE.0 => {
+            Ok(fallback.clone())
+        }
+        (Builtin::OptionOr, [Value::Variant(v), _]) if v.ctor == builtin_ctor::SOME.0 => {
+            Ok(v.payload.clone().unwrap_or(Value::Unit))
+        }
+        (Builtin::ResultOr, [Value::Variant(v), fallback]) if v.ctor == builtin_ctor::ERR.0 => {
+            Ok(fallback.clone())
+        }
+        (Builtin::ResultOr, [Value::Variant(v), _]) if v.ctor == builtin_ctor::OK.0 => {
+            Ok(v.payload.clone().unwrap_or(Value::Unit))
+        }
+        (Builtin::OptionOkOr, [Value::Variant(v), err]) => {
+            if v.ctor == builtin_ctor::NONE.0 {
+                Ok(Value::variant(
+                    builtin_ctor::ERR.0,
+                    "Err",
+                    Some(err.clone()),
+                ))
+            } else if v.ctor == builtin_ctor::SOME.0 {
+                Ok(ok(v.payload.clone().unwrap_or(Value::Unit)))
+            } else {
+                Err(internal("`ok_or` 的接收者不是 Option", span))
+            }
+        }
+        (Builtin::ResultMapErr, [Value::Variant(v), Value::Closure(f)]) => {
+            if v.ctor == builtin_ctor::ERR.0 {
+                let payload = v.payload.clone().unwrap_or(Value::Unit);
+                let mapped = callback(f, vec![payload])?;
+                Ok(Value::variant(builtin_ctor::ERR.0, "Err", Some(mapped)))
+            } else if v.ctor == builtin_ctor::OK.0 {
+                Ok(Value::Variant(v.clone()))
+            } else {
+                Err(internal("`map_err` 的接收者不是 Result", span))
+            }
         }
         (Builtin::IntDiv | Builtin::IntRem, [Value::Int(a), Value::Int(b)]) => {
             if b.is_zero() {
@@ -292,7 +431,10 @@ fn builtin(op: Builtin, args: Vec<Value>) -> Result<Value, String> {
             let v = if op == Builtin::IntDiv { a / b } else { a % b };
             Ok(ok(Value::Int(v)))
         }
-        (op, args) => Err(format!("内建 `{op:?}` 的实参类型不对：{args:?}")),
+        (op, args) => Err(internal(
+            format!("内建 `{op:?}` 的实参类型不对：{args:?}"),
+            span,
+        )),
     }
 }
 
@@ -323,17 +465,37 @@ fn run_counting(program: &BytecodeProgram, entry: u32) -> (Result<Value, RunErro
     (result, counts)
 }
 
+const CALLBACK_ENTRY: u32 = u32::MAX;
+const MAX_CALLBACK_NESTING: usize = 256;
+
 fn execute(
     program: &BytecodeProgram,
     entry: u32,
+    eval_counts: Option<&mut [usize]>,
+) -> Result<Value, RunError> {
+    let mut top_values = vec![TopValueState::Unevaluated; program.functions.len()];
+    execute_inner(program, entry, eval_counts, 0, 0, &mut top_values, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_inner(
+    program: &BytecodeProgram,
+    entry: u32,
     mut eval_counts: Option<&mut [usize]>,
+    depth_base: usize,
+    callback_depth: usize,
+    top_values: &mut [TopValueState],
+    trampoline: Option<&Chunk>,
 ) -> Result<Value, RunError> {
     let functions = &program.functions;
-    let chunk = functions
-        .get(entry as usize)
-        .ok_or_else(|| internal("入口函数索引越界", None))?;
+    let chunk = if entry == CALLBACK_ENTRY {
+        trampoline.ok_or_else(|| internal("回调缺少 trampoline", None))?
+    } else {
+        functions
+            .get(entry as usize)
+            .ok_or_else(|| internal("入口函数索引越界", None))?
+    };
     let mut stack: Vec<Value> = vec![Value::Unit; chunk.n_locals as usize];
-    let mut top_values = vec![TopValueState::Unevaluated; functions.len()];
     let mut frames = vec![Frame {
         func: entry as usize,
         pc: 0,
@@ -345,9 +507,13 @@ fn execute(
         let frame = frames
             .last_mut()
             .ok_or_else(|| internal("没有调用帧", None))?;
-        let chunk: &Chunk = functions
-            .get(frame.func)
-            .ok_or_else(|| internal("函数索引越界", None))?;
+        let chunk: &Chunk = if frame.func == CALLBACK_ENTRY as usize {
+            trampoline.ok_or_else(|| internal("回调帧缺少 trampoline", None))?
+        } else {
+            functions
+                .get(frame.func)
+                .ok_or_else(|| internal("函数索引越界", None))?
+        };
         let (instr, span) = match chunk.code.get(frame.pc) {
             Some(instr) => (*instr, chunk.spans.get(frame.pc).copied()),
             None => return Err(internal("pc 越界", None)),
@@ -425,6 +591,33 @@ fn execute(
                 // 字段顺序是结构相等的一部分：排序是 VM 不变量，不信任字节码。
                 fields.sort_by(|a, b| a.0.cmp(&b.0));
                 stack.push(Value::Record(Rc::new(fields)));
+            }
+            Instr::UpdateRecord(n) => {
+                let items = pop_n(&mut stack, n.saturating_mul(2).saturating_add(1), span)?;
+                let mut iter = items.into_iter();
+                let record = iter.next().ok_or_else(|| internal("with 缺少记录", span))?;
+                let Value::Record(fields) = record else {
+                    return Err(internal("with 的接收者不是记录", span));
+                };
+                let mut updated = (*fields).clone();
+                for _ in 0..n {
+                    let name = iter
+                        .next()
+                        .ok_or_else(|| internal("with 缺少字段名", span))?;
+                    let Value::Str(name) = name else {
+                        return Err(internal("with 的字段名不是 String", span));
+                    };
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| internal("with 缺少字段值", span))?;
+                    let Some((_, slot)) = updated.iter_mut().find(|(n, _)| n == name.as_ref())
+                    else {
+                        return Err(internal("with 更新了不存在的字段", span));
+                    };
+                    *slot = value;
+                }
+                updated.sort_by(|a, b| a.0.cmp(&b.0));
+                stack.push(Value::Record(Rc::new(updated)));
             }
             Instr::GetField(idx) => {
                 let name = chunk
@@ -625,7 +818,7 @@ fn execute(
                         return Err(internal("值 thunk 里不应出现 `<-` 指令", span));
                     }
                     if let Some(done) =
-                        return_from_frame(&mut frames, &mut stack, &mut top_values, value, span)?
+                        return_from_frame(&mut frames, &mut stack, top_values, value, span)?
                     {
                         return Ok(done);
                     }
@@ -641,7 +834,17 @@ fn execute(
                     ));
                 }
                 let args = pop_n(&mut stack, argc, span)?;
-                let value = builtin(op, args).map_err(|m| internal(m, span))?;
+                let current_depth = depth_base.saturating_add(frames.len());
+                let value = builtin(
+                    program,
+                    op,
+                    args,
+                    span,
+                    current_depth,
+                    callback_depth,
+                    top_values,
+                    eval_counts.as_deref_mut(),
+                )?;
                 stack.push(value);
             }
             Instr::Jump(target) => frame.pc = target as usize,
@@ -663,7 +866,7 @@ fn execute(
                         span,
                     ));
                 }
-                if frames.len() >= MAX_CALL_DEPTH {
+                if depth_base.saturating_add(frames.len()) >= MAX_CALL_DEPTH {
                     return Err(call_depth_error(span));
                 }
                 let base = stack
@@ -696,7 +899,7 @@ fn execute(
             }
             Instr::CallIndirect { argc } => {
                 let (closure, callee, args) = pop_closure_call(&mut stack, argc, functions, span)?;
-                if frames.len() >= MAX_CALL_DEPTH {
+                if depth_base.saturating_add(frames.len()) >= MAX_CALL_DEPTH {
                     return Err(call_depth_error(span));
                 }
                 let base = stack.len();
@@ -774,7 +977,7 @@ fn execute(
                     stack.push(value);
                     continue;
                 }
-                if frames.len() >= MAX_CALL_DEPTH {
+                if depth_base.saturating_add(frames.len()) >= MAX_CALL_DEPTH {
                     return Err(call_depth_error(span));
                 }
                 if let Some(counts) = eval_counts.as_deref_mut() {
@@ -795,7 +998,7 @@ fn execute(
             Instr::Return => {
                 let value = stack.pop().ok_or_else(|| internal("返回时栈为空", span))?;
                 if let Some(done) =
-                    return_from_frame(&mut frames, &mut stack, &mut top_values, value, span)?
+                    return_from_frame(&mut frames, &mut stack, top_values, value, span)?
                 {
                     return Ok(done);
                 }
@@ -1014,6 +1217,18 @@ main: () -> Bool =
             "每个顶层值恰好求值一次：{counts:?}"
         );
         assert_eq!(counts[41], 0, "main 是普通函数，不是值 thunk");
+    }
+
+    #[test]
+    fn builtin_callbacks_share_top_level_memoization() {
+        let src = "answer: Int = 40 + 2\nmain: () -> [Int] = [0, 1].map((x): answer)\n";
+        let (bytecode, entry) = driver::compile_source(src).unwrap();
+        let (result, counts) = run_counting(&bytecode, entry);
+        assert_eq!(
+            result.unwrap(),
+            Value::List(Rc::new(vec![int(42), int(42)]))
+        );
+        assert_eq!(counts[0], 1, "回调之间也应共享顶层缓存：{counts:?}");
     }
 
     #[test]

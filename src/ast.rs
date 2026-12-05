@@ -51,6 +51,16 @@ pub enum Builtin {
     IntDiv,
     /// `Int.rem`，`%` 的 total 孪生。
     IntRem,
+    /// M6 UFCS / 内建组合子。
+    IntAbs,
+    BoolNot,
+    ListMap,
+    ListFilter,
+    ListFold,
+    OptionOr,
+    ResultOr,
+    OptionOkOr,
+    ResultMapErr,
     /// `abort: (String) ~> a`：panic 通道，不返回。
     Abort,
     /// `assert: (Bool) ~> ()`：条件为 False 时中止。
@@ -172,6 +182,8 @@ pub enum DeclKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FuncDecl {
+    /// `Type.name` 方法的 owner；普通自由函数为 `None`（M6 UFCS）。
+    pub owner: Option<Ident>,
     pub params: Vec<Param>,
     /// 声明的返回类型；`None` 表示省略（M5：`double: (x: Int) = x * 2`，由函数体推断）。
     pub ret: Option<Type>,
@@ -202,7 +214,11 @@ pub struct TypeDecl {
     /// `Tree: type a b = …` 的类型参数，按声明顺序（M5）；非泛型为空。
     /// 参数名小写开头且互不重复（parser 保证），变体载荷里以 `TypeKind::Name` 引用。
     pub params: Vec<Ident>,
+    /// 和类型的变体；newtype 没有变体。
     pub variants: Vec<Variant>,
+    /// `Name: type = T` 的表示类型（M6）。`Some` 时是透明 newtype，
+    /// `variants` 为空；和类型则为 `None`。
+    pub representation: Option<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,10 +387,15 @@ pub enum ExprKind {
     },
     /// `case 被匹配值: 模式 -> 分支 …`；没有被匹配值时是一排守卫（M4）。
     Case(Box<CaseExpr>),
-    /// `x.f` / `x.f()`：认识但不支持，类型检查报 `E4001`。
+    /// `x.f` / `x.f()`：字段或 UFCS 调用（M6）。
     Member {
         obj: Box<Expr>,
         name: Ident,
+    },
+    /// `x.with(field: value, …)`：不可变记录更新，保留 newtype 牌子（M6）。
+    With {
+        obj: Box<Expr>,
+        fields: Vec<RecordField>,
     },
     Error,
 }
@@ -495,6 +516,12 @@ pub enum PatternKind {
     Binding {
         name: Ident,
         /// 名称解析填入。
+        local: Option<LocalId>,
+    },
+    /// `e: ParseErr`：按类型分组匹配，绑定值保持原形状但静态类型收窄（M6）。
+    Typed {
+        name: Ident,
+        ty: Type,
         local: Option<LocalId>,
     },
     /// 字面量：`0`、`'a'`、`True`、`"s"`、`()`。
