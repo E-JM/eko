@@ -34,8 +34,9 @@ pub fn lower_with_hints(
     let mut diagnostics = Vec::new();
     let mut lambdas: Vec<Chunk> = Vec::new();
     let mut functions = Vec::with_capacity(program.decls.len());
-    for decl in &program.decls {
+    for (index, decl) in program.decls.iter().enumerate() {
         let mut b = FuncBuilder::new(
+            DefId(index),
             &decl.name.name,
             program.decls.len(),
             &program.decls,
@@ -73,6 +74,7 @@ pub fn lower_with_hints(
 }
 
 struct FuncBuilder<'a> {
+    current: DefId,
     name: String,
     n_params: u32,
     n_captures: u32,
@@ -93,7 +95,9 @@ struct FuncBuilder<'a> {
 }
 
 impl<'a> FuncBuilder<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        current: DefId,
         name: &str,
         decl_count: usize,
         decls: &'a [Decl],
@@ -103,6 +107,7 @@ impl<'a> FuncBuilder<'a> {
         lambdas: &'a mut Vec<Chunk>,
     ) -> FuncBuilder<'a> {
         FuncBuilder {
+            current,
             name: name.to_string(),
             n_params: 0,
             n_captures: 0,
@@ -293,6 +298,7 @@ impl<'a> FuncBuilder<'a> {
         body: &Block,
     ) -> u32 {
         let mut b = FuncBuilder::new(
+            self.current,
             &self.name,
             self.decl_count,
             self.decls,
@@ -712,7 +718,8 @@ impl<'a> FuncBuilder<'a> {
                 None => self.internal(pat.span, "模式绑定没有经过名称解析"),
             },
             PatternKind::Typed { ty, local, .. } => {
-                let Some(ctors) = type_pattern_ctors(self.resolution, self.decls, ty) else {
+                let Some(ctors) = type_pattern_ctors(self.resolution, self.decls, self.current, ty)
+                else {
                     self.internal(ty.span, "类型分组模式没有经过类型检查");
                     return;
                 };
@@ -994,6 +1001,7 @@ fn collect_declared_block(block: &Block, out: &mut HashSet<LocalId>) {
 fn type_pattern_ctors(
     resolution: &Resolution,
     decls: &[Decl],
+    current: DefId,
     ty: &crate::ast::Type,
 ) -> Option<Vec<CtorId>> {
     fn owner_ctors(
@@ -1030,10 +1038,10 @@ fn type_pattern_ctors(
                     return None;
                 };
                 for variant in &decl.variants {
-                    let Some(&child) = resolution.types.get(&variant.name.name) else {
+                    let Some(child) = resolution.flattened_type_for(def, &variant.name.name) else {
                         continue;
                     };
-                    if variant.payload.is_none() && child != TypeOwner::User(def) {
+                    if variant.payload.is_none() {
                         owner_ctors(resolution, decls, child, visiting, out)?;
                     }
                 }
@@ -1045,7 +1053,10 @@ fn type_pattern_ctors(
 
     let owner = match &ty.kind {
         TypeKind::Name(name) | TypeKind::App { head: name, .. } => {
-            resolution.types.get(&name.name).copied()?
+            resolution.type_for(current, &name.name).found()?
+        }
+        TypeKind::Qualified { module, name, .. } => {
+            resolution.qualified_type(current, &module.name, &name.name)?
         }
         _ => return None,
     };

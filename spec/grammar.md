@@ -1,4 +1,4 @@
-# 当前文法（M0–M6）
+# 当前文法（M0–M7a）
 
 随实现维护的规范文法。只列当前接受的产生式；词法器认出但 parser 不接受的 token 在 `support.md` 里标为“未支持”。
 记号：`*` 零或多次，`+` 一或多次，`?` 可选；`NEWLINE` / `INDENT` / `DEDENT` 是布局 token（括号内换行被吸收）。
@@ -7,7 +7,9 @@
 ## 布局
 
 ```text
-program     := (NEWLINE* decl)* NEWLINE* EOF
+program     := (NEWLINE* (import_decl | decl))* NEWLINE* EOF
+import_decl := "import" NAME ("," NAME)*            // M7a：一条声明一行；模块名小写开头，
+                                                   // 点路径 / `as` 改名 / 选择性导入报 E4001
 decl        := NAME ":" type "=" body                       // 顶层值 / 函数
              | NAME ":=" body                              // 顶层推断绑定（M5）
              | CNAME ":" "type" NAME* "=" NEWLINE INDENT variant+ DEDENT   // 和类型 / 用户泛型（M4 / M5）
@@ -37,8 +39,9 @@ payload     := type                               // 单载荷（可为 Tree a �
 
 ```text
 type         := (NAME | CNAME) type_atom*     // 无参数：类型名 / 类型变量；有参数：内建或用户泛型应用
+              | NAME "." CNAME type_atom*     // 模块限定类型名（M7a）：core.Shape、core.Box Int
               | list_type | record_type | paren_type
-type_atom    := NAME | CNAME | list_type | record_type | paren_type
+type_atom    := NAME | CNAME | NAME "." CNAME | list_type | record_type | paren_type
 list_type    := "[" type "]"
 record_type  := "{" type_field ("," type_field)* "}"
 type_field   := NAME ":" type
@@ -50,6 +53,9 @@ fixed_arrow  := "->" | "~>"
 
 - 类型名包括 `Int` `Bool` `String` `Char` `()`、用户和类型（含 `Tree a` 等泛型应用）、泛型 / 非泛型 newtype 与 prelude 的 `IntErr`；
   函数签名里裸小写名字是类型变量，其他未知名字在检查时报 `E3002`。`[T]` 是内建 list 结构类型，不是泛型类型应用。
+- 模块限定类型名 `core.Shape` / `core.Box Int`（M7a）：模块名小写、类型名大写，限定名与 `App` 同一口径地带类型实参。
+  只接受单个 `模块.类型`；`a.b.C` 这类更长的点路径报 `E4001`，不作嵌套点路径解析。未知模块 / 类型
+  或该模块未导入时由检查器报 `E3002`；同类型名的裸名歧义在使用点报 `E2005`。
 - `Option T` 与 `Result T E` 是内建泛型类型（M4）：参数写全，`E` 是错误类型（M6 起 `<-` 接受错误类型满足 `F <: E` 的 `Result`）。M5 起 `Tree a` 等用户泛型使用同一参数应用与替换机制，参数个数错误报 `E3002`。
 - 非空括号后接 `->` / `~>` 与返回类型时是函数类型；`() -> T` 是无参函数类型。M4 开放 `->` 与 `~>` 两种固定箭头的函数类型（`(Int) ~> Int` 可以做参数类型）；`!->` `!~>` 由 parser 认出，`?` 系箭头报 `E4001`（M7）。
 - 非空括号后没有箭头且参数全部无名时，一个参数是括号类型（`(Int)` 就是 `Int`），两个或更多参数是 tuple 类型；
@@ -93,6 +99,7 @@ branch       := NEWLINE INDENT block DEDENT | expr
 case_branches := NEWLINE INDENT case_branch+ DEDENT      // 分支与普通块一样缩进，一行一个
 case_branch  := pattern ("if" expr)? "->" branch        // 守卫为 False 时落到下一分支
 pattern      := CNAME pattern_arg?                      // 构造器模式：Some v、Err (Msg m)、Rect {w, h: hh, _, ..}
+              | NAME "." CNAME pattern_arg?             // 模块限定构造器模式（M7a）：core.Circle x、core.None
               | "{" pattern_field ("," pattern_field)* "}"   // 记录模式（只作构造器的载荷）
               | "(" pattern ("," pattern)+ ")"          // tuple 模式，元数必须相等
               | INT | CHAR | STRING | "True" | "False" | "()"
@@ -104,6 +111,9 @@ pattern_field := NAME | "_" | NAME ":" pattern         // 简写绑定 / 丢弃 
 ```
 
 - tuple / list / record 字面量分别写成 `(a, b)`、`[a, b]`、`{x: a, y: b}`；`[]` 是空 list，`(a)` 是括号表达式，record 至少一个字段。空 record `{}` 报 `E4001`。这些字面量、调用实参与 lambda 参数表都不接受尾随逗号。
+- 模块限定构造器模式（M7a）与限定类型名同一口径：模块名小写、构造器名大写，只接受单个 `模块.构造器`，
+  更长的点路径报 `E4001`；载荷实参、记录载荷与 `..` 收尾的规则与未限定构造器模式相同。
+  表达式位的 `core.value` / `core.Circle` 不新增形式，仍按 `.` 后缀解析成字段 / UFCS（`Member`）。
 - 构造器应用（M4）吃**一个原子**；newtype 的同名构造器也遵守这条规则（`Meters 3`、`Meters (0 - 3)`）：单个字面量或名字免括号（`Some 5`、`Dog "rex"`、`Circle r`），原子的后缀链随原子（`Ok s.strip()`、`Circle double(3)`、`Circle pt.x`）；实参带中缀运算或本身是构造器应用才括起来（`Some (n - 1)`、`Err (Negative n)`），运算归外层：`Some 1 + 2` 读作 `(Some 1) + 2`。`None` / `Horse` 这类空构造器就是名字本身。
 - newtype 构造器模式在 M6 仍报 `E4001`；普通通配 / 绑定 / 类型分组模式不受影响。
 - `case` 的分支是 `模式 -> 值`，分支体可以是缩进块；分支必须穷尽（用户和类型覆盖全部构造器，Bool 覆盖 True / False，`Int` / `String` / `Char` 等要有 `_` 或绑定收尾），不可达分支报错（M4）。没有被匹配值的 `case:` 守卫形、`..` 收尾、tuple 模式与守卫见 `support.md` 的状态。

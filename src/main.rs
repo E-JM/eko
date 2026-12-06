@@ -13,6 +13,7 @@ mod diagnostic;
 mod driver;
 mod lexer;
 mod lower;
+mod module;
 mod parser;
 mod resolve;
 mod source;
@@ -30,13 +31,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use diagnostic::{codes, Diagnostic, Level};
-use driver::FrontEnd;
-use source::SourceFile;
+use driver::ModuleFrontEnd;
+use span::Span;
 use value::Value;
 use vm::RunError;
 
 #[derive(Parser)]
-#[command(name = "eko", version, about = "eko 编译器：MVP 子集（PLAN.md M0–M4）")]
+#[command(name = "eko", version, about = "eko 编译器：PLAN.md M0–M7a 子集")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -82,53 +83,56 @@ fn main() -> ExitCode {
 
 fn dispatch(command: &Command) -> ExitCode {
     let path = command.path();
-    let source = match driver::load(path) {
-        Ok(source) => source,
+    if matches!(command, Command::DumpTokens { .. }) {
+        let source = match driver::load(path) {
+            Ok(source) => source,
+            Err(d) => {
+                eprintln!("error[{}]: {}", d.code, d.message);
+                return ExitCode::from(1);
+            }
+        };
+        let (tokens, diags) = lexer::lex(&source.text);
+        let mut out = String::new();
+        for t in &tokens {
+            let (line, col) = source.line_col(t.span.start);
+            let _ = writeln!(
+                out,
+                "{:>4}..{:<4} {:>3}:{:<3} {:?}",
+                t.span.start, t.span.end, line, col, t.kind
+            );
+        }
+        print_stdout(&out);
+        driver::print_diagnostics(&diags, &source);
+        return exit(diagnostic::has_errors(&diags));
+    }
+    let fe = match driver::front_end_file(path) {
+        Ok(fe) => fe,
         Err(d) => {
             eprintln!("error[{}]: {}", d.code, d.message);
             return ExitCode::from(1);
         }
     };
+    driver::print_module_diagnostics(&fe.diagnostics, &fe.graph);
+    let has_errors = diagnostic::has_errors(&fe.diagnostics);
+    if matches!(command, Command::DumpAst { .. }) {
+        print_stdout(&format!("{:#?}\n", fe.program));
+        return exit(has_errors);
+    }
+    if has_errors {
+        return ExitCode::from(1);
+    }
     match command {
-        Command::Check { .. } => {
-            let fe = driver::front_end(source);
-            driver::print_diagnostics(&fe.diagnostics, &fe.source);
-            exit(diagnostic::has_errors(&fe.diagnostics))
-        }
-        Command::Run { .. } => run(source),
-        Command::DumpTokens { .. } => {
-            let (tokens, diags) = lexer::lex(&source.text);
-            let mut out = String::new();
-            for t in &tokens {
-                let (line, col) = source.line_col(t.span.start);
-                let _ = writeln!(
-                    out,
-                    "{:>4}..{:<4} {:>3}:{:<3} {:?}",
-                    t.span.start, t.span.end, line, col, t.kind
-                );
+        Command::Check { .. } => ExitCode::SUCCESS,
+        Command::Run { .. } => run(fe),
+        Command::DumpAst { .. } => unreachable!(),
+        Command::DumpBytecode { .. } => match fe.bytecode() {
+            Ok((program, _)) => {
+                dump_bytecode(&program);
+                ExitCode::SUCCESS
             }
-            print_stdout(&out);
-            driver::print_diagnostics(&diags, &source);
-            exit(diagnostic::has_errors(&diags))
-        }
-        Command::DumpAst { .. } => {
-            let fe = driver::front_end(source);
-            print_stdout(&format!("{:#?}\n", fe.program));
-            driver::print_diagnostics(&fe.diagnostics, &fe.source);
-            exit(diagnostic::has_errors(&fe.diagnostics))
-        }
-        Command::DumpBytecode { .. } => {
-            let fe = driver::front_end(source);
-            driver::print_diagnostics(&fe.diagnostics, &fe.source);
-            if diagnostic::has_errors(&fe.diagnostics) {
-                return ExitCode::from(1);
-            }
-            match fe.bytecode() {
-                Ok((program, _)) => dump_bytecode(&program),
-                Err(d) => return report(d, &fe.source),
-            }
-            ExitCode::SUCCESS
-        }
+            Err(d) => report_module(d, &fe.graph),
+        },
+        Command::DumpTokens { .. } => unreachable!(),
     }
 }
 
@@ -140,15 +144,14 @@ fn exit(has_errors: bool) -> ExitCode {
     }
 }
 
-fn run(source: SourceFile) -> ExitCode {
-    let fe: FrontEnd = driver::front_end(source);
-    driver::print_diagnostics(&fe.diagnostics, &fe.source);
-    if diagnostic::has_errors(&fe.diagnostics) {
-        return ExitCode::from(1);
-    }
+fn runtime_span(fe: &ModuleFrontEnd, span: Option<Span>) -> Span {
+    span.unwrap_or_else(|| Span::at(fe.graph.module(fe.graph.root).span_base))
+}
+
+fn run(fe: ModuleFrontEnd) -> ExitCode {
     let (program, entry) = match fe.bytecode() {
         Ok(it) => it,
-        Err(d) => return report(d, &fe.source),
+        Err(d) => return report_module(d, &fe.graph),
     };
     match vm::run(&program, entry) {
         Ok(value) => {
@@ -157,18 +160,18 @@ fn run(source: SourceFile) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(RunError::Runtime { message, span }) => report(
-            Diagnostic::error(codes::RUNTIME, span.unwrap_or_default(), message),
-            &fe.source,
+        Err(RunError::Runtime { message, span }) => report_module(
+            Diagnostic::error(codes::RUNTIME, runtime_span(&fe, span), message),
+            &fe.graph,
         ),
         // VM 中止（`/ 0`、越界、assert 失败、abort）：独立的用户诊断，退出码 1。
-        Err(RunError::Panic { message, span }) => report(
-            Diagnostic::panic(codes::PANIC, span.unwrap_or_default(), message),
-            &fe.source,
+        Err(RunError::Panic { message, span }) => report_module(
+            Diagnostic::panic(codes::PANIC, runtime_span(&fe, span), message),
+            &fe.graph,
         ),
-        Err(RunError::Internal { message, span }) => report(
-            Diagnostic::internal(codes::INTERNAL, span, message),
-            &fe.source,
+        Err(RunError::Internal { message, span }) => report_module(
+            Diagnostic::internal(codes::INTERNAL, Some(runtime_span(&fe, span)), message),
+            &fe.graph,
         ),
     }
 }
@@ -178,9 +181,12 @@ fn print_stdout(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
-/// 打印一条诊断：用户错误退出码 1，内部错误 101。
-fn report(d: Diagnostic, source: &SourceFile) -> ExitCode {
-    eprint!("{}", diagnostic::render(&d, Some(source)));
+/// 打印一条多模块诊断：用户错误退出码 1，内部错误 101。
+fn report_module(d: Diagnostic, graph: &module::ModuleGraph) -> ExitCode {
+    eprint!(
+        "{}",
+        diagnostic::render_with(&d, |span| graph.localize(span))
+    );
     if d.level == Level::Internal {
         ExitCode::from(101)
     } else {

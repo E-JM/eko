@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diagnostic::{codes, Diagnostic};
-use crate::resolve::{builtin_fn, CtorDecl, Resolution, TypeOwner};
+use crate::resolve::{builtin_fn, CtorDecl, MethodOwner, NameLookup, Resolution, TypeOwner};
 use crate::span::Span;
 use crate::types::{
     rewrite, substitute_rigids, BoundKind, Effect, Infer, NewtypeType, RigidVar, Scheme, SumId,
@@ -640,6 +640,22 @@ impl Checker<'_> {
                 )
             }
             TypeKind::App { head, args } => self.resolve_app(ann.span, head, args),
+            TypeKind::Qualified { module, name, args } => {
+                let owner = self
+                    .resolution
+                    .qualified_type(self.current, &module.name, &name.name);
+                match owner {
+                    Some(owner) => self.resolve_owner_type(ann.span, &name.name, owner, args),
+                    None => {
+                        self.error(
+                            codes::UNKNOWN_TYPE,
+                            ann.span,
+                            format!("模块 `{}` 没有类型 `{}`", module.name, name.name),
+                        );
+                        Type::Error
+                    }
+                }
+            }
             TypeKind::Error => Type::Error,
         }
     }
@@ -662,23 +678,24 @@ impl Checker<'_> {
                 Type::Error
             }
             other => {
-                if let Some(owner) = self.resolution.types.get(other).copied() {
-                    let arity = self.type_arity(owner);
-                    if arity > 0 {
-                        let example = self.type_example(other, owner);
-                        self.error(
-                            codes::UNKNOWN_TYPE,
-                            span,
-                            format!("`{other}` 需要 {arity} 个类型参数（如 `{example}`）"),
-                        );
+                match self.resolution.type_for(self.current, other) {
+                    NameLookup::Found(owner) => {
+                        return self.resolve_owner_type(span, other, owner, &[]);
+                    }
+                    NameLookup::Ambiguous(candidates) => {
+                        let candidates = candidates
+                            .into_iter()
+                            .map(|(module, _)| {
+                                (module, self.resolution.module_name(module).to_string())
+                            })
+                            .collect::<Vec<_>>();
+                        let diagnostic =
+                            self.resolution
+                                .ambiguous_diagnostic(span, other, &candidates);
+                        self.diagnostics.push(diagnostic);
                         return Type::Error;
                     }
-                    return match owner {
-                        TypeOwner::User(def) if self.is_newtype(def) => {
-                            Type::newtype(def, other, Vec::new())
-                        }
-                        _ => self.sum_type(owner, other, Vec::new()),
-                    };
+                    NameLookup::Missing => {}
                 }
                 if !name.is_upper() {
                     return match self.lookup_type_var(other) {
@@ -760,10 +777,7 @@ impl Checker<'_> {
             return None;
         }
         self.resolution
-            .types
-            .get(&variant.name.name)
-            .copied()
-            .filter(|owner| *owner != TypeOwner::User(parent))
+            .flattened_type_for(parent, &variant.name.name)
     }
 
     fn closed_owner_type(&self, owner: TypeOwner) -> Option<Type> {
@@ -819,7 +833,23 @@ impl Checker<'_> {
         let owner = match head_name {
             "Option" => Some(TypeOwner::Option),
             "Result" => Some(TypeOwner::Result),
-            other => self.resolution.types.get(other).copied(),
+            other => match self.resolution.type_for(self.current, other) {
+                NameLookup::Found(owner) => Some(owner),
+                NameLookup::Ambiguous(candidates) => {
+                    let candidates = candidates
+                        .into_iter()
+                        .map(|(module, _)| {
+                            (module, self.resolution.module_name(module).to_string())
+                        })
+                        .collect::<Vec<_>>();
+                    let diagnostic = self
+                        .resolution
+                        .ambiguous_diagnostic(span, other, &candidates);
+                    self.diagnostics.push(diagnostic);
+                    return Type::Error;
+                }
+                NameLookup::Missing => None,
+            },
         };
         let Some(owner) = owner else {
             let mut diag =
@@ -836,22 +866,49 @@ impl Checker<'_> {
             self.diagnostics.push(diag);
             return Type::Error;
         };
+        self.resolve_owner_type(span, head_name, owner, args)
+    }
+
+    fn resolve_owner_type(
+        &mut self,
+        span: Span,
+        name: &str,
+        owner: TypeOwner,
+        args: &[crate::ast::Type],
+    ) -> Type {
         let arity = self.type_arity(owner);
+        if args.is_empty() {
+            if arity > 0 {
+                let example = self.type_example(name, owner);
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    span,
+                    format!("`{name}` 需要 {arity} 个类型参数（如 `{example}`）"),
+                );
+                return Type::Error;
+            }
+            return match owner {
+                TypeOwner::User(def) if self.is_newtype(def) => {
+                    Type::newtype(def, name, Vec::new())
+                }
+                _ => self.sum_type(owner, name, Vec::new()),
+            };
+        }
         if arity == 0 {
             self.error(
                 codes::UNKNOWN_TYPE,
                 span,
-                format!("类型 `{head_name}` 不接受类型参数（它没有声明类型参数）"),
+                format!("类型 `{name}` 不接受类型参数（它没有声明类型参数）"),
             );
             return Type::Error;
         }
         if args.len() != arity {
-            let example = self.type_example(head_name, owner);
+            let example = self.type_example(name, owner);
             self.error(
                 codes::UNKNOWN_TYPE,
                 span,
                 format!(
-                    "`{head_name}` 需要 {arity} 个类型参数，得到 {}（如 `{example}`）",
+                    "`{name}` 需要 {arity} 个类型参数，得到 {}（如 `{example}`）",
                     args.len()
                 ),
             );
@@ -859,8 +916,8 @@ impl Checker<'_> {
         }
         let args: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
         match owner {
-            TypeOwner::User(def) if self.is_newtype(def) => Type::newtype(def, head_name, args),
-            _ => self.sum_type(owner, head_name, args),
+            TypeOwner::User(def) if self.is_newtype(def) => Type::newtype(def, name, args),
+            _ => self.sum_type(owner, name, args),
         }
     }
 
@@ -2827,14 +2884,19 @@ impl Checker<'_> {
         )
     }
 
-    fn receiver_type_name(ty: &Type) -> Option<String> {
+    fn receiver_method_owner(ty: &Type) -> Option<MethodOwner> {
         match ty {
-            Type::Int => Some("Int".to_string()),
-            Type::Bool => Some("Bool".to_string()),
-            Type::Str => Some("String".to_string()),
-            Type::Char => Some("Char".to_string()),
-            Type::Sum(sum) => Some(sum.name.to_string()),
-            Type::Newtype(newtype) => Some(newtype.name.to_string()),
+            Type::Int => Some(MethodOwner::Int),
+            Type::Bool => Some(MethodOwner::Bool),
+            Type::Str => Some(MethodOwner::String),
+            Type::Char => Some(MethodOwner::Char),
+            Type::Sum(sum) => Some(MethodOwner::Type(match sum.id {
+                SumId::Option => TypeOwner::Option,
+                SumId::Result => TypeOwner::Result,
+                SumId::IntErr => TypeOwner::IntErr,
+                SumId::User(def) => TypeOwner::User(def),
+            })),
+            Type::Newtype(newtype) => Some(MethodOwner::Type(TypeOwner::User(newtype.id))),
             _ => None,
         }
     }
@@ -2876,7 +2938,7 @@ impl Checker<'_> {
                     continue;
                 }
                 seen.push(ty.clone());
-                if let Some(owner) = Self::receiver_type_name(&ty) {
+                if let Some(owner) = Self::receiver_method_owner(&ty) {
                     if let Some(def) = self.resolution.methods.get(&(owner, name.to_string())) {
                         candidates.push(*def);
                     }
@@ -2961,7 +3023,10 @@ impl Checker<'_> {
             };
             let method_name = format!("方法 `{owner}.{}`", name.name);
             // 若同作用域自由函数能直接吃原接收者，方法候选会遮蔽它；警告但不阻止。
-            if let Some(free) = self.resolution.top.get(&name.name).copied() {
+            if let Some(free) = match self.resolution.top_for(self.current, &name.name) {
+                NameLookup::Found(free) => Some(free),
+                _ => None,
+            } {
                 let free_ty = self.infer.resolve(&self.sigs[free.0]);
                 let accepts = free_ty
                     .as_fn()
@@ -3015,25 +3080,39 @@ impl Checker<'_> {
                 Some(obj_ty),
             );
         }
-        if let Some(def) = self.resolution.top.get(&name.name).copied() {
-            if matches!(self.decls[def.0].kind, DeclKind::Func(_)) {
-                self.hints
-                    .targets
-                    .insert(callee_span, CallTarget::Free(def));
-                let callee_ty = self.top_ref(def, callee_span);
-                let all_args = std::iter::once(obj.clone())
-                    .chain(args.iter().cloned())
-                    .collect::<Vec<_>>();
-                return self.apply_fn(
-                    callee_span,
-                    Some(format!("函数 `{}`", name.name)),
-                    callee_ty,
-                    &all_args,
-                    span,
-                    expected,
-                    Some(obj_ty),
-                );
+        match self.resolution.top_for(self.current, &name.name) {
+            NameLookup::Found(def) => {
+                if matches!(self.decls[def.0].kind, DeclKind::Func(_)) {
+                    self.hints
+                        .targets
+                        .insert(callee_span, CallTarget::Free(def));
+                    let callee_ty = self.top_ref(def, callee_span);
+                    let all_args = std::iter::once(obj.clone())
+                        .chain(args.iter().cloned())
+                        .collect::<Vec<_>>();
+                    return self.apply_fn(
+                        callee_span,
+                        Some(format!("函数 `{}`", name.name)),
+                        callee_ty,
+                        &all_args,
+                        span,
+                        expected,
+                        Some(obj_ty),
+                    );
+                }
             }
+            NameLookup::Ambiguous(candidates) => {
+                let candidates = candidates
+                    .into_iter()
+                    .map(|(module, _)| (module, self.resolution.module_name(module).to_string()))
+                    .collect::<Vec<_>>();
+                let diagnostic =
+                    self.resolution
+                        .ambiguous_diagnostic(name.span, &name.name, &candidates);
+                self.diagnostics.push(diagnostic);
+                return Type::Error;
+            }
+            NameLookup::Missing => {}
         }
         let builtin = if name.name == "or"
             && matches!(
@@ -5160,6 +5239,7 @@ impl Checker<'_> {
             Head::Ctor(ctor) => {
                 let decl = self.ctor(*ctor);
                 let mut pattern = CtorPattern {
+                    module: None,
                     name: Ident {
                         name: decl.name.clone(),
                         span,
@@ -5334,6 +5414,7 @@ impl Pat<'_> {
             },
             Pat::Ctor(ctor) => Pattern {
                 kind: PatternKind::Ctor(Box::new(CtorPattern {
+                    module: None,
                     name: Ident {
                         name: String::new(),
                         span: Span::default(),

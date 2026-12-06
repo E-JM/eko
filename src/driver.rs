@@ -13,20 +13,24 @@ use crate::ast::{DeclKind, Program};
 use crate::bytecode::BytecodeProgram;
 use crate::check::{self, CallHints};
 use crate::diagnostic::{self, codes, Diagnostic};
+#[cfg(test)]
 use crate::lexer;
 use crate::lower;
+use crate::module::ModuleGraph;
+#[cfg(test)]
 use crate::parser;
 use crate::resolve::{self, Resolution};
 use crate::source::{LoadError, SourceFile};
 use crate::span::Span;
 
+#[derive(Debug)]
 pub struct LoadDiagnostic {
     pub code: &'static str,
     pub message: String,
 }
 
-pub fn load(path: &Path) -> Result<SourceFile, LoadDiagnostic> {
-    SourceFile::load(path).map_err(|e| match e {
+fn load_error(path: &Path, error: LoadError) -> LoadDiagnostic {
+    match error {
         LoadError::NotFound => LoadDiagnostic {
             code: codes::IO,
             message: format!("文件不存在：`{}`", path.display()),
@@ -39,9 +43,14 @@ pub fn load(path: &Path) -> Result<SourceFile, LoadDiagnostic> {
             code: codes::INVALID_UTF8,
             message: format!("不是合法的 UTF-8 文本：`{}`", path.display()),
         },
-    })
+    }
 }
 
+pub fn load(path: &Path) -> Result<SourceFile, LoadDiagnostic> {
+    SourceFile::load(path).map_err(|error| load_error(path, error))
+}
+
+#[cfg(test)]
 pub struct FrontEnd {
     pub source: SourceFile,
     pub program: Program,
@@ -50,6 +59,94 @@ pub struct FrontEnd {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+pub struct ModuleFrontEnd {
+    pub graph: ModuleGraph,
+    pub program: Program,
+    pub resolution: Resolution,
+    pub hints: CallHints,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// 从入口路径加载、合并并检查全部可达模块。
+pub fn front_end_file(path: &Path) -> Result<ModuleFrontEnd, LoadDiagnostic> {
+    let graph = ModuleGraph::load(path).map_err(|error| load_error(path, error))?;
+    Ok(front_end_modules(graph))
+}
+
+pub fn front_end_modules(mut graph: ModuleGraph) -> ModuleFrontEnd {
+    let (program, mut diagnostics) = graph.merge_program();
+    let mut resolution = Resolution::default();
+    let mut hints = CallHints::default();
+    let mut program = program;
+    if !diagnostic::has_errors(&diagnostics) {
+        resolution = resolve::resolve_modules(&mut program, &graph);
+        diagnostics.extend(resolution.diagnostics.iter().cloned());
+        let (checked, call_hints) = check::check_with_hints(&program, &resolution);
+        diagnostics.extend(checked);
+        hints = call_hints;
+    }
+    ModuleFrontEnd {
+        graph,
+        program,
+        resolution,
+        hints,
+        diagnostics,
+    }
+}
+
+impl ModuleFrontEnd {
+    pub fn entry(&self) -> Result<u32, Diagnostic> {
+        let Some(def) = self.resolution.own_top(self.graph.root, "main") else {
+            return Err(Diagnostic::error(
+                codes::NO_ENTRY,
+                Span::at(self.graph.module(self.graph.root).span_base),
+                "`eko run` 需要入口模块的 `main: () -> T = ...`",
+            ));
+        };
+        let decl = &self.program.decls[def.0];
+        match &decl.kind {
+            DeclKind::Func(f) if f.params.is_empty() => Ok(def.0 as u32),
+            DeclKind::Func(_) => Err(Diagnostic::error(
+                codes::NO_ENTRY,
+                decl.span,
+                "入口 `main` 不能有参数（能力参数将在 M7b 接入）",
+            )),
+            _ => Err(Diagnostic::error(
+                codes::NO_ENTRY,
+                decl.span,
+                "入口 `main` 必须是函数：`main: () -> T = ...`",
+            )),
+        }
+    }
+
+    pub fn bytecode(&self) -> Result<(BytecodeProgram, u32), Diagnostic> {
+        let entry = self.entry()?;
+        let (mut program, internal) =
+            lower::lower_with_hints(&self.program, &self.resolution, &self.hints);
+        if let Some(d) = internal.into_iter().next() {
+            return Err(d);
+        }
+        program.entry = Some(entry);
+        Ok((program, entry))
+    }
+
+    /// M7a 只负责收集和归属；Test 能力与隔离执行留给后续里程碑。
+    #[allow(dead_code)] // eko test 在 Test 能力就绪后消费这个稳定收集入口。
+    pub fn test_functions(&self) -> Vec<u32> {
+        let mut tests = Vec::new();
+        for module in self.graph.reachable() {
+            for index in self.graph.module(module).decl_range.clone() {
+                let decl = &self.program.decls[index];
+                if decl.name.name.starts_with("test_") && matches!(decl.kind, DeclKind::Func(_)) {
+                    tests.push(index as u32);
+                }
+            }
+        }
+        tests
+    }
+}
+
+#[cfg(test)]
 pub fn front_end(source: SourceFile) -> FrontEnd {
     let (tokens, mut diagnostics) = lexer::lex(&source.text);
     let (mut program, parse_diags) = parser::parse(tokens);
@@ -72,6 +169,7 @@ pub fn front_end(source: SourceFile) -> FrontEnd {
     }
 }
 
+#[cfg(test)]
 impl FrontEnd {
     /// `eko run` 的入口：无参数的 `main` 函数，返回它的 `DefId`。
     pub fn entry(&self) -> Result<u32, Diagnostic> {
@@ -176,6 +274,15 @@ pub fn print_diagnostics(diagnostics: &[Diagnostic], source: &SourceFile) {
     }
 }
 
+pub fn print_module_diagnostics(diagnostics: &[Diagnostic], graph: &ModuleGraph) {
+    for diagnostic in diagnostics {
+        eprint!(
+            "{}",
+            diagnostic::render_with(diagnostic, |span| graph.localize(span))
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +296,33 @@ mod tests {
         ));
         assert_eq!(fe.diagnostics.len(), 1);
         assert_eq!(fe.diagnostics[0].code, codes::SYNTAX);
+    }
+
+    #[test]
+    fn module_test_collection_uses_only_reachable_modules() {
+        let dir =
+            std::env::temp_dir().join(format!("eko-driver-module-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.eko"),
+            "import lib\nmain: () -> Int = 0\ntest_root: () -> Int = 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib.eko"),
+            "main: () -> Int = 99\ntest_lib: () -> Int = 0\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("other.eko"), "test_other: () -> Int = 0\n").unwrap();
+        let fe = front_end_file(&dir.join("main.eko")).unwrap();
+        assert!(fe.diagnostics.is_empty(), "{:#?}", fe.diagnostics);
+        let mut names: Vec<_> = fe
+            .test_functions()
+            .into_iter()
+            .map(|def| fe.program.decls[def as usize].name.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["test_lib", "test_root"]);
     }
 
     #[test]

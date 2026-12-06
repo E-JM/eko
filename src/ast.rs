@@ -147,7 +147,18 @@ impl fmt::Display for ArrowKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    /// 顶层 `import` 声明，按源码顺序（M7a）。
+    pub imports: Vec<ImportDecl>,
     pub decls: Vec<Decl>,
+}
+
+/// `import core, effects`（M7a）：一条声明一行，模块名必须是小写标识符；
+/// 点路径、`as` 改名与选择性导入由 parser 报 E4001，不进 AST。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportDecl {
+    pub names: Vec<Ident>,
+    /// 从 `import` 关键字到声明末尾（含诊断后跳过的内容）。
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +275,14 @@ pub enum TypeKind {
     /// 参数个数由检查器对照 `TypeDecl.params`）。小写名字单独出现（`a`）是类型变量。
     App {
         head: Ident,
+        args: Vec<Type>,
+    },
+    /// `core.Shape` / `core.Box Int`：模块限定的类型名（M7a）。`args` 与 `App` 同一口径，
+    /// 空的是裸限定名；未限定的名字仍是 `Name` / `App`。只接受单个 `模块.类型`，
+    /// 更长的点路径由 parser 报 E4001，不产生嵌套限定。
+    Qualified {
+        module: Ident,
+        name: Ident,
         args: Vec<Type>,
     },
     Error,
@@ -536,6 +555,9 @@ pub enum PatternKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CtorPattern {
+    /// 模块限定（M7a）：`core.Circle x` 的 `core`；未限定的构造器是 `None`。
+    /// 只接受单个 `模块.构造器`，更长的点路径由 parser 报 E4001。
+    pub module: Option<Ident>,
     pub name: Ident,
     /// 名称解析填入；未定义的构造器是 `None`（已报 E2002）。
     pub ctor: Option<CtorId>,
