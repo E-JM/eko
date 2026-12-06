@@ -127,7 +127,7 @@ INT         := [0-9]+                      // 任意精度；后接字母是 E10
 STRING      := '"' (TEXT_CHAR | ESCAPE | INTERP)* '"'     // 不能跨行
 CHAR        := "'" (SCALAR_CHAR | ESCAPE) "'"            // 恰好一个 Unicode 标量值；转义集与 String 共用
 INTERP      := "{" (IDENT_START | "[") … "}"            // `{` 紧跟标识符或 list 的 `[` 才是插值，内部重新进入普通词法 / 语法；
-                                                         // 只接受一个表达式；其他 `{` 是字面量（json.eko 的 "{\n" 依赖这一点，设计未明说，待确认）
+                                                         // 只接受一个表达式；其他 `{` 是字面量（design/json.eko 的 "{\n" 依赖这一点，设计未明说，待确认）
 ESCAPE      := "\n" | "\t" | "\r" | "\\" | "\"" | "\'" | "\/" | "\u{" HEX{1,6} "}"
 IDENT_START := [A-Za-z_]
 IDENT       := IDENT_START [A-Za-z0-9_]*        // 大写开头是类型 / 构造器名，小写开头是绑定

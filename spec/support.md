@@ -54,7 +54,7 @@
 | 构造器应用 `Circle 5`、`Dog "rex"`、`Some (n - 1)`、`Horse` | 已支持 | M4：吃一个原子，中缀归外层；构造器值可比较（结构相等：标签 + 载荷）、可显示、可作 list / tuple / record 元素；`Ok 1 == Some 1`、`Some 1 == 1` 这类跨类型比较报类型错误（没有隐式上行） |
 | 内建 `Option a` / `Result a e`、prelude `IntErr` | 已支持 | `None` / `Some` / `Ok` / `Err` / `DivByZero` / `RemByZero` / `NotInt` 是 prelude 构造器；M5 起与用户泛型共用和类型参数、fresh 变量与合一机制；独立裸 `None` 等无法确定参数时 `E3007` |
 | `case` 模式匹配 | 已支持 | M4：构造器 / 记录 / 字面量（Int、Char、String、Bool）/ 通配 / 绑定 / tuple 模式，嵌套构造器模式 `Some (Some v)`，记录模式字段要列全、`_` 丢弃、`名字: 模式` 改名、`..` 收尾；M6 顶层分组模式 `e: ErrorType` 覆盖该子类型的全部构造器；分支体可为缩进块；守卫 `模式 if 条件`；穷尽性（`E3008`）与不可达分支（`E3009`）检查；模式类型 / 载荷错误是 `E3xxx` 静态诊断，都在 codegen 前 |
-| `case:` 无被匹配值的守卫形（tour.eko `classify`） | 部分支持 | 普通 `case value:` 的守卫已支持；无被匹配值时目前只接受 `_ if 条件 -> …`，tour 的直接布尔条件写法尚未开放 |
+| `case:` 无被匹配值的守卫形（design/tour.eko `classify`） | 部分支持 | 普通 `case value:` 的守卫已支持；无被匹配值时目前只接受 `_ if 条件 -> …`，tour 的直接布尔条件写法尚未开放 |
 | dict / set 类型与字面量 | 未支持 | `#{` 报 `E4001` |
 | 用户泛型类型（`Tree a`、`Pair a b`） | 已支持 | M5：参数小写且不重复；位置 / 记录载荷、递归应用、构造器与模式匹配都按使用点替换参数；参数数量错误 `E3002`；运行时擦除类型参数 |
 | newtype `Name: type a = T` | 已支持 | M6：泛型 / 非泛型同名构造器、表示边、运行时只保留载荷；裸值不自动获得牌子；构造器模式仍明确报 `E4001` |
@@ -102,7 +102,7 @@
 | `get` | `([a], Int) -> Option a`、`(String, Int) -> Option Char` | `[]` 的 total 孪生：负下标与 `[]` 一致，越界 / 空容器给 `None` |
 | `first` / `last` | `([a]) -> Option a` | `head` 的 total 孪生；空表 `None` |
 | `reverse` | `([a]) -> [a]` | 新 list，原值不动 |
-| `sum` / `contains` / `min` / `max` | `([Int]) -> Int`、`([a], a) -> Bool`、`([Int]) -> Option Int` | Int 族（tour.eko 容器函数节）；空表 `sum` 是 0，`min` / `max` 是 `None` |
+| `sum` / `contains` / `min` / `max` | `([Int]) -> Int`、`([a], a) -> Bool`、`([Int]) -> Option Int` | Int 族（design/tour.eko 容器函数节）；空表 `sum` 是 0，`min` / `max` 是 `None` |
 | `Int.div` / `Int.rem` | `(Int, Int) -> Result Int IntErr` | `/` / `%` 的 total 孪生，纯函数 |
 | `abs` / `not` | `(a) -> a`（`a <: Int`）、`(Bool) -> Bool` | 一元 abs 保留 newtype 牌子；支持 `m.abs()` |
 | `map` / `filter` / `fold` | `([a], (a) -> b) -> [b]`、`([a], (a) -> Bool) -> [a]`、`([a], b, (b, a) -> b) -> b` | 高阶 list 组合子，检查位先固定期望类型 |
@@ -115,7 +115,7 @@
 |---|---|---|
 | 单文件 | 已支持 | 支持 LF / CRLF；文件开头 UTF-8 BOM 被跳过 |
 | 源码嵌套防护 | 已支持 | 表达式 / 类型 / 绑定块深度上限 200，插值预算逐级减半；超过报 `E1009`，不发生进程栈溢出 |
-| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `String` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
+| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `String` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（design/tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
 | panic（中止） | 已支持 | M4：`/ 0`、`% 0`、正 / 负越界、`assert(False)`、`abort(msg)` 在运行时以 `panic[E5002]` 用户诊断结束：退出码 1、带出错表达式的 span，不是 `I0001` 内部错误，不是 `Ok` / `Err`，也不在函数边界被捕获（线程边界吸收在 M9）；`<-` 只接 `Option` / `Result`，接不住 panic |
 | `import`、限定名、模块系统 | 未支持 | `E4001`（M7a） |
 | extern / FFI | 未支持 | M9 |
@@ -129,4 +129,4 @@
 | 文件 | `eko check` | 说明 |
 |---|---|---|
 | `examples/mvp.eko`、`examples/bignum.eko`、`examples/functions.eko`、`examples/data.eko`、`examples/m4.eko`、`examples/m5.eko`、`examples/m6.eko` | 通过并可运行 | functions.eko 演示函数值、闭包与 TCO；data.eko 演示结构数据、字段读取、Char、插值与持久化 `++`；m4.eko 演示和类型、模式匹配、`Option` / `Result` 与 `<-`、`~>`、索引 / 切片与容器自由函数；m5.eko 演示 HM、多态高阶函数、递归与用户泛型；m6.eko 演示 newtype、方差、约束、错误平铺、类型分组、UFCS 与 with |
-| `tour.eko` 及其他 11 个 `.eko` | 不通过 | 全部用到 Float、UFCS、`var`、模块或量纲，超出 M6（仍含 Float、模块、能力、var 或量纲）；逐文件的“检查器会说”与 `test_*` 登记在 `tests/conformance/README.md`，按里程碑转化为一致性测试（M4 的来源：`core.eko` 孪生节、`errors.eko` 和类型、`effects.eko` 的 `~>` / `abort` / `<-`；M5 另覆盖签名省略与泛型 `Tree`；M6 覆盖 `types.eko` 的 newtype / 方差 / UFCS 和 `errors.eko` 的平铺 / 分组） |
+| `design/tour.eko` 及另外 10 个设计文件 | 不通过 | 全部用到 Float、UFCS、`var`、模块或量纲，超出 M6（仍含 Float、模块、能力、var 或量纲）；逐文件的“检查器会说”与 `test_*` 登记在 `tests/conformance/README.md`，按里程碑转化为一致性测试（M4 的来源：`design/core.eko` 孪生节、`design/errors.eko` 和类型、`design/effects.eko` 的 `~>` / `abort` / `<-`；M5 另覆盖签名省略与泛型 `Tree`；M6 覆盖 `design/types.eko` 的 newtype / 方差 / UFCS 和 `design/errors.eko` 的平铺 / 分组） |

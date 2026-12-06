@@ -113,9 +113,11 @@ main: () -> Int =
 
 ## 4. 建议目录
 
-现有设计 `.eko` 文件保持原位。新增：
+语言设计 `.eko` 文件统一放在 `design/`。仓库与编译器目录：
 
 ```text
+design/
+  *.eko               # 现有 11 个语言设计文件
 Cargo.toml
 src/
   main.rs             # CLI：check / run / test
@@ -250,7 +252,7 @@ MVP 只使用类型相等，不引入隐式子类型。后续逐步加入：
 | `?~>` | 否 | 是 | 有 |
 | `!?->` | 是 | 否 | 有 |
 
-`!?~>` 的规范化吸收和诊断按 `effects.eko` 实现，但 `?` 的完整实例化推迟到固定效应完成之后。
+`!?~>` 的规范化吸收和诊断按 `design/effects.eko` 实现，但 `?` 的完整实例化推迟到固定效应完成之后。
 
 ### 5.6 字节码与 VM
 
@@ -457,11 +459,11 @@ MVP 只需要：
 - [x] 实现 `<-` 跨错误类型平铺；
 - [x] 按字段 → 类型上行闭包 → 自由函数实现三级 UFCS；
 - [x] 实现候选歧义、遮蔽警告和一元保牌子规则；
-- [x] 将 `types.eko`、`errors.eko` 的检查器注释逐项变成测试。
+- [x] 将 `design/types.eko`、`design/errors.eko` 的检查器注释逐项变成测试。
 
 完成标准：
 
-- `Meters` / `Feet` 的正反用例与 `types.eko` 一致；
+- `Meters` / `Feet` 的正反用例与 `design/types.eko` 一致；
 - `IntErr <: ParseErr <: AppErr` 可平铺传播，普通构造器不错误自动平铺；
 - 泛型参数位不错误套用检查位上行；
 - UFCS 同深度歧义会报错，字段优先级稳定；
@@ -500,7 +502,7 @@ MVP 只需要：
 - [ ] 高阶函数调用时效应替换与顺序组合；
 - [ ] 嵌套 HOF 的效应表达式；
 - [ ] `!?->`、`?~>` 和 `!?~>` 诊断；
-- [ ] `effects.eko` 中每个 `?` 用例进入一致性测试。
+- [ ] `design/effects.eko` 中每个 `?` 用例进入一致性测试。
 
 完成标准：
 
@@ -522,7 +524,7 @@ MVP 只需要：
 - [ ] 实现 `Float<u>` / `Int<u>` 的运算签名和换载体函数；
 - [ ] 实现编译期擦除，`raw` 作为显式汇；
 - [ ] 最后实现量纲与 newtype 叠加、UFCS owner 规则；
-- [ ] 将 `units.eko` 和 `trip.eko` 作为验收主体。
+- [ ] 将 `design/units.eko` 和 `design/trip.eko` 作为验收主体。
 
 完成标准：
 
@@ -546,7 +548,7 @@ MVP 只需要：
 
 完成标准：
 
-- `extern.eko` 的三条信任边界规则都有负例测试；
+- `design/extern.eko` 的三条信任边界规则都有负例测试；
 - C 字符串截断、NUL、坏 UTF-8 和所有权行为有边界测试；
 - 未 join、panic、join 顺序和测试调度行为明确；
 - 并发测试不依赖线程调度运气；
@@ -590,15 +592,15 @@ MVP 只需要：
 
 ### 8.2 复用现有设计文件
 
-- `tour.eko`：基础语言巡览测试；
-- `core.eko`：TCO、BigInt、容器和 String 语义；
-- `types.eko`：上行、方差、UFCS 的正反例；
-- `effects.eko`：固定效应、闭包、`?` 和资源；
-- `errors.eko`：平铺错误与按组匹配；
-- `extern.eko`：能力来源和信任边界；
-- `thread.eko`：结构化并发与测试能力；
-- `units.eko`、`trip.eko`：量纲；
-- `json.eko`、`todo.eko`：最终综合程序。
+- `design/tour.eko`：基础语言巡览测试；
+- `design/core.eko`：TCO、BigInt、容器和 String 语义；
+- `design/types.eko`：上行、方差、UFCS 的正反例；
+- `design/effects.eko`：固定效应、闭包、`?` 和资源；
+- `design/errors.eko`：平铺错误与按组匹配；
+- `design/extern.eko`：能力来源和信任边界；
+- `design/thread.eko`：结构化并发与测试能力；
+- `design/units.eko`、`design/trip.eko`：量纲；
+- `design/json.eko`、`design/todo.eko`：最终综合程序。
 
 每条“检查器会说”至少对应一个测试：
 
@@ -709,7 +711,7 @@ cargo clippy -- -D warnings
 
 - 主要语言规则都有自动化正例和反例；
 - 现有设计文件可以按支持矩阵逐文件通过；
-- `json.eko`、`todo.eko`、`trip.eko` 可作为综合验收程序；
+- `design/json.eko`、`design/todo.eko`、`design/trip.eko` 可作为综合验收程序；
 - 纯性、panic、能力和并发边界不能通过普通语法绕过；
 - 所有用户源码错误都能稳定定位，不发生编译器崩溃；
 - 运行时优化与 native 后端有一致性测试保护；
