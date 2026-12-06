@@ -466,7 +466,9 @@ fn run_counting(program: &BytecodeProgram, entry: u32) -> (Result<Value, RunErro
 }
 
 const CALLBACK_ENTRY: u32 = u32::MAX;
-const MAX_CALLBACK_NESTING: usize = 256;
+// 每次回调都会递归进入 `execute_inner`；在普通 8 MiB 主线程上，256 层已可能耗尽
+// Rust 原生栈。保留 100 层正常递归的余量，同时在原生栈溢出前返回 Runtime。
+const MAX_CALLBACK_NESTING: usize = 128;
 
 fn execute(
     program: &BytecodeProgram,
