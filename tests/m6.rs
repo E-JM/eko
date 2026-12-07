@@ -120,6 +120,18 @@ main: () -> String =
 }
 
 #[test]
+fn top_level_values_can_use_later_type_declarations() {
+    assert_runs(
+        "later-type",
+        r#"one: Later = Later 41
+Later: type = Int
+main: () -> Int = one + 1
+"#,
+        "42",
+    );
+}
+
+#[test]
 fn function_newtypes_require_explicit_branding() {
     assert_type_error(
         "bare-lambda-is-not-newtype",

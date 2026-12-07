@@ -54,6 +54,8 @@ pass: (f: () ?-> Int) -> () ?-> Int = f
 compose: (f: () ?-> Int) -> () ?-> Int = (): f()
 
 twice: (f: () ?-> Int) ?-> Int = f() + f()
+// 同一签名里的 ? 共享，但多个实参不要求箭头完全相等：实例化取各实参效应的并集
+both: (f: () ?-> Int, g: () ?-> Int) ?-> Int = f() + g()
 apply: (g: (() ?-> Int) ?-> Int, f: () ?-> Int) ?-> Int = g(f)
 // apply(twice, 纯) → ? 为空，纯；实参不纯 → ? := 实参的效应
 
@@ -87,16 +89,21 @@ local_state: () -> ([Int], Int) =
 // 只捕获不可变值：创建纯，调用才碰世界
 make_printer: (o: Out) -> () !-> () = (): o.println("hi")
 
-// 只读外层 var：看 var 是局部的还是共享的
-//   局部：只有外层函数自己写它，没有闭包写它 → 读它的闭包是 ->
-//   共享：外层函数里有闭包写它（文本上任意深度，不管运行时建不建）→ 读它的闭包是 !->，共享 cell
-// 读闭包纯的前提是逃逸后 var 不再变；var 是外层函数的局部量，只有该函数里的闭包能写它
-// 外层函数自己的写在返回前结束，是函数内部状态（local_state 同类）；"调完就丢的 writer" 也算共享，纯写法是快照
-// 未决：上述纯性前提尚不是检查规则，反例与处置见 NOTES.md「闭包捕获 var — 未决 · 纯性与 spawn」
+// 只读外层 var：创建读闭包可以是 ->，调用读闭包一律 !->
+//   捕获的是 cell，不是创建时的值；即使文本上没有闭包写它，外层之后的写也会改变后续调用结果
+//   不做创建点后的冻结分析：分支 / 循环 / 逃逸会让函数值的类型依赖后续控制流
+// 要纯读闭包就显式复制到不可变快照；不做隐式快照，避免读 / 写闭包有两套捕获语义
+// 外层函数直接读写自己的局部 var 仍可纯；写闭包的创建和调用规则不变
 frozen_total: (xs: [Int]) -> () -> Int =
     var total: Int = 0
     total = xs.sum()
-    (): total
+    result: Int = total
+    (): result
+
+// 读 cell 的闭包是 !->；创建它不调用，所以外层仍可纯
+make_reader: () -> () !-> Int =
+    var i: Int = 0
+    (): i
 
 // 写外层 var：创建和调用都分配状态 → bang；不中止 → 直箭头
 make_counter: () !-> () !-> Int =
@@ -182,6 +189,13 @@ file_demo: (fs: Fs) !-> Result String FsErr =
 //   警告：可以是 !?->（固定效应只有世界，中止只来自 ?）
 // f: (g: () ?-> ()) !?~> () = ...
 //   错误：!?~> ≡ !~>，规范写法只收 !~>；若体没有固定中止，改用 !?->
+// demo: () -> Int =
+//     var i := 0
+//     f: () -> Int = (): i
+//     a: Int = f()
+//     i = 1
+//     f() - a
+//   错误：f 声明 ->，但读取外层 var cell；读闭包一律 !->。f 改为 !-> 后，demo 调用它，也必须声明 !->
 // make_counter: () -> () !-> Int = ...
 //   错误：创建了写外层 var i 的闭包，分配状态。用 !->
 // sum_each: (xs: [Int]) -> Int = ...
@@ -191,7 +205,7 @@ file_demo: (fs: Fs) !-> Result String FsErr =
 //     reader: () -> Int = (): i
 //     writer: () !-> () = (): i += 1
 //     (reader, writer)
-//   错误：reader 声明 ->，但读的 var i 被闭包写（writer）。共享 cell，是 !->。要 -> 先快照：v: Int = i；(): v
+//   错误：reader 声明 ->，但读取外层 var cell；不管有没有 writer，reader 都是 !->。要 -> 先快照：v: Int = i；(): v
 // var count: Int = 0
 //   错误：顶层不允许 var。可变状态只能活在函数里，-> 的透明性靠这一点
 // f.write("hello\n")
@@ -240,8 +254,10 @@ test_pass: test =
 test_nested_q: test =
     assert(twice((): 1) == 2)                 // e := 空
     assert(apply(twice, (): 2) == 4)          // e := 空
+    assert(both((): 1, (): 2) == 3)           // 两个纯实参，e := 空
     c := make_counter()
     assert(twice(c) == 3)                     // e := !->；1 + 2
+    assert(both((): 4, c) == 7)               // 纯 ∪ 世界 = 世界；c() 得 3
     assert(map_div([2, 4], (n): n) == [1, 2])
     assert(map_div([2, 4], (n): n * 2) == [2, 4])
 
@@ -260,6 +276,8 @@ test_closures: test =
     assert(nums == [1, 2])
     assert(total == 3)
     assert(frozen_total([5, 6])() == 11)
+    r := make_reader()
+    assert(r() == 0)
     assert(sum_each([1, 2, 3]) == 6)
     assert(sum_fold([1, 2, 3]) == 6)
 

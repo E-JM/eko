@@ -10,7 +10,7 @@ MVP 子集还跑不了这些文件（见 `spec/support.md`），先把来源登�
 | `design/core.eko` `test_tco` `test_bignum` | 尾递归保证、任意精度 | M2：`ints_are_arbitrary_precision`；M3a：`tail_calls_reuse_the_frame` |
 | `design/core.eko` `test_build`、持久化 list 节 | `++` 不修改原 list、数据值跨尾调用传递 | M3b：`list_concat_is_persistent`、`data_flows_through_closures_and_tail_calls`、`tco_with_data_beyond_depth_limit_and_data_thunk_caches_once` |
 | `design/core.eko` 孪生节 | `/` `%` `[]` 的 total 孪生 | M4 |
-| `design/types.eko` “检查器会说” | `==` 两边互不上行、参数类型不符、裸 lambda 不是 newtype、`var` 装不回、混合字面量 | M6：`tests/m6.rs`（`var` 负例仍归 M7c）；另覆盖 `test_newtype` / `test_upcast` / `test_ufcs` 的可运行核心 |
+| `design/types.eko` “检查器会说”与声明顺序节 | `==` 两边互不上行、参数类型不符、裸 lambda 不是 newtype、`var` 装不回、混合字面量、后声明类型 / 值的不同规则 | M6：`tests/m6.rs`（`var` 负例仍归 M7c）；另覆盖 `test_newtype` / `test_upcast` / `test_ufcs` 的可运行核心 |
 | `design/effects.eko` “检查器会说” | 13 条效应 / `?` / `var` / 资源诊断，6 条警告 | M4、M7 |
 | `design/errors.eko` | 和类型、只平铺、按组匹配 | M4；M6：`flattened_errors_*`、`typed_group_patterns_*`、`ordinary_constructors_*` 与 UFCS 组合子测试 |
 | `design/extern.eko` | 三条信任边界 | M9 |
