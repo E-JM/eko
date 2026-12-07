@@ -120,6 +120,18 @@ main: () -> String =
 }
 
 #[test]
+fn top_level_values_can_use_later_type_declarations() {
+    assert_runs(
+        "later-type",
+        r#"one: Later = Later 41
+Later: type = Int
+main: () -> Int = one + 1
+"#,
+        "42",
+    );
+}
+
+#[test]
 fn function_newtypes_require_explicit_branding() {
     assert_type_error(
         "bare-lambda-is-not-newtype",
@@ -479,21 +491,21 @@ main: () -> String =
 fn typed_group_patterns_narrow_and_analyze_coverage() {
     assert_runs(
         "typed-groups",
-        r#"FsErr: type =
-    | NotFound
+        r#"LocalFsErr: type =
+    | MissingFile
 ParseErr: type =
     | IntErr
     | Negative Int
 AppErr: type =
     | ParseErr
-    | FsErr
+    | LocalFsErr
     | Timeout
 group: (e: AppErr) -> String =
     case e:
-        fe: FsErr -> "fs"
+        fe: LocalFsErr -> "fs"
         pe: ParseErr -> "parse"
         Timeout -> "timeout"
-main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(NotFound)}, {group(Timeout)}"
+main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(MissingFile)}, {group(Timeout)}"
 "#,
         "parse, parse, fs, timeout",
     );

@@ -1,0 +1,9 @@
+// 从 stdin 读一个路径，再用 Fs 根能力读取文件。Ok / Err 都由 with_open 关闭资源。
+load: (fs: Fs, path: String) !-> Result String FsErr =
+    fs.with_open(path, "r", (f): f.read())
+
+main: (o: Out, i: In, fs: Fs) !-> () =
+    path := i.readline().or("")
+    case load(fs, path):
+        Ok text -> o.println(text)
+        Err e -> o.println("error: {e}")

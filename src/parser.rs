@@ -1,8 +1,9 @@
 //! 递归下降（声明、类型、块）+ Pratt（表达式）。
 //!
 //! MVP parser 只接受当前里程碑的文法（M5 起含 `:=`、可省略箭头与返回类型的纯函数、用户泛型
-//! `type a b`）。认识但不支持的构造（`var`、newtype、`?` 效应箭头……）给出带位置的 `E4001`
-//! 诊断，不悄悄按别的语义解析。错误恢复以声明 / 行为单位：
+//! `type a b`；M7a 起含 `import`、模块限定类型名，M7c 起含局部 `var` 与赋值，M7d 起含
+//! `?` 效应箭头）。认识但不支持的构造给出带位置的 `E4001` 诊断，不悄悄按别的语义解析。
+//! 错误恢复以声明 / 行为单位：
 //! 每个解析函数要么消费至少一个 token，要么返回后由调用方跳到行尾，任意输入都能终止。
 
 use crate::ast::*;
@@ -126,6 +127,7 @@ fn expr_depth(expr: &Expr) -> u32 {
 fn block_exprs(block: &Block) -> impl Iterator<Item = &Expr> {
     block.items.iter().map(|item| match item {
         BlockItem::Let(l) => &l.init,
+        BlockItem::Assign(a) => &a.value,
         BlockItem::EarlyReturn(e) => &e.init,
         BlockItem::Expr(e) => e,
     })
@@ -346,6 +348,7 @@ impl Parser {
     // ---- 程序与声明 ----
 
     fn parse_program(&mut self) -> Program {
+        let mut imports = Vec::new();
         let mut decls = Vec::new();
         loop {
             match self.peek() {
@@ -359,10 +362,7 @@ impl Parser {
                     self.skip_block();
                 }
                 TokenKind::Import => {
-                    let span = self.peek_span();
-                    self.unsupported(span, "import 与多模块");
-                    self.bump();
-                    self.skip_to_line_end();
+                    imports.push(self.parse_import());
                 }
                 TokenKind::Var => {
                     let span = self.peek_span();
@@ -376,7 +376,92 @@ impl Parser {
                 }
             }
         }
-        Program { decls }
+        Program { imports, decls }
+    }
+
+    /// `import core, effects`（M7a）：模块名必须是小写标识符，一条声明一行。
+    /// 点路径、`as` 改名与选择性导入是 E4001；其他畸形给语法错误。诊断后恢复到行尾，
+    /// 后续顶层声明照常解析。
+    fn parse_import(&mut self) -> ImportDecl {
+        let start = self.bump(); // `import`
+        let mut names: Vec<Ident> = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::Ident(name) => {
+                    let name = name.clone();
+                    let span = self.bump().span;
+                    if name.chars().next().is_some_and(char::is_uppercase) {
+                        self.error(
+                            codes::SYNTAX,
+                            span,
+                            format!("模块名 `{name}` 必须小写开头（大写开头是类型 / 构造器名）"),
+                        );
+                    }
+                    names.push(Ident { name, span });
+                }
+                TokenKind::LBrace => {
+                    let span = self.peek_span();
+                    self.unsupported(span, "选择性导入（`import {x}`）");
+                    self.skip_to_line_end();
+                    break;
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!(
+                            "`import` 后应为小写模块名（`import core, effects`），发现 {found}"
+                        ),
+                    );
+                    self.skip_to_line_end();
+                    break;
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        // 认识但暂不支持的形式；诊断后恢复到行尾。
+        match self.peek() {
+            TokenKind::Dot => {
+                let span = self.peek_span();
+                self.unsupported(
+                    span,
+                    "模块点路径与选择性导入（`import a.b` / `import a.{x}`）",
+                );
+                self.skip_to_line_end();
+            }
+            TokenKind::Ident(s) if s == "as" => {
+                let span = self.peek_span();
+                self.unsupported(span, "`as` 模块改名");
+                self.skip_to_line_end();
+            }
+            _ if !self.at_line_end() => {
+                let span = self.peek_span();
+                let found = self.peek().describe();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    format!("`import` 声明应在一行内结束，发现多余的 {found}"),
+                );
+                self.skip_to_line_end();
+            }
+            _ => {}
+        }
+        self.finish_import(start.span, names)
+    }
+
+    /// import 声明的 span 覆盖 `import` 到行内最后一个被消费的 token。
+    fn finish_import(&self, start: Span, names: Vec<Ident>) -> ImportDecl {
+        let end = self.tokens[self.pos.saturating_sub(1)].span;
+        ImportDecl {
+            names,
+            span: start.to(end),
+        }
     }
 
     /// `名字: 类型 = 值`、`名字 := 值`。类型是带名参数 + `->` + 返回类型的函数类型时就是函数声明；
@@ -535,14 +620,14 @@ impl Parser {
     /// 并落成 `Error`，不会走到这里。
     fn decl_kind(&mut self, ty: Type, body: Block) -> DeclKind {
         let ty_span = ty.span;
-        let arrow_text = arrow_symbol(&ty);
         match &ty.kind {
             TypeKind::Fn {
                 params,
                 ret: Some(_),
                 arrow: Some(arrow),
-            } if arrow.is_fixed() => {
-                // 固定效应箭头（-> ~> !-> !~>）都可以声明函数：体里的效应由检查器对照箭头。
+            } => {
+                // 固定与 `?` 效应箭头都可以声明函数；效应变量的绑定、组合与
+                // 非规范 `!?~>` 诊断由检查器负责。
                 let arrow = *arrow;
                 if params.iter().all(|p| p.name.is_some()) {
                     // 参数全部命名（或无参）：函数声明。
@@ -560,15 +645,6 @@ impl Parser {
                     );
                     DeclKind::Error
                 }
-            }
-            TypeKind::Fn {
-                ret: Some(_),
-                arrow: Some(_),
-                ..
-            } => {
-                // 带 `?` 的箭头：M7。`arrow_text` 已带着符号。
-                self.unsupported(ty_span, format!("`?` 效应箭头 `{arrow_text}`（M7）"));
-                DeclKind::Error
             }
             TypeKind::Fn {
                 ret: None,
@@ -911,6 +987,13 @@ impl Parser {
                     format!("块必须以表达式结尾：绑定 `{name}` 不是值"),
                 );
             }
+            Some(BlockItem::Assign(last)) => {
+                self.error(
+                    codes::BLOCK_END,
+                    last.name.span,
+                    format!("块必须以表达式结尾：赋值 `{}` 不是值", last.name.name),
+                );
+            }
             Some(BlockItem::EarlyReturn(last)) => {
                 let span = last.span;
                 let what = match &last.name {
@@ -936,16 +1019,14 @@ impl Parser {
     fn parse_item(&mut self) -> BlockItem {
         let span = self.peek_span();
         match self.peek() {
-            TokenKind::Var => {
-                self.unsupported(span, "`var` 可变绑定");
-                self.bump();
-                self.skip_to_line_end();
-                BlockItem::Expr(Box::new(self.error_expr(span)))
-            }
+            TokenKind::Var => self.parse_var(),
             TokenKind::Ident(_)
                 if matches!(self.peek_at(1), TokenKind::Colon | TokenKind::ColonEq) =>
             {
                 self.parse_let()
+            }
+            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Eq | TokenKind::PlusEq) => {
+                self.parse_assignment()
             }
             TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::ArrowLeft) => {
                 self.parse_early_return()
@@ -973,6 +1054,90 @@ impl Parser {
             self.error(codes::SYNTAX, span, format!("期望换行，发现 {found}"));
             self.skip_to_line_end();
         }
+    }
+
+    /// `var 名字: 类型 = 右边` / `var 名字 := 右边`。只出现在块里；顶层值块的
+    /// 直接 `var` 会由 resolver 拒绝，lambda 自己的局部 var 合法。
+    fn parse_var(&mut self) -> BlockItem {
+        let var_tok = self.bump();
+        let name_tok = match self.peek() {
+            TokenKind::Ident(_) => self.bump(),
+            _ => {
+                let span = self.peek_span();
+                self.error(codes::SYNTAX, span, "`var` 后面要写绑定名字");
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(var_tok.span)));
+            }
+        };
+        let TokenKind::Ident(name) = name_tok.kind else {
+            return BlockItem::Expr(Box::new(self.error_expr(name_tok.span)));
+        };
+        let name = Ident {
+            name,
+            span: name_tok.span,
+        };
+        if name.name == "_" {
+            self.unsupported(name.span, "`var _` 通配绑定");
+        }
+        let sep = match self.peek() {
+            TokenKind::Colon | TokenKind::ColonEq => self.bump(),
+            _ => {
+                let span = self.peek_span();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    "`var` 绑定写 `var 名字: 类型 = 值` 或 `var 名字 := 值`",
+                );
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(name.span)));
+            }
+        };
+        let ty = if sep.kind == TokenKind::ColonEq {
+            None
+        } else {
+            let ty = self.parse_type();
+            if self.expect(&TokenKind::Eq, "`var` 绑定的 `=`").is_none() {
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(name.span)));
+            }
+            Some(ty)
+        };
+        let init = self.parse_rhs();
+        let span = var_tok.span.to(init.span);
+        BlockItem::Let(Box::new(Let {
+            name,
+            mutable: true,
+            ty,
+            init,
+            span,
+            local: None,
+        }))
+    }
+
+    /// `名字 = 右边` / `名字 += 右边`。赋值是块项，结果只为 `()`，不支持链式赋值。
+    fn parse_assignment(&mut self) -> BlockItem {
+        let name_tok = self.bump();
+        let TokenKind::Ident(name) = name_tok.kind else {
+            return BlockItem::Expr(Box::new(self.error_expr(name_tok.span)));
+        };
+        let op = if self.bump().kind == TokenKind::PlusEq {
+            AssignOp::Add
+        } else {
+            AssignOp::Set
+        };
+        let name = Ident {
+            name,
+            span: name_tok.span,
+        };
+        let value = self.parse_rhs();
+        let span = name_tok.span.to(value.span);
+        BlockItem::Assign(Box::new(Assign {
+            name,
+            op,
+            value,
+            span,
+            local: None,
+        }))
     }
 
     /// `名字 <- 右边` / `_ <- 右边`（M4 的 early return）：`None` / `Err` 原样提前返回。
@@ -1014,6 +1179,7 @@ impl Parser {
             p.skip_to_line_end();
             let error = Let {
                 name: name.clone(),
+                mutable: false,
                 ty: Some(p.error_type(name_tok.span)),
                 init: p.error_expr(init),
                 span: name_tok.span,
@@ -1052,6 +1218,7 @@ impl Parser {
         let span = name_tok.span.to(init.span);
         BlockItem::Let(Box::new(Let {
             name,
+            mutable: false,
             ty,
             init,
             span,
@@ -1209,7 +1376,12 @@ impl Parser {
                             }
                         }
                     };
-                    if name.name == "with" && self.at(&TokenKind::LParen) {
+                    // `x.with(field: value)` 是记录更新；`f.with(callback)` / `f.with((x): …)`
+                    // 是 File.with 的普通 UFCS。按括号里的形状区分，不能只抢 `.with(`。
+                    let record_with = matches!(self.peek_at(1), TokenKind::RParen)
+                        || (matches!(self.peek_at(1), TokenKind::Ident(_))
+                            && matches!(self.peek_at(2), TokenKind::Colon));
+                    if name.name == "with" && self.at(&TokenKind::LParen) && record_with {
                         let open = self.bump();
                         let (fields, end) = self.parse_with_fields(open.span);
                         let span = lhs.span.to(end);
@@ -1414,7 +1586,11 @@ impl Parser {
     /// 构造器应用吃一个原子（含后缀链）：`Some 5`、`Dog "rex"`、`Err e`、`Ok s.strip()`、
     /// `Rect {w: 3, h: 4}`、`Some (n - 1)`。带中缀运算或本身是应用的实参要括起来，运算归外层。
     fn starts_ctor_arg(&self) -> bool {
-        match self.peek() {
+        self.starts_ctor_arg_at(0)
+    }
+
+    fn starts_ctor_arg_at(&self, offset: usize) -> bool {
+        match self.peek_at(offset) {
             TokenKind::Int(_)
             | TokenKind::Str(_)
             | TokenKind::Char(_)
@@ -1433,6 +1609,29 @@ impl Parser {
         let atom = self.parse_prefix();
         let depth = expr_depth(&atom);
         self.parse_postfix_ops(atom, depth).0
+    }
+
+    /// `module.Ctor 实参`：与普通构造器一样吃一个原子，callee 仍复用 Member。
+    fn qualified_ctor_call(&self, module: Ident, ctor: Ident, arg: Expr) -> Expr {
+        let callee_span = module.span.to(ctor.span);
+        let span = module.span.to(arg.span);
+        let callee = Box::new(Expr {
+            kind: ExprKind::Member {
+                obj: Box::new(Expr {
+                    kind: ExprKind::Name(module.clone()),
+                    span: module.span,
+                }),
+                name: ctor,
+            },
+            span: callee_span,
+        });
+        Expr {
+            kind: ExprKind::Call {
+                callee,
+                args: vec![arg],
+            },
+            span,
+        }
     }
 
     /// `Ctor 实参`：`callee` 是已取走的构造器名。
@@ -1537,6 +1736,53 @@ impl Parser {
                     name: s,
                     span: t.span,
                 };
+                if !ident.is_upper()
+                    && self.at(&TokenKind::Dot)
+                    && matches!(self.peek_at(1), TokenKind::Ident(s) if s.chars().next().is_some_and(char::is_uppercase))
+                    && (self.starts_ctor_arg_at(2)
+                        || matches!(
+                            self.peek_at(2),
+                            TokenKind::Minus | TokenKind::If | TokenKind::Case
+                        ))
+                {
+                    self.bump(); // `.`
+                    let ctor_token = self.bump();
+                    let TokenKind::Ident(ctor_name) = ctor_token.kind else {
+                        return self.error_expr(ctor_token.span);
+                    };
+                    let ctor = Ident {
+                        name: ctor_name,
+                        span: ctor_token.span,
+                    };
+                    let qualified = format!("{}.{}", ident.name, ctor.name);
+                    if matches!(self.peek(), TokenKind::Minus) {
+                        let at = self.peek_span();
+                        self.error(
+                            codes::SYNTAX,
+                            at,
+                            format!(
+                                "构造器 `{qualified}` 的实参以 `-` 开头要加括号：`{qualified} (-1)`"
+                            ),
+                        );
+                        let neg = self.parse_prefix();
+                        return self.qualified_ctor_call(ident, ctor, neg);
+                    }
+                    if matches!(self.peek(), TokenKind::If | TokenKind::Case) {
+                        let at = self.peek_span();
+                        let what = Self::ident_text(self.peek());
+                        self.error(
+                            codes::SYNTAX,
+                            at,
+                            format!(
+                                "构造器 `{qualified}` 的实参是 {what} 表达式时要加括号：`{qualified} ({what} …)`"
+                            ),
+                        );
+                        let inner = self.parse_prefix();
+                        return self.qualified_ctor_call(ident, ctor, inner);
+                    }
+                    let arg = self.parse_postfix_atom();
+                    return self.qualified_ctor_call(ident, ctor, arg);
+                }
                 if ident.is_upper() {
                     // 大写名字是构造器。后面紧跟原子就是应用；`-` / if / case 开头的实参
                     // 要括起来，给针对性的提示而不是让它落成“期望换行”。
@@ -2216,40 +2462,30 @@ impl Parser {
             }
             TokenKind::Ident(s) if s.chars().next().is_some_and(char::is_uppercase) => {
                 self.bump();
-                let mut pattern = CtorPattern {
-                    name: Ident { name: s, span },
-                    ctor: None,
-                    args: Vec::new(),
-                    fields: Vec::new(),
-                    rest: false,
-                };
-                if self.at(&TokenKind::LBrace) {
-                    let open = self.bump();
-                    self.parse_pattern_fields(&mut pattern, open.span);
-                } else if allow_arg && self.starts_pattern_arg() {
-                    // 设计里载荷至多一个；多写的（`Cat a b`）照常收下，由检查器报 E3003。
-                    while self.starts_pattern_arg() {
-                        if self.at(&TokenKind::Minus) {
-                            let at = self.peek_span();
-                            self.error(
-                                codes::SYNTAX,
-                                at,
-                                format!("模式里的负数字面量要加括号：`{} (-1)`", pattern.name.name),
-                            );
-                            break;
-                        }
-                        let arg = self.parse_pattern_inner(false);
-                        pattern.args.push(arg);
-                    }
+                if self.at(&TokenKind::Dot) {
+                    // `Core.Circle`：模块名要小写。不吃掉整段会落成“期望 `->`”的级联错误。
+                    let at = self.peek_span();
+                    self.error(
+                        codes::SYNTAX,
+                        at,
+                        "模块名要小写开头：模块限定的构造器模式写 `模块.构造器`（`core.Circle`）",
+                    );
+                    self.skip_dotted_path();
+                    self.skip_pattern_args_after_error();
+                    return Pattern {
+                        kind: PatternKind::Error,
+                        span: span.to(self.prev_span_end()),
+                    };
                 }
-                Pattern {
-                    kind: PatternKind::Ctor(Box::new(pattern)),
-                    span: span.to(self.prev_span_end()),
-                }
+                self.finish_ctor_pattern(span, None, Ident { name: s, span }, allow_arg)
             }
             TokenKind::Ident(s) => {
                 self.bump();
                 let name = Ident { name: s, span };
+                if self.at(&TokenKind::Dot) {
+                    // `core.Circle x` / `core.None`：模块限定构造器模式（M7a）。
+                    return self.parse_qualified_ctor_pattern(name, allow_arg);
+                }
                 if self.at(&TokenKind::Colon) {
                     self.bump();
                     let ty = self.parse_type();
@@ -2276,6 +2512,114 @@ impl Parser {
                     span,
                 }
             }
+        }
+    }
+
+    /// 构造器模式的公共尾巴：`{字段}` 或原子实参（`Circle x` 与 `core.Circle x` 共用）。
+    fn finish_ctor_pattern(
+        &mut self,
+        span: Span,
+        module: Option<Ident>,
+        name: Ident,
+        allow_arg: bool,
+    ) -> Pattern {
+        let mut pattern = CtorPattern {
+            module,
+            name,
+            ctor: None,
+            args: Vec::new(),
+            fields: Vec::new(),
+            rest: false,
+        };
+        if self.at(&TokenKind::LBrace) {
+            let open = self.bump();
+            self.parse_pattern_fields(&mut pattern, open.span);
+        } else if allow_arg && self.starts_pattern_arg() {
+            // 设计里载荷至多一个；多写的（`Cat a b`）照常收下，由检查器报 E3003。
+            while self.starts_pattern_arg() {
+                if self.at(&TokenKind::Minus) {
+                    let at = self.peek_span();
+                    self.error(
+                        codes::SYNTAX,
+                        at,
+                        format!("模式里的负数字面量要加括号：`{} (-1)`", pattern.name.name),
+                    );
+                    break;
+                }
+                let arg = self.parse_pattern_inner(false);
+                pattern.args.push(arg);
+            }
+        }
+        Pattern {
+            kind: PatternKind::Ctor(Box::new(pattern)),
+            span: span.to(self.prev_span_end()),
+        }
+    }
+
+    /// 小写名字后跟着 `.`：模块限定构造器模式 `core.Circle x` / `core.None`（M7a）。
+    /// 与类型位同一口径：只接受单个 `模块.构造器`，更长的点路径报 E4001 并跳过，
+    /// 不错误解析成嵌套限定。
+    fn parse_qualified_ctor_pattern(&mut self, module: Ident, allow_arg: bool) -> Pattern {
+        let start = module.span;
+        self.bump(); // `.`
+        let name = match self.peek() {
+            TokenKind::Ident(_) => {
+                let t = self.bump();
+                let TokenKind::Ident(s) = t.kind else {
+                    return Pattern {
+                        kind: PatternKind::Error,
+                        span: start.to(t.span),
+                    };
+                };
+                Ident {
+                    name: s,
+                    span: t.span,
+                }
+            }
+            _ => {
+                let span = self.peek_span();
+                let found = self.peek().describe();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    format!(
+                        "模块限定的构造器模式写 `模块.构造器`（`core.Circle`），`.` 后面发现 {found}"
+                    ),
+                );
+                return Pattern {
+                    kind: PatternKind::Error,
+                    span: start.to(span),
+                };
+            }
+        };
+        if self.at(&TokenKind::Dot) {
+            let span = self.peek_span();
+            self.unsupported(
+                span,
+                "多段点路径的构造器模式：只支持单个模块限定 `core.Circle`",
+            );
+            self.skip_dotted_path();
+            self.skip_pattern_args_after_error();
+            return Pattern {
+                kind: PatternKind::Error,
+                span: start.to(self.prev_span_end()),
+            };
+        }
+        if !name.is_upper() {
+            self.error(
+                codes::SYNTAX,
+                name.span,
+                format!("模块限定的构造器名要大写开头：`{}`", name.name),
+            );
+        }
+        self.finish_ctor_pattern(start, Some(module), name, allow_arg)
+    }
+
+    /// 模式已报错（Error 节点）后的恢复：把后面的原子实参一起吃掉，
+    /// 避免它们落成“期望 `->`”的级联错误。
+    fn skip_pattern_args_after_error(&mut self) {
+        while self.starts_pattern_arg() {
+            self.parse_pattern_inner(false);
         }
     }
 
@@ -2452,25 +2796,45 @@ impl Parser {
 
     fn parse_type_inner(&mut self) -> Type {
         let head = self.parse_type_atom();
-        if let TypeKind::Name(name) = head.kind {
-            let head_span = head.span;
-            if self.at_type_atom() {
-                let mut args = Vec::new();
+        let head_span = head.span;
+        match head.kind {
+            TypeKind::Name(name) => {
+                if self.at_type_atom() {
+                    let mut args = Vec::new();
+                    while self.at_type_atom() {
+                        args.push(self.parse_type_atom());
+                    }
+                    let end = args.last().map_or(head_span, |a| a.span);
+                    return Type {
+                        kind: TypeKind::App { head: name, args },
+                        span: head_span.to(end),
+                    };
+                }
+                Type {
+                    kind: TypeKind::Name(name),
+                    span: head_span,
+                }
+            }
+            // `core.Box Int`：限定名与 `App` 同一口径地带类型实参（M7a）。
+            TypeKind::Qualified {
+                module,
+                name,
+                mut args,
+            } => {
                 while self.at_type_atom() {
                     args.push(self.parse_type_atom());
                 }
                 let end = args.last().map_or(head_span, |a| a.span);
-                return Type {
-                    kind: TypeKind::App { head: name, args },
+                Type {
+                    kind: TypeKind::Qualified { module, name, args },
                     span: head_span.to(end),
-                };
+                }
             }
-            return Type {
-                kind: TypeKind::Name(name),
+            kind => Type {
+                kind,
                 span: head_span,
-            };
+            },
         }
-        head
     }
 
     fn at_type_atom(&self) -> bool {
@@ -2488,11 +2852,15 @@ impl Parser {
                 let TokenKind::Ident(s) = t.kind else {
                     return self.error_type(t.span);
                 };
+                let ident = Ident {
+                    name: s,
+                    span: t.span,
+                };
+                if self.at(&TokenKind::Dot) {
+                    return self.parse_qualified_type(ident);
+                }
                 Type {
-                    kind: TypeKind::Name(Ident {
-                        name: s,
-                        span: t.span,
-                    }),
+                    kind: TypeKind::Name(ident),
                     span: t.span,
                 }
             }
@@ -2516,6 +2884,79 @@ impl Parser {
                 let found = self.peek().describe();
                 self.error(codes::SYNTAX, span, format!("期望类型，发现 {found}"));
                 self.error_type(span)
+            }
+        }
+    }
+
+    /// 已解析一个标识符且当前是 `.`：模块限定类型 `core.Shape` / `core.Box Int`（M7a）。
+    /// 只接受单个 `NAME.CNAME`：模块名小写、类型名大写；更长的点路径（`a.b.C`）报 E4001
+    /// 并跳过整段（连后面的类型实参一起），不把它错解析成嵌套限定。
+    fn parse_qualified_type(&mut self, module: Ident) -> Type {
+        let start = module.span;
+        self.bump(); // `.`
+        let name = match self.peek() {
+            TokenKind::Ident(_) => {
+                let t = self.bump();
+                let TokenKind::Ident(s) = t.kind else {
+                    return self.error_type(start.to(t.span));
+                };
+                Ident {
+                    name: s,
+                    span: t.span,
+                }
+            }
+            _ => {
+                let span = self.peek_span();
+                let found = self.peek().describe();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    format!("模块限定的类型写 `模块.类型名`（`core.Shape`），`.` 后面发现 {found}"),
+                );
+                return self.error_type(start.to(span));
+            }
+        };
+        if self.at(&TokenKind::Dot) {
+            let span = self.peek_span();
+            self.unsupported(span, "多段点路径的类型名：只支持单个模块限定 `core.Shape`");
+            self.skip_dotted_path();
+            while self.at_type_atom() {
+                self.parse_type_atom();
+            }
+            return self.error_type(start.to(self.prev_span_end()));
+        }
+        if module.name.chars().next().is_some_and(char::is_uppercase) {
+            self.error(
+                codes::SYNTAX,
+                module.span,
+                format!("模块名要小写开头：`{}`", module.name),
+            );
+        }
+        if !name.is_upper() {
+            self.error(
+                codes::SYNTAX,
+                name.span,
+                format!("模块限定的类型名要大写开头：`{}`", name.name),
+            );
+        }
+        Type {
+            kind: TypeKind::Qualified {
+                module,
+                name: name.clone(),
+                args: Vec::new(),
+            },
+            span: start.to(name.span),
+        }
+    }
+
+    /// 错误恢复：吃掉剩下的 `.segment` 序列。
+    fn skip_dotted_path(&mut self) {
+        while self.at(&TokenKind::Dot) {
+            self.bump();
+            if matches!(self.peek(), TokenKind::Ident(_)) {
+                self.bump();
+            } else {
+                break;
             }
         }
     }
@@ -2763,15 +3204,6 @@ enum Bracket {
     },
 }
 
-fn arrow_symbol(ty: &Type) -> String {
-    match &ty.kind {
-        TypeKind::Fn {
-            arrow: Some(arrow), ..
-        } => arrow.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// 参数全部命名的函数类型 → 函数声明；`ret` 原样保留（`None` 是省略的返回类型），
 /// `arrow` 是声明的箭头（省略时调用方传 `PURE`）。
 fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
@@ -2927,7 +3359,15 @@ mod tests {
             .items
             .iter()
             .map(|it| match it {
-                BlockItem::Let(l) => format!("let {} = {}", l.name.name, shape(&l.init)),
+                BlockItem::Let(l) => format!(
+                    "{} {} = {}",
+                    if l.mutable { "var" } else { "let" },
+                    l.name.name,
+                    shape(&l.init)
+                ),
+                BlockItem::Assign(a) => {
+                    format!("assign {} {:?} {}", a.name.name, a.op, shape(&a.value))
+                }
                 BlockItem::EarlyReturn(e) => format!("early {:?} <- {}", e.name, shape(&e.init)),
                 BlockItem::Expr(e) => shape(e),
             })
@@ -3066,6 +3506,31 @@ mod tests {
         };
         assert_eq!(second.name.name, "b");
         assert_eq!(second.span, Span::new(44, 66));
+    }
+
+    #[test]
+    fn var_bindings_and_assignments_parse_as_block_items() {
+        let program = parse_ok(
+            "main: () -> Int =\n    var x: Int = 1\n    var y := 2\n    x = y\n    x += 3\n    x\n",
+        );
+        let items = &func_body(&program).items;
+        assert_eq!(items.len(), 5);
+        let BlockItem::Let(x) = &items[0] else {
+            panic!("expected var x")
+        };
+        let BlockItem::Let(y) = &items[1] else {
+            panic!("expected var y")
+        };
+        assert!(x.mutable && x.ty.is_some());
+        assert!(y.mutable && y.ty.is_none());
+        assert!(matches!(
+            &items[2],
+            BlockItem::Assign(a) if a.op == AssignOp::Set && a.name.name == "x"
+        ));
+        assert!(matches!(
+            &items[3],
+            BlockItem::Assign(a) if a.op == AssignOp::Add && a.name.name == "x"
+        ));
     }
 
     #[test]
@@ -3335,7 +3800,6 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_e4001_not_silently_parsed() {
         let cases: Vec<(&str, &str)> = vec![
-            ("f: () -> Int =\n    var x: Int = 1\n    x\n", "var"),
             ("var n: Int = 1\n", "var"),
             ("f: () -> Int =\n    x, y: Int, _ = t\n", "元组解构"),
             ("f: () -> Int =\n    {}\n", "空记录"),
@@ -3345,11 +3809,11 @@ mod tests {
             ("f: (x: Int, Int) = x\n", "混合命名"),
             ("Join: type a = extern\n", "extern"),
             ("test_x: test = 1\n", "test"),
-            ("import core\n", "import"),
+            ("import core.{lex}\n", "选择性导入"),
+            ("import core as c\n", "as"),
             ("_ = 1\n", "_"),
             ("_ := 1\n", "_"),
             ("f: () -> Int =\n    _ := 1\n    1\n", "_"),
-            ("f: (x: Int) ?-> Int = x\n", "M7"),
         ];
         for (src, needle) in cases {
             let d = parse_diags(src);
@@ -3357,6 +3821,332 @@ mod tests {
             assert_eq!(d[0].code, codes::UNSUPPORTED, "{src:?}: {d:#?}");
             assert!(d[0].message.contains(needle), "{src:?}: {}", d[0].message);
         }
+    }
+
+    // ---- M7a：import 声明 ----
+
+    #[test]
+    fn import_declarations_parse_with_spans() {
+        let program = parse_ok("import core, effects\nimport json\nf: () -> Int = 1\n");
+        assert_eq!(program.imports.len(), 2);
+        let names: Vec<&str> = program.imports[0]
+            .names
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["core", "effects"]);
+        assert_eq!(program.imports[0].span, Span::new(0, 20));
+        assert_eq!(program.imports[0].names[0].span, Span::new(7, 11));
+        assert_eq!(program.imports[0].names[1].span, Span::new(13, 20));
+        assert_eq!(program.imports[1].names[0].name, "json");
+        assert_eq!(program.imports[1].span, Span::new(21, 32));
+        // 后续顶层声明照常解析。
+        assert_eq!(program.decls.len(), 1);
+        assert_eq!(program.decls[0].name.name, "f");
+    }
+
+    #[test]
+    fn import_unsupported_forms_are_e4001() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("import core.foo\n", "点路径"),
+            ("import core.{lex}\n", "选择性导入"),
+            ("import {lex}\n", "选择性导入"),
+            ("import core as c\n", "as"),
+        ];
+        for (src, needle) in cases {
+            let d = parse_diags(src);
+            assert_eq!(d.len(), 1, "{src:?}: {d:#?}");
+            assert_eq!(d[0].code, codes::UNSUPPORTED, "{src:?}: {d:#?}");
+            assert!(d[0].message.contains(needle), "{src:?}: {}", d[0].message);
+        }
+    }
+
+    #[test]
+    fn import_syntax_errors_are_clear() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("import\n", "小写模块名"),
+            ("import core,\n", "小写模块名"),
+            ("import Core\n", "小写开头"),
+            ("import core extra\n", "多余"),
+        ];
+        for (src, needle) in cases {
+            let d = parse_diags(src);
+            assert_eq!(d.len(), 1, "{src:?}: {d:#?}");
+            assert_eq!(d[0].code, codes::SYNTAX, "{src:?}: {d:#?}");
+            assert!(d[0].message.contains(needle), "{src:?}: {}", d[0].message);
+        }
+    }
+
+    #[test]
+    fn import_errors_recover_and_keep_parsing() {
+        // 诊断后恢复到行尾：后续 import 与顶层声明照常解析，不 panic / 不死循环。
+        let (program, diags) = parse(tokens(
+            "import core as c\nimport\nimport effects\nf: () -> Int = 1\n",
+        ));
+        assert_eq!(diags.len(), 2, "{diags:#?}");
+        assert_eq!(program.imports.len(), 3);
+        assert_eq!(program.imports[0].names[0].name, "core");
+        assert!(program.imports[1].names.is_empty());
+        assert_eq!(program.imports[2].names[0].name, "effects");
+        assert_eq!(program.decls.len(), 1);
+    }
+
+    // ---- M7a：模块限定类型名与限定构造器模式 ----
+
+    #[test]
+    fn qualified_type_names_parse() {
+        // 裸限定名 `core.Shape`：参数位与返回位
+        let program = parse_ok("f: (s: core.Shape) -> core.Shape = s\n");
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let TypeKind::Qualified { module, name, args } = &f.params[0].ty.kind else {
+            panic!("{:?}", f.params[0].ty)
+        };
+        assert_eq!(
+            (module.name.as_str(), name.name.as_str()),
+            ("core", "Shape")
+        );
+        assert!(args.is_empty());
+        assert_eq!(module.span, Span::new(7, 11));
+        assert_eq!(name.span, Span::new(12, 17));
+        assert_eq!(f.params[0].ty.span, Span::new(7, 17));
+        assert!(
+            matches!(&f.ret.as_ref().unwrap().kind, TypeKind::Qualified { module, name, args } if module.name == "core" && name.name == "Shape" && args.is_empty())
+        );
+
+        // `core.Box Int`：限定名带类型实参，与 `App` 同一口径
+        let program = parse_ok("f: (b: core.Box Int) -> Int = 1\n");
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let TypeKind::Qualified { module, name, args } = &f.params[0].ty.kind else {
+            panic!("{:?}", f.params[0].ty)
+        };
+        assert_eq!((module.name.as_str(), name.name.as_str()), ("core", "Box"));
+        assert_eq!(args.len(), 1);
+        assert!(matches!(&args[0].kind, TypeKind::Name(i) if i.name == "Int"));
+        assert_eq!(f.params[0].ty.span, Span::new(7, 19));
+
+        // 嵌套：实参里的限定名、限定名的实参是限定应用、list / 变体载荷
+        let program = parse_ok(
+            "f: (xs: [core.Shape], o: Option core.Shape) -> core.Box (core.Pair Int String) = xs[0]\nT: type =\n    | Wrap core.Box Int\n",
+        );
+        let DeclKind::Func(f) = &program.decls[0].kind else {
+            panic!()
+        };
+        let TypeKind::List(elem) = &f.params[0].ty.kind else {
+            panic!()
+        };
+        assert!(matches!(&elem.kind, TypeKind::Qualified { name, .. } if name.name == "Shape"));
+        let TypeKind::App { head, args } = &f.params[1].ty.kind else {
+            panic!()
+        };
+        assert_eq!(head.name, "Option");
+        assert!(matches!(&args[0].kind, TypeKind::Qualified { name, .. } if name.name == "Shape"));
+        let TypeKind::Qualified { module, name, args } = &f.ret.as_ref().unwrap().kind else {
+            panic!()
+        };
+        assert_eq!((module.name.as_str(), name.name.as_str()), ("core", "Box"));
+        let TypeKind::Qualified {
+            name,
+            args: pair_args,
+            ..
+        } = &args[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(name.name, "Pair");
+        assert_eq!(pair_args.len(), 2);
+        let DeclKind::Type(t) = &program.decls[1].kind else {
+            panic!()
+        };
+        let Some(VariantPayload::Positional(ty)) = &t.variants[0].payload else {
+            panic!()
+        };
+        assert!(
+            matches!(&ty.kind, TypeKind::Qualified { module, name, args } if module.name == "core" && name.name == "Box" && args.len() == 1)
+        );
+    }
+
+    #[test]
+    fn qualified_type_errors_are_clear_and_recover() {
+        // 更长的点路径：一条 E4001，不错误解析成嵌套限定；后面的声明照常解析
+        let (program, d) = parse(tokens("f: (s: a.b.C) -> Int = 1\ng: () -> Int = 2\n"));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED);
+        assert!(d[0].message.contains("多段点路径"), "{d:#?}");
+        assert_eq!(program.decls.len(), 2);
+        assert!(matches!(program.decls[1].kind, DeclKind::Func(_)));
+        // 点路径后面跟着类型实参也一起跳过，不级联
+        let d = parse_diags("f: (s: a.b.C Int) -> Int = 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED);
+
+        // 模块名大写 / 类型名小写：针对性诊断，仍产出 Qualified 给后续阶段
+        let d = parse_diags("f: (s: Core.Shape) -> Int = 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("模块名要小写开头"), "{d:#?}");
+        let d = parse_diags("f: (s: core.shape) -> Int = 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("类型名要大写开头"), "{d:#?}");
+
+        // `.` 后面不是名字
+        let d = parse_diags("f: (s: core.) -> Int = 1\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("core.Shape"), "{d:#?}");
+    }
+
+    #[test]
+    fn qualified_ctor_patterns_parse() {
+        let program = parse_ok(
+            "f: (s: core.Shape) -> Int =\n    case s:\n        core.Circle x -> x\n        core.Rect {w, ..} -> w\n        core.None -> 0\n",
+        );
+        let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
+            panic!()
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!()
+        };
+        assert_eq!(case.branches.len(), 3);
+        // `core.Circle x`：模块 + 构造器名 + 位置实参
+        let PatternKind::Ctor(c) = &case.branches[0].pattern.kind else {
+            panic!("{:?}", case.branches[0].pattern)
+        };
+        assert_eq!(c.module.as_ref().map(|m| m.name.as_str()), Some("core"));
+        assert_eq!(c.name.name, "Circle");
+        assert!(c.ctor.is_none(), "名称解析前不填 CtorId");
+        assert_eq!(c.args.len(), 1);
+        assert!(matches!(&c.args[0].kind, PatternKind::Binding { name, .. } if name.name == "x"));
+        // `core.Rect {w, ..}`：记录载荷与 `..` 收尾照常
+        let PatternKind::Ctor(c) = &case.branches[1].pattern.kind else {
+            panic!()
+        };
+        assert_eq!(c.module.as_ref().map(|m| m.name.as_str()), Some("core"));
+        assert_eq!(c.name.name, "Rect");
+        assert_eq!(c.fields.len(), 1);
+        assert!(c.rest);
+        // `core.None`：空构造器
+        let PatternKind::Ctor(c) = &case.branches[2].pattern.kind else {
+            panic!()
+        };
+        assert_eq!(c.module.as_ref().map(|m| m.name.as_str()), Some("core"));
+        assert_eq!(c.name.name, "None");
+        assert!(c.args.is_empty() && c.fields.is_empty());
+
+        // 嵌套在其他构造器的实参里、类型分组模式里的限定类型
+        let program = parse_ok(
+            "f: (r: Result Int Int) -> Int =\n    case r:\n        Err (core.NotFound n) -> n\n        e: core.ParseErr -> 1\n        _ -> 0\n",
+        );
+        let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
+            panic!()
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!()
+        };
+        let PatternKind::Ctor(outer) = &case.branches[0].pattern.kind else {
+            panic!()
+        };
+        assert!(outer.module.is_none());
+        let PatternKind::Ctor(inner) = &outer.args[0].kind else {
+            panic!()
+        };
+        assert_eq!(inner.module.as_ref().map(|m| m.name.as_str()), Some("core"));
+        assert_eq!(inner.name.name, "NotFound");
+        let PatternKind::Typed { ty, .. } = &case.branches[1].pattern.kind else {
+            panic!()
+        };
+        assert!(
+            matches!(&ty.kind, TypeKind::Qualified { module, name, .. } if module.name == "core" && name.name == "ParseErr")
+        );
+
+        // 未限定的构造器模式不受影响：module 是 None
+        let program = parse_ok(
+            "f: (o: Option Int) -> Int =\n    case o:\n        Some x -> x\n        None -> 0\n",
+        );
+        let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
+            panic!()
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!()
+        };
+        let PatternKind::Ctor(c) = &case.branches[0].pattern.kind else {
+            panic!()
+        };
+        assert!(c.module.is_none());
+    }
+
+    #[test]
+    fn qualified_ctor_pattern_errors_are_clear_and_recover() {
+        // 更长的点路径：一条 E4001，实参一起跳过，不级联“期望 ->”；后面的声明照常
+        let (program, d) = parse(tokens(
+            "f: (s: Int) -> Int =\n    case s:\n        a.b.C x -> 1\n        _ -> 0\ng: () -> Int = 2\n",
+        ));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED);
+        assert!(d[0].message.contains("多段点路径"), "{d:#?}");
+        assert_eq!(program.decls.len(), 2);
+        assert!(matches!(program.decls[1].kind, DeclKind::Func(_)));
+
+        // 大写模块名：针对性诊断，吃掉整段不级联
+        let d = parse_diags(
+            "f: (s: Int) -> Int =\n    case s:\n        Core.Circle x -> 1\n        _ -> 0\n",
+        );
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("模块名要小写开头"), "{d:#?}");
+
+        // 构造器名小写：诊断后仍按限定构造器模式解析
+        let (program, d) = parse(tokens(
+            "f: (s: Int) -> Int =\n    case s:\n        core.circle x -> 1\n        _ -> 0\n",
+        ));
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("构造器名要大写开头"), "{d:#?}");
+        let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
+            panic!()
+        };
+        let ExprKind::Case(case) = &e.kind else {
+            panic!()
+        };
+        let PatternKind::Ctor(c) = &case.branches[0].pattern.kind else {
+            panic!()
+        };
+        assert_eq!(c.module.as_ref().map(|m| m.name.as_str()), Some("core"));
+        assert_eq!(c.name.name, "circle");
+
+        // `.` 后面不是名字
+        let d =
+            parse_diags("f: (s: Int) -> Int =\n    case s:\n        core. -> 1\n        _ -> 0\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::SYNTAX);
+        assert!(d[0].message.contains("core.Circle"), "{d:#?}");
+    }
+
+    #[test]
+    fn qualified_names_in_expressions_stay_member() {
+        // 表达式位不新增 AST：`core.value` / `core.Circle` 仍是 `.` 后缀的 Member
+        assert_eq!(shape(&body_expr("core.value")), "core.value");
+        assert_eq!(shape(&body_expr("core.Circle")), "core.Circle");
+        assert_eq!(
+            shape(&body_expr("core.value + 1")),
+            "Add(core.value, Int(1))"
+        );
+        assert_eq!(
+            shape(&body_expr("Some core.Circle")),
+            "Call(Some, core.Circle)"
+        );
+        assert_eq!(
+            shape(&body_expr("core.Circle 3")),
+            "Call(core.Circle, Int(3))"
+        );
+        assert_eq!(
+            shape(&body_expr("f(core.Circle 3)")),
+            "Call(f, Call(core.Circle, Int(3)))"
+        );
     }
 
     #[test]

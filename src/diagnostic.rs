@@ -25,6 +25,8 @@ pub mod codes {
     pub const DUPLICATE_DEF: &str = "E2001";
     pub const UNDEFINED_NAME: &str = "E2002";
     pub const FORWARD_REF: &str = "E2003";
+    pub const IMPORT_CYCLE: &str = "E2004";
+    pub const AMBIGUOUS_NAME: &str = "E2005";
     // 类型检查
     pub const TYPE_MISMATCH: &str = "E3001";
     pub const UNKNOWN_TYPE: &str = "E3002";
@@ -38,6 +40,8 @@ pub mod codes {
     pub const EFFECT_MISMATCH: &str = "E3010";
     /// UFCS 方法候选遮蔽了可直接接收原值的自由函数。
     pub const UFCS_SHADOW: &str = "E3011";
+    /// 声明的箭头比函数体实际效应宽（如 `~>` 的函数体是纯的），建议收窄。
+    pub const WIDE_ARROW: &str = "E3012";
     // 支持范围
     pub const UNSUPPORTED: &str = "E4001";
     // 运行时 / 内部
@@ -149,6 +153,16 @@ pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
 
 /// 渲染成类似 rustc 的文本。`source` 为 `None` 时只有首行（例如读文件失败）。
 pub fn render(diag: &Diagnostic, source: Option<&SourceFile>) -> String {
+    render_with(diag, |span| source.map(|src| (src, span)))
+}
+
+/// 多文件渲染：`locate` 把每个全局 Span 映射到所属文件与文件内 Span，
+/// 主位置和每个 label 分别调用，因此 label 可以落在与主位置不同的文件。
+/// `locate` 返回 `None` 时只省略该处的位置与 snippet，不 panic。
+pub fn render_with<'a>(
+    diag: &Diagnostic,
+    mut locate: impl FnMut(Span) -> Option<(&'a SourceFile, Span)>,
+) -> String {
     let level = match diag.level {
         Level::Error => "error",
         Level::Warning => "warning",
@@ -156,14 +170,16 @@ pub fn render(diag: &Diagnostic, source: Option<&SourceFile>) -> String {
         Level::Internal => "internal error",
     };
     let mut out = format!("{level}[{}]: {}\n", diag.code, diag.message);
-    if let (Some(src), Some(span)) = (source, diag.span) {
-        out.push_str(&format!("  --> {}\n", location(src, span)));
-        out.push_str(&snippet(src, span, ""));
+    if let Some(span) = diag.span {
+        if let Some((src, local)) = locate(span) {
+            out.push_str(&format!("  --> {}\n", location(src, local)));
+            out.push_str(&snippet(src, local, ""));
+        }
     }
     for label in &diag.labels {
-        if let Some(src) = source {
-            out.push_str(&format!("  ::: {}\n", location(src, label.span)));
-            out.push_str(&snippet(src, label.span, &format!(" {}", label.message)));
+        if let Some((src, local)) = locate(label.span) {
+            out.push_str(&format!("  ::: {}\n", location(src, local)));
+            out.push_str(&snippet(src, local, &format!(" {}", label.message)));
         }
     }
     if let Some(help) = &diag.help {
@@ -290,6 +306,38 @@ mod tests {
             Some(&source),
         );
         assert!(text.contains("越界位置"), "{text}");
+    }
+
+    #[test]
+    fn render_with_maps_labels_to_different_files() {
+        let a = src("main: () -> Int = f\n");
+        let b = SourceFile::new(PathBuf::from("b.eko"), "f: Int = 1\n".to_string());
+        let a_len = a.text.len();
+        // 全局 Span：a 占 [0, a_len)，b 紧随其后；locate 换算成文件内 Span。
+        let locate = |span: Span| {
+            if span.start < a_len {
+                Some((&a, span))
+            } else {
+                Some((&b, Span::new(span.start - a_len, span.end - a_len)))
+            }
+        };
+        let diag = Diagnostic::error(codes::UNDEFINED_NAME, Span::new(18, 19), "未定义的名字 `f`")
+            .with_label(Span::new(a_len, a_len + 1), "在这里定义");
+        let text = render_with(&diag, locate);
+        // 主位置在 a.eko，label 在 b.eko。
+        assert!(text.contains("  --> demo.eko:1:19\n"), "{text}");
+        assert!(text.contains(" 1 | main: () -> Int = f\n"), "{text}");
+        assert!(text.contains("  ::: b.eko:1:1\n"), "{text}");
+        assert!(text.contains(" 1 | f: Int = 1\n"), "{text}");
+        assert!(text.contains("   | ^ 在这里定义\n"), "{text}");
+    }
+
+    #[test]
+    fn render_with_omits_unlocatable_spans_without_panic() {
+        let diag = Diagnostic::error(codes::SYNTAX, Span::at(0), "语法错误")
+            .with_label(Span::at(5), "相关位置");
+        let text = render_with(&diag, |_| None);
+        assert_eq!(text, "error[E1007]: 语法错误\n");
     }
 
     #[test]

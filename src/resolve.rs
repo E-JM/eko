@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::diagnostic::{codes, Diagnostic};
+use crate::module::{ModuleGraph, ModuleId};
 use crate::span::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub enum LocalKind {
     /// lambda 的参数：类型来自期望的函数类型，不进顶层签名。
     LambdaParam,
     Let,
+    /// 函数 / lambda 的局部 `var`；被内层 lambda 引用时捕获的是共享 cell（M7c）。
+    Var,
     /// `case` 分支模式里的绑定（`Some v`、`Rect {w, h}`）。
     Pattern,
 }
@@ -43,12 +46,21 @@ pub struct LocalDecl {
     pub kind: LocalKind,
 }
 
+/// 一个 lambda 直接读取 / 写入外层 `var` cell 的情况。嵌套 lambda 单独登记：把 cell
+/// 继续传给内层闭包不等于外层闭包自己读写了它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VarCapture {
+    pub read: bool,
+    pub write: bool,
+}
+
 /// 和类型的身份：prelude / stdlib 的内建类型，或用户的 `type` 声明。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypeOwner {
     Option,
     Result,
     IntErr,
+    FsErr,
     User(DefId),
 }
 
@@ -83,6 +95,41 @@ impl CtorDecl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MethodOwner {
+    Int,
+    Bool,
+    String,
+    Char,
+    Capability(CapabilityKind),
+    Type(TypeOwner),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameLookup<T> {
+    Missing,
+    Found(T),
+    Ambiguous(Vec<(ModuleId, T)>),
+}
+
+impl<T> NameLookup<T> {
+    pub fn found(self) -> Option<T> {
+        match self {
+            NameLookup::Found(value) => Some(value),
+            NameLookup::Missing | NameLookup::Ambiguous(_) => None,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ModuleScope {
+    pub name: String,
+    pub imports: Vec<(String, ModuleId)>,
+    pub top: HashMap<String, DefId>,
+    pub types: HashMap<String, TypeOwner>,
+    pub ctor_names: HashMap<String, CtorId>,
+}
+
 #[derive(Default, Debug)]
 pub struct Resolution {
     /// 顶层值名字（函数与值绑定）→ 声明。重名时保留第一个。
@@ -93,13 +140,25 @@ pub struct Resolution {
     pub ctor_names: HashMap<String, CtorId>,
     /// 全部构造器，按 `CtorId` 下标；前 `builtin_ctor::COUNT` 个是内建的。
     pub ctors: Vec<CtorDecl>,
-    /// `(Type, name)` → 方法声明（M6 UFCS）；方法与自由函数命名空间分开。
-    pub methods: HashMap<(String, String), DefId>,
+    /// `(Type, name)` → 方法声明（M6 UFCS）；类型身份含模块，方法与自由函数命名空间分开。
+    pub methods: HashMap<(MethodOwner, String), DefId>,
     /// `x.f` 的 Span → 当前作用域可见的局部 f（UFCS 第 3 级候选）。
     pub ufcs_locals: HashMap<Span, LocalId>,
     /// 全部局部变量，按 `LocalId` 下标。
     pub locals: Vec<LocalDecl>,
+    /// 多模块编译时的每模块私有表；单模块路径保持为空，继续使用上面的全局表。
+    pub modules: Vec<ModuleScope>,
+    pub decl_modules: Vec<ModuleId>,
+    pub root: ModuleId,
     pub diagnostics: Vec<Diagnostic>,
+    /// 当前嵌套 lambda 深度；普通函数体为 0，lambda 自己的 var 与更内层 lambda 由此区分。
+    lambda_depth: usize,
+    /// 每个局部名字的声明 lambda 深度（与 `locals` 平行）。
+    var_depths: Vec<usize>,
+    /// lambda 的 Span → 它直接读 / 写外层 var cell 的效应来源。
+    pub lambda_var_captures: HashMap<Span, VarCapture>,
+    /// 正在解析的 lambda 捕获栈；嵌套 lambda 只写自己的记录，不污染外层。
+    var_capture_stack: Vec<VarCapture>,
 }
 
 type Scopes = Vec<HashMap<String, LocalId>>;
@@ -110,6 +169,25 @@ struct Ctx<'a> {
 }
 
 fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
+    let field = |name: &str, ty: &str| TypeRecordField {
+        name: Ident {
+            name: name.to_string(),
+            span: Span::default(),
+        },
+        ty: Type {
+            kind: TypeKind::Name(Ident {
+                name: ty.to_string(),
+                span: Span::default(),
+            }),
+            span: Span::default(),
+        },
+    };
+    let fields = match name {
+        "NotFound" | "Permission" => Some(vec![field("path", "String")]),
+        "Io" => Some(vec![field("path", "String"), field("msg", "String")]),
+        "BadUtf8" => Some(vec![field("path", "String"), field("at", "Int")]),
+        _ => None,
+    };
     CtorDecl {
         name: name.to_string(),
         span: Span::default(),
@@ -117,7 +195,7 @@ fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
         index,
         transparent: false,
         payload: None,
-        fields: None,
+        fields,
     }
 }
 
@@ -143,16 +221,246 @@ pub(crate) fn builtin_fn(name: &str) -> Option<Builtin> {
         "map_err" => Builtin::ResultMapErr,
         "abort" => Builtin::Abort,
         "assert" => Builtin::Assert,
+        "println" => Builtin::OutPrintln,
+        "readline" => Builtin::InReadline,
+        "open" => Builtin::FsOpen,
+        "with_open" => Builtin::FsWithOpen,
+        "read" => Builtin::FileRead,
+        "write" => Builtin::FileWrite,
+        "with" => Builtin::FileWith,
         _ => return None,
     })
 }
 
+impl Resolution {
+    pub fn decl_module(&self, def: DefId) -> ModuleId {
+        self.decl_modules.get(def.0).copied().unwrap_or(ModuleId(0))
+    }
+
+    pub fn module_name(&self, id: ModuleId) -> &str {
+        self.modules
+            .get(id.0)
+            .map_or("", |module| module.name.as_str())
+    }
+
+    pub fn own_top(&self, module: ModuleId, name: &str) -> Option<DefId> {
+        if self.modules.is_empty() {
+            self.top.get(name).copied()
+        } else {
+            self.modules.get(module.0)?.top.get(name).copied()
+        }
+    }
+
+    fn visible_module(&self, current: DefId, name: &str) -> Option<ModuleId> {
+        if self.modules.is_empty() {
+            return None;
+        }
+        let module = self.decl_module(current);
+        let scope = self.modules.get(module.0)?;
+        if scope.name == name {
+            return Some(module);
+        }
+        scope
+            .imports
+            .iter()
+            .find(|(import, _)| import == name)
+            .map(|(_, target)| *target)
+    }
+
+    fn exported(name: &str) -> bool {
+        name != "main" && !name.starts_with("test_")
+    }
+
+    pub fn top_for(&self, current: DefId, name: &str) -> NameLookup<DefId> {
+        if self.modules.is_empty() {
+            return self
+                .top
+                .get(name)
+                .copied()
+                .map_or(NameLookup::Missing, NameLookup::Found);
+        }
+        let module = self.decl_module(current);
+        if let Some(found) = self.own_top(module, name) {
+            return NameLookup::Found(found);
+        }
+        let mut candidates = Vec::new();
+        if Self::exported(name) {
+            for (_, target) in &self.modules[module.0].imports {
+                if let Some(found) = self.modules[target.0].top.get(name).copied() {
+                    candidates.push((*target, found));
+                }
+            }
+        }
+        match candidates.len() {
+            0 => NameLookup::Missing,
+            1 => NameLookup::Found(candidates[0].1),
+            _ => NameLookup::Ambiguous(candidates),
+        }
+    }
+
+    pub fn qualified_top(&self, current: DefId, module: &str, name: &str) -> Option<DefId> {
+        let current_module = self.decl_module(current);
+        let target = self.visible_module(current, module)?;
+        if target != current_module && !Self::exported(name) {
+            return None;
+        }
+        self.modules[target.0].top.get(name).copied()
+    }
+
+    pub fn type_for(&self, current: DefId, name: &str) -> NameLookup<TypeOwner> {
+        if self.modules.is_empty() {
+            return self
+                .types
+                .get(name)
+                .copied()
+                .map_or(NameLookup::Missing, NameLookup::Found);
+        }
+        let module = self.decl_module(current);
+        if let Some(found) = self.modules[module.0].types.get(name).copied() {
+            return NameLookup::Found(found);
+        }
+        let mut candidates = Vec::new();
+        for (_, target) in &self.modules[module.0].imports {
+            if let Some(found) = self.modules[target.0].types.get(name).copied() {
+                candidates.push((*target, found));
+            }
+        }
+        match candidates.len() {
+            0 => self
+                .types
+                .get(name)
+                .copied()
+                .map_or(NameLookup::Missing, NameLookup::Found),
+            1 => NameLookup::Found(candidates[0].1),
+            _ => NameLookup::Ambiguous(candidates),
+        }
+    }
+
+    pub fn qualified_type(&self, current: DefId, module: &str, name: &str) -> Option<TypeOwner> {
+        let target = self.visible_module(current, module)?;
+        self.modules[target.0].types.get(name).copied()
+    }
+
+    pub fn ctor_for(&self, current: DefId, name: &str) -> NameLookup<CtorId> {
+        if self.modules.is_empty() {
+            return self
+                .ctor_names
+                .get(name)
+                .copied()
+                .map_or(NameLookup::Missing, NameLookup::Found);
+        }
+        let module = self.decl_module(current);
+        if let Some(found) = self.modules[module.0].ctor_names.get(name).copied() {
+            return NameLookup::Found(found);
+        }
+        let mut candidates = Vec::new();
+        for (_, target) in &self.modules[module.0].imports {
+            if let Some(found) = self.modules[target.0].ctor_names.get(name).copied() {
+                candidates.push((*target, found));
+            }
+        }
+        match candidates.len() {
+            0 => self
+                .ctor_names
+                .get(name)
+                .copied()
+                .map_or(NameLookup::Missing, NameLookup::Found),
+            1 => NameLookup::Found(candidates[0].1),
+            _ => NameLookup::Ambiguous(candidates),
+        }
+    }
+
+    pub fn qualified_ctor(&self, current: DefId, module: &str, name: &str) -> Option<CtorId> {
+        let target = self.visible_module(current, module)?;
+        self.modules[target.0].ctor_names.get(name).copied()
+    }
+
+    /// 裸变体平铺只看本模块与 prelude；import 不能把既有的空构造器静默改成上行边。
+    pub fn flattened_type_for(&self, parent: DefId, name: &str) -> Option<TypeOwner> {
+        let owner = if self.modules.is_empty() {
+            self.types.get(name).copied()
+        } else {
+            let module = self.decl_module(parent);
+            self.modules[module.0]
+                .types
+                .get(name)
+                .copied()
+                .or_else(|| self.types.get(name).copied())
+        }?;
+        (owner != TypeOwner::User(parent)).then_some(owner)
+    }
+
+    pub fn method_owner_for(&self, current: DefId, name: &str) -> NameLookup<MethodOwner> {
+        match name {
+            "Int" => NameLookup::Found(MethodOwner::Int),
+            "Bool" => NameLookup::Found(MethodOwner::Bool),
+            "String" => NameLookup::Found(MethodOwner::String),
+            "Char" => NameLookup::Found(MethodOwner::Char),
+            _ if CapabilityKind::from_name(name).is_some() => NameLookup::Found(
+                MethodOwner::Capability(CapabilityKind::from_name(name).unwrap()),
+            ),
+            _ => match self.type_for(current, name) {
+                NameLookup::Missing => NameLookup::Missing,
+                NameLookup::Found(owner) => NameLookup::Found(MethodOwner::Type(owner)),
+                NameLookup::Ambiguous(candidates) => NameLookup::Ambiguous(
+                    candidates
+                        .into_iter()
+                        .map(|(module, owner)| (module, MethodOwner::Type(owner)))
+                        .collect(),
+                ),
+            },
+        }
+    }
+
+    pub fn ambiguous_diagnostic(
+        &self,
+        span: Span,
+        name: &str,
+        candidates: &[(ModuleId, String)],
+    ) -> Diagnostic {
+        let sources = candidates
+            .iter()
+            .map(|(_, declaration)| declaration.as_str())
+            .collect::<Vec<_>>()
+            .join(" 与 ");
+        let help = candidates
+            .first()
+            .map(|(module, _)| format!("写 `{}.{}` 明确选择来源", self.module_name(*module), name))
+            .unwrap_or_default();
+        Diagnostic::error(
+            codes::AMBIGUOUS_NAME,
+            span,
+            format!("裸名 `{name}` 有歧义：来自 {sources}"),
+        )
+        .with_help(help)
+    }
+
+    fn ambiguity_modules<T>(&mut self, span: Span, name: &str, candidates: &[(ModuleId, T)]) {
+        let candidates = candidates
+            .iter()
+            .map(|(module, _)| (*module, self.module_name(*module).to_string()))
+            .collect::<Vec<_>>();
+        self.diagnostics
+            .push(self.ambiguous_diagnostic(span, name, &candidates));
+    }
+}
+
+#[cfg(test)]
 pub fn resolve(program: &mut Program) -> Resolution {
+    resolve_inner(program, None)
+}
+
+pub fn resolve_modules(program: &mut Program, graph: &ModuleGraph) -> Resolution {
+    resolve_inner(program, Some(graph))
+}
+
+fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resolution {
     let mut res = Resolution::default();
     // prelude / stdlib：Option、Result、IntErr 与它们的构造器，编号固定。
     res.types.insert("Option".into(), TypeOwner::Option);
     res.types.insert("Result".into(), TypeOwner::Result);
     res.types.insert("IntErr".into(), TypeOwner::IntErr);
+    res.types.insert("FsErr".into(), TypeOwner::FsErr);
     for (name, owner, index) in [
         ("None", TypeOwner::Option, 0),
         ("Some", TypeOwner::Option, 1),
@@ -161,12 +469,43 @@ pub fn resolve(program: &mut Program) -> Resolution {
         ("DivByZero", TypeOwner::IntErr, 0),
         ("RemByZero", TypeOwner::IntErr, 1),
         ("NotInt", TypeOwner::IntErr, 2),
+        ("NotFound", TypeOwner::FsErr, 0),
+        ("Permission", TypeOwner::FsErr, 1),
+        ("Io", TypeOwner::FsErr, 2),
+        ("BadUtf8", TypeOwner::FsErr, 3),
     ] {
         let id = CtorId(res.ctors.len() as u32);
         res.ctors.push(builtin_ctor_decl(name, owner, index));
         res.ctor_names.insert(name.to_string(), id);
     }
     debug_assert_eq!(res.ctors.len() as u32, builtin_ctor::COUNT);
+
+    if let Some(graph) = graph {
+        res.root = graph.root;
+        res.modules = graph
+            .modules
+            .iter()
+            .map(|module| ModuleScope {
+                name: module.name.clone(),
+                imports: module
+                    .imports
+                    .iter()
+                    .filter_map(|import| {
+                        import
+                            .target
+                            .map(|target| (import.name.name.clone(), target))
+                    })
+                    .collect(),
+                ..ModuleScope::default()
+            })
+            .collect();
+        res.decl_modules = vec![ModuleId(0); program.decls.len()];
+        for module in &graph.modules {
+            for def in module.decl_range.clone() {
+                res.decl_modules[def] = module.id;
+            }
+        }
+    }
 
     let is_func: Vec<bool> = program
         .decls
@@ -179,26 +518,30 @@ pub fn resolve(program: &mut Program) -> Resolution {
         .map(|d| (d.name.name.clone(), d.name.span))
         .collect();
 
-    // 所有声明名一起查重，但 `top` 只放可作为值引用的函数 / 绑定；类型名在表达式位
-    // 不能抢先于同名构造器（`Foo: type = | Foo`）。
-    let mut declared_names: HashMap<String, DefId> = HashMap::new();
+    // 每个模块独立查重；不同模块可以声明同名函数、类型与构造器。
+    let mut declared_names: HashMap<(ModuleId, String), DefId> = HashMap::new();
     for (i, (name, span)) in names.iter().enumerate() {
         if matches!(&program.decls[i].kind, DeclKind::Func(f) if f.owner.is_some()) {
             continue;
         }
-        if let Some(first) = declared_names.get(name) {
+        let def = DefId(i);
+        let module = res.decl_module(def);
+        let key = (module, name.clone());
+        if let Some(first) = declared_names.get(&key) {
             let diag = Diagnostic::error(codes::DUPLICATE_DEF, *span, format!("重复定义 `{name}`"))
                 .with_label(names[first.0].1, "第一次在这里定义");
             res.diagnostics.push(diag);
             continue;
         }
-        let def = DefId(i);
-        declared_names.insert(name.clone(), def);
+        declared_names.insert(key, def);
         match &program.decls[i].kind {
             DeclKind::Type(_) => {}
             DeclKind::Func(f) if f.owner.is_some() => {}
-            _ => {
+            _ if res.modules.is_empty() => {
                 res.top.insert(name.clone(), def);
+            }
+            _ => {
+                res.modules[module.0].top.insert(name.clone(), def);
             }
         }
     }
@@ -210,22 +553,49 @@ pub fn resolve(program: &mut Program) -> Resolution {
         }
         let builtin = matches!(
             decl.name.name.as_str(),
-            "Int" | "Bool" | "String" | "Char" | "Option" | "Result" | "IntErr"
+            "Int"
+                | "Bool"
+                | "String"
+                | "Char"
+                | "Option"
+                | "Result"
+                | "IntErr"
+                | "FsErr"
+                | "Out"
+                | "In"
+                | "Fs"
+                | "File"
         );
-        if builtin || res.types.contains_key(&decl.name.name) {
+        let def = DefId(i);
+        let module = res.decl_module(def);
+        let duplicate = if res.modules.is_empty() {
+            res.types.contains_key(&decl.name.name)
+        } else {
+            res.modules[module.0].types.contains_key(&decl.name.name)
+        };
+        if builtin || duplicate {
             let mut diag = Diagnostic::error(
                 codes::DUPLICATE_DEF,
                 decl.name.span,
-                format!("`{}` 是内建类型，不能重复声明", decl.name.name),
+                format!(
+                    "`{}` 是内建类型或本模块已有类型，不能重复声明",
+                    decl.name.name
+                ),
             );
-            if decl.name.name == "IntErr" {
-                diag = diag.with_help("IntErr 是 prelude 的 stdlib 类型（errors.eko 替它声明一遍只是文档），直接用 `DivByZero` / `RemByZero` / `NotInt`");
+            if matches!(decl.name.name.as_str(), "IntErr" | "FsErr") {
+                diag = diag.with_help("stdlib 错误类型是 prelude（errors.eko 替它声明一遍只是文档），直接使用它的构造器");
             }
             res.diagnostics.push(diag);
             continue;
         }
-        res.types
-            .insert(decl.name.name.clone(), TypeOwner::User(DefId(i)));
+        if res.modules.is_empty() {
+            res.types
+                .insert(decl.name.name.clone(), TypeOwner::User(def));
+        } else {
+            res.modules[module.0]
+                .types
+                .insert(decl.name.name.clone(), TypeOwner::User(def));
+        }
     }
 
     // 构造器随后登记。类型名与值 / 构造器名共用顶层命名空间；构造器与类型可以同名
@@ -253,10 +623,7 @@ pub fn resolve(program: &mut Program) -> Resolution {
                 continue;
             }
             let flatten = variant.payload.is_none()
-                && res
-                    .types
-                    .get(&variant.name.name)
-                    .is_some_and(|owner| *owner != TypeOwner::User(def));
+                && res.flattened_type_for(def, &variant.name.name).is_some();
             if flatten {
                 // `| IntErr` 是上行边，不是无载荷构造器；不给它分配 CtorId。
                 continue;
@@ -281,28 +648,46 @@ pub fn resolve(program: &mut Program) -> Resolution {
             let id = CtorId(res.ctors.len() as u32);
             let ctor_name = decl_ctor.name.clone();
             let ctor_span = decl_ctor.span;
-            // 构造器名全程序唯一：不能撞别的构造器 / 内建构造器、顶层值，也不能撞类型名。
+            // 构造器在本模块内唯一；跨模块撞名通过裸名使用点歧义或 module.Ctor 解决。
             // 与自己的类型同名合法（和类型 `Foo: type = | Foo` 与 newtype 都一样）。
-            let type_clash = res
-                .types
-                .get(&ctor_name)
-                .filter(|owner| **owner != TypeOwner::User(def))
-                .copied();
-            let clash = if res.ctor_names.contains_key(&ctor_name) || builtin_ctor_name(&ctor_name)
-            {
+            let module = res.decl_module(def);
+            let (ctor_clash, type_clash, top_clash) = if res.modules.is_empty() {
+                (
+                    res.ctor_names.contains_key(&ctor_name),
+                    res.types
+                        .get(&ctor_name)
+                        .filter(|owner| **owner != TypeOwner::User(def))
+                        .copied(),
+                    res.top.get(&ctor_name).copied(),
+                )
+            } else {
+                let scope = &res.modules[module.0];
+                (
+                    scope.ctor_names.contains_key(&ctor_name),
+                    scope
+                        .types
+                        .get(&ctor_name)
+                        .filter(|owner| **owner != TypeOwner::User(def))
+                        .copied(),
+                    scope.top.get(&ctor_name).copied(),
+                )
+            };
+            let clash = if ctor_clash || builtin_ctor_name(&ctor_name) {
                 Some(("构造器", "另一个构造器"))
             } else if type_clash.is_some() {
                 Some(("构造器", "类型名"))
-            } else if res.top.contains_key(&ctor_name) {
+            } else if top_clash.is_some() {
                 Some(("构造器", "顶层绑定 / 函数"))
             } else {
                 None
             };
             if let Some((what, other)) = clash {
-                let first = res
-                    .ctor_names
-                    .get(&ctor_name)
-                    .map(|id| res.ctors[id.0 as usize].span);
+                let first = if res.modules.is_empty() {
+                    res.ctor_names.get(&ctor_name)
+                } else {
+                    res.modules[module.0].ctor_names.get(&ctor_name)
+                }
+                .map(|id| res.ctors[id.0 as usize].span);
                 let mut diag = Diagnostic::error(
                     codes::DUPLICATE_DEF,
                     ctor_span,
@@ -323,14 +708,18 @@ pub fn resolve(program: &mut Program) -> Resolution {
                     diag = diag.with_help(format!("`{ctor_name}` 是内建构造器"));
                 } else if let Some(span) = first {
                     diag = diag.with_label(span, "第一次在这里定义");
-                } else if let Some(&d) = res.top.get(&ctor_name) {
+                } else if let Some(d) = top_clash {
                     diag = diag.with_label(names[d.0].1, "这里也有同名声明");
                 }
                 res.diagnostics.push(diag);
                 continue;
             }
             res.ctors.push(decl_ctor);
-            res.ctor_names.insert(ctor_name, id);
+            if res.modules.is_empty() {
+                res.ctor_names.insert(ctor_name, id);
+            } else {
+                res.modules[module.0].ctor_names.insert(ctor_name, id);
+            }
         }
     }
 
@@ -342,17 +731,40 @@ pub fn resolve(program: &mut Program) -> Resolution {
         let Some(owner) = &f.owner else {
             continue;
         };
-        let known = matches!(owner.name.as_str(), "Int" | "Bool" | "String" | "Char")
-            || res.types.contains_key(&owner.name);
-        if !known {
-            res.diagnostics.push(Diagnostic::error(
-                codes::UNKNOWN_TYPE,
-                owner.span,
-                format!("方法 owner `{}` 不是已知类型", owner.name),
-            ));
-            continue;
+        let def = DefId(i);
+        let method_owner = match res.method_owner_for(def, &owner.name) {
+            NameLookup::Found(owner) => owner,
+            NameLookup::Ambiguous(candidates) => {
+                res.ambiguity_modules(owner.span, &owner.name, &candidates);
+                continue;
+            }
+            NameLookup::Missing => {
+                res.diagnostics.push(Diagnostic::error(
+                    codes::UNKNOWN_TYPE,
+                    owner.span,
+                    format!("方法 owner `{}` 不是已知类型", owner.name),
+                ));
+                continue;
+            }
+        };
+        if let MethodOwner::Type(TypeOwner::User(type_def)) = method_owner {
+            if res.decl_module(type_def) != res.decl_module(def) {
+                res.diagnostics.push(
+                    Diagnostic::error(
+                        codes::DUPLICATE_DEF,
+                        owner.span,
+                        format!(
+                            "类型 `{}` 与方法 `{}.{}` 必须属于同一模块",
+                            owner.name, owner.name, decl.name.name
+                        ),
+                    )
+                    .with_label(names[type_def.0].1, "类型在其他模块声明")
+                    .with_help("跨模块扩展使用同模块的自由函数，UFCS 第 3 级会找到它"),
+                );
+                continue;
+            }
         }
-        let key = (owner.name.clone(), decl.name.name.clone());
+        let key = (method_owner, decl.name.name.clone());
         if let Some(first) = res.methods.get(&key) {
             res.diagnostics.push(
                 Diagnostic::error(
@@ -403,7 +815,17 @@ pub fn resolve(program: &mut Program) -> Resolution {
 fn builtin_ctor_name(name: &str) -> bool {
     matches!(
         name,
-        "None" | "Some" | "Ok" | "Err" | "DivByZero" | "RemByZero" | "NotInt"
+        "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "DivByZero"
+            | "RemByZero"
+            | "NotInt"
+            | "NotFound"
+            | "Permission"
+            | "Io"
+            | "BadUtf8"
     )
 }
 
@@ -419,6 +841,7 @@ fn block_top_refs(block: &Block, out: &mut Vec<DefId>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => expr_top_refs(&l.init, out),
+            BlockItem::Assign(a) => expr_top_refs(&a.value, out),
             BlockItem::EarlyReturn(e) => expr_top_refs(&e.init, out),
             BlockItem::Expr(e) => expr_top_refs(e, out),
         }
@@ -587,6 +1010,7 @@ impl Resolution {
 
     fn declare_local(&mut self, name: &Ident, kind: LocalKind) -> LocalId {
         let id = LocalId(self.locals.len());
+        self.var_depths.push(self.lambda_depth);
         self.locals.push(LocalDecl {
             name: name.name.clone(),
             span: name.span,
@@ -629,9 +1053,47 @@ impl Resolution {
             match item {
                 BlockItem::Let(l) => {
                     self.resolve_expr(&mut l.init, scopes, ctx);
-                    let local = self.declare_local(&l.name, LocalKind::Let);
+                    if l.mutable && !ctx.is_func[ctx.current.0] && self.lambda_depth == 0 {
+                        self.diagnostics.push(Diagnostic::error(
+                            codes::UNSUPPORTED,
+                            l.span,
+                            "顶层值块里的 `var`：可变状态只能活在函数或 lambda 里",
+                        ));
+                    }
+                    let kind = if l.mutable {
+                        LocalKind::Var
+                    } else {
+                        LocalKind::Let
+                    };
+                    let local = self.declare_local(&l.name, kind);
                     l.local = Some(local);
                     self.bind(scopes, &l.name, local);
+                }
+                BlockItem::Assign(a) => {
+                    self.resolve_expr(&mut a.value, scopes, ctx);
+                    match lookup_local(scopes, &a.name.name) {
+                        Some(local) => {
+                            if matches!(&self.locals[local.0].kind, LocalKind::Var)
+                                && self.var_depths[local.0] < self.lambda_depth
+                            {
+                                if let Some(capture) = self.var_capture_stack.last_mut() {
+                                    capture.write = true;
+                                    capture.read |= a.op == AssignOp::Add;
+                                }
+                            }
+                            a.local = Some(local);
+                        }
+                        None => {
+                            self.diagnostics.push(Diagnostic::error(
+                                codes::UNDEFINED_NAME,
+                                a.name.span,
+                                format!(
+                                    "赋值目标 `{}` 不是已声明的局部绑定；顶层值不能重新赋值",
+                                    a.name.name
+                                ),
+                            ));
+                        }
+                    }
                 }
                 BlockItem::EarlyReturn(e) => {
                     self.resolve_expr(&mut e.init, scopes, ctx);
@@ -647,30 +1109,62 @@ impl Resolution {
     }
 
     fn resolve_expr(&mut self, expr: &mut Expr, scopes: &mut Scopes, ctx: &Ctx) {
+        let expr_span = expr.span;
         match &mut expr.kind {
             ExprKind::Name(ident) => {
                 if let Some(local) = lookup_local(scopes, &ident.name) {
-                    expr.kind = ExprKind::Var(Var::Local(local));
-                } else if let Some(&def) = self.top.get(&ident.name) {
-                    if !ctx.is_func[def.0] && def.0 >= ctx.current.0 {
-                        self.diagnostics.push(Diagnostic::error(
-                            codes::FORWARD_REF,
-                            ident.span,
-                            format!("顶层值 `{}` 不能前向引用（NOTES.md 未决项）", ident.name),
-                        ));
+                    if matches!(&self.locals[local.0].kind, LocalKind::Var)
+                        && self.var_depths[local.0] < self.lambda_depth
+                    {
+                        if let Some(capture) = self.var_capture_stack.last_mut() {
+                            capture.read = true;
+                        }
                     }
-                    expr.kind = ExprKind::Var(Var::Top(def));
-                } else if ident.is_upper() {
-                    // 大写开头的名字是构造器；内建的 None / Some / Ok / Err 与用户的一视同仁。
-                    match self.ctor_names.get(&ident.name) {
-                        Some(&ctor) => expr.kind = ExprKind::Var(Var::Ctor(ctor)),
-                        None => {
+                    expr.kind = ExprKind::Var(Var::Local(local));
+                    return;
+                }
+                match self.top_for(ctx.current, &ident.name) {
+                    NameLookup::Found(def) => {
+                        if !ctx.is_func[def.0]
+                            && self.decl_module(def) == self.decl_module(ctx.current)
+                            && def.0 >= ctx.current.0
+                        {
+                            self.diagnostics.push(Diagnostic::error(
+                                codes::FORWARD_REF,
+                                ident.span,
+                                format!("顶层值 `{}` 不能前向引用（NOTES.md 未决项）", ident.name),
+                            ));
+                        }
+                        expr.kind = ExprKind::Var(Var::Top(def));
+                        return;
+                    }
+                    NameLookup::Ambiguous(candidates) => {
+                        self.ambiguity_modules(ident.span, &ident.name, &candidates);
+                        expr.kind = ExprKind::Error;
+                        return;
+                    }
+                    NameLookup::Missing => {}
+                }
+                if ident.is_upper() {
+                    // 大写开头的名字是构造器；内建与用户构造器都按当前模块候选集查找。
+                    match self.ctor_for(ctx.current, &ident.name) {
+                        NameLookup::Found(ctor) => expr.kind = ExprKind::Var(Var::Ctor(ctor)),
+                        NameLookup::Ambiguous(candidates) => {
+                            self.ambiguity_modules(ident.span, &ident.name, &candidates);
+                            expr.kind = ExprKind::Error;
+                        }
+                        NameLookup::Missing => {
                             let mut diag = Diagnostic::error(
                                 codes::UNDEFINED_NAME,
                                 ident.span,
                                 format!("未定义的构造器 `{}`", ident.name),
                             );
-                            if ident.name == "Int" || self.types.contains_key(&ident.name) {
+                            if ident.name == "Int"
+                                || matches!(
+                                    self.type_for(ctx.current, &ident.name),
+                                    NameLookup::Found(_)
+                                )
+                            {
                                 diag = diag.with_help(format!(
                                     "`{}` 是类型名，不是值；类型不能出现在表达式位",
                                     ident.name
@@ -717,6 +1211,8 @@ impl Resolution {
                 // lambda 有自己的作用域；与函数内其他绑定一样，不允许遮蔽任何可见名字
                 // （MVP 编译器限制，见 spec/mvp.md）。外层不可变绑定对它可见，成为捕获。
                 // `_` 参数有槽位但不绑定名字。
+                self.lambda_depth += 1;
+                self.var_capture_stack.push(VarCapture::default());
                 scopes.push(HashMap::new());
                 for p in params.iter_mut() {
                     let local = self.declare_local(&p.name, LocalKind::LambdaParam);
@@ -727,6 +1223,11 @@ impl Resolution {
                 }
                 self.resolve_block(body, scopes, ctx);
                 scopes.pop();
+                self.lambda_depth -= 1;
+                let capture = self.var_capture_stack.pop().unwrap_or_default();
+                if capture.read || capture.write {
+                    self.lambda_var_captures.insert(expr_span, capture);
+                }
             }
             ExprKind::If { cond, then, else_ } => {
                 self.resolve_expr(cond, scopes, ctx);
@@ -751,7 +1252,7 @@ impl Resolution {
                 // 每个分支有自己的作用域：模式绑定只在这个分支的守卫与体内可见。
                 for branch in &mut case.branches {
                     scopes.push(HashMap::new());
-                    self.resolve_pattern(&mut branch.pattern, scopes);
+                    self.resolve_pattern(&mut branch.pattern, scopes, ctx);
                     if let Some(guard) = &mut branch.guard {
                         self.resolve_expr(guard, scopes, ctx);
                     }
@@ -763,8 +1264,44 @@ impl Resolution {
                 if let Some(local) = lookup_local(scopes, &name.name) {
                     self.ufcs_locals.insert(expr.span, local);
                 }
+                // `module.Type.method(x)`：显式选择跨模块同名类型的方法。
+                if let ExprKind::Member {
+                    obj: module_expr,
+                    name: owner,
+                } = &obj.kind
+                {
+                    if let ExprKind::Name(module) = &module_expr.kind {
+                        let owner_ty = if lookup_local(scopes, &module.name).is_none() {
+                            self.qualified_type(ctx.current, &module.name, &owner.name)
+                        } else {
+                            None
+                        };
+                        if let Some(owner_ty) = owner_ty {
+                            let key = (MethodOwner::Type(owner_ty), name.name.clone());
+                            if let Some(&method) = self.methods.get(&key) {
+                                expr.kind = ExprKind::Var(Var::Top(method));
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    codes::UNDEFINED_NAME,
+                                    name.span,
+                                    format!(
+                                        "类型 `{}.{}` 没有方法 `{}`",
+                                        module.name, owner.name, name.name
+                                    ),
+                                ));
+                                expr.kind = ExprKind::Error;
+                            }
+                            return;
+                        }
+                    }
+                }
                 // `Int.div` / `Int.rem`：stdlib 的 total 孪生，限定名在名称解析就落到内建。
                 if let ExprKind::Name(owner) = &obj.kind {
+                    // 与 ExprKind::Name 一样局部优先：模块名不能劫持局部字段 / UFCS。
+                    if lookup_local(scopes, &owner.name).is_some() {
+                        self.resolve_expr(obj, scopes, ctx);
+                        return;
+                    }
                     if owner.name == "Int" && matches!(name.name.as_str(), "div" | "rem") {
                         expr.kind = ExprKind::Var(Var::Builtin(if name.name == "div" {
                             Builtin::IntDiv
@@ -780,16 +1317,73 @@ impl Resolution {
                         ("Result", "or") => Some(Builtin::ResultOr),
                         ("Option", "ok_or") => Some(Builtin::OptionOkOr),
                         ("Result", "map_err") => Some(Builtin::ResultMapErr),
+                        ("Out", "println") => Some(Builtin::OutPrintln),
+                        ("In", "readline") => Some(Builtin::InReadline),
+                        ("Fs", "open") => Some(Builtin::FsOpen),
+                        ("Fs", "with_open") => Some(Builtin::FsWithOpen),
+                        ("File", "read") => Some(Builtin::FileRead),
+                        ("File", "write") => Some(Builtin::FileWrite),
+                        ("File", "with") => Some(Builtin::FileWith),
                         _ => None,
                     };
                     if let Some(builtin) = builtin {
                         expr.kind = ExprKind::Var(Var::Builtin(builtin));
                         return;
                     }
-                    if let Some(&method) =
-                        self.methods.get(&(owner.name.clone(), name.name.clone()))
-                    {
-                        expr.kind = ExprKind::Var(Var::Top(method));
+                    // 静态 Type.method 先于模块自限定，避免 Shape.eko 里的 Shape 被当成模块。
+                    match self.method_owner_for(ctx.current, &owner.name) {
+                        NameLookup::Found(method_owner) => {
+                            if let Some(&method) =
+                                self.methods.get(&(method_owner, name.name.clone()))
+                            {
+                                expr.kind = ExprKind::Var(Var::Top(method));
+                                return;
+                            }
+                        }
+                        NameLookup::Ambiguous(candidates) => {
+                            self.ambiguity_modules(owner.span, &owner.name, &candidates);
+                            expr.kind = ExprKind::Error;
+                            return;
+                        }
+                        NameLookup::Missing => {}
+                    }
+                    if let Some(module) = self.visible_module(ctx.current, &owner.name) {
+                        let qualified = if name.is_upper() {
+                            self.qualified_ctor(ctx.current, &owner.name, &name.name)
+                                .map(Var::Ctor)
+                        } else {
+                            self.qualified_top(ctx.current, &owner.name, &name.name)
+                                .map(Var::Top)
+                        };
+                        if let Some(var) = qualified {
+                            if let Var::Top(def) = var {
+                                if !ctx.is_func[def.0]
+                                    && module == self.decl_module(ctx.current)
+                                    && def.0 >= ctx.current.0
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        codes::FORWARD_REF,
+                                        name.span,
+                                        format!("顶层值 `{}` 不能前向引用", name.name),
+                                    ));
+                                }
+                            }
+                            expr.kind = ExprKind::Var(var);
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                codes::UNDEFINED_NAME,
+                                name.span,
+                                if name.is_upper() {
+                                    format!("模块 `{}` 没有构造器 `{}`", owner.name, name.name)
+                                } else {
+                                    format!(
+                                        "模块 `{}` 没有导出的名字 `{}`（main 与 test_* 不导出）",
+                                        owner.name, name.name
+                                    )
+                                },
+                            ));
+                            expr.kind = ExprKind::Error;
+                        }
                         return;
                     }
                 }
@@ -828,7 +1422,7 @@ impl Resolution {
     }
 
     /// 模式里的绑定名进当前分支作用域；构造器名解析成编号（未定义的已报 E2002）。
-    fn resolve_pattern(&mut self, pattern: &mut Pattern, scopes: &mut Scopes) {
+    fn resolve_pattern(&mut self, pattern: &mut Pattern, scopes: &mut Scopes, ctx: &Ctx) {
         match &mut pattern.kind {
             PatternKind::Binding { name, local } => {
                 let id = self.declare_local(name, LocalKind::Pattern);
@@ -841,26 +1435,39 @@ impl Resolution {
                 self.bind(scopes, name, id);
             }
             PatternKind::Ctor(c) => {
-                c.ctor = self.ctor_names.get(&c.name.name).copied();
-                if c.ctor.is_none() {
+                let mut ambiguous = false;
+                if let Some(module) = &c.module {
+                    c.ctor = self.qualified_ctor(ctx.current, &module.name, &c.name.name);
+                } else {
+                    match self.ctor_for(ctx.current, &c.name.name) {
+                        NameLookup::Found(ctor) => c.ctor = Some(ctor),
+                        NameLookup::Ambiguous(candidates) => {
+                            self.ambiguity_modules(c.name.span, &c.name.name, &candidates);
+                            c.ctor = None;
+                            ambiguous = true;
+                        }
+                        NameLookup::Missing => c.ctor = None,
+                    }
+                }
+                if c.ctor.is_none() && !ambiguous {
                     let diag = Diagnostic::error(
                         codes::UNDEFINED_NAME,
                         c.name.span,
                         format!("未定义的构造器 `{}`", c.name.name),
                     )
-                    .with_help("模式里大写开头的名字是构造器：先声明和类型");
+                    .with_help("模式里大写开头的名字是构造器：先声明和类型或导入其模块");
                     self.diagnostics.push(diag);
                 }
                 for arg in &mut c.args {
-                    self.resolve_pattern(arg, scopes);
+                    self.resolve_pattern(arg, scopes, ctx);
                 }
                 for field in &mut c.fields {
-                    self.resolve_pattern(&mut field.pattern, scopes);
+                    self.resolve_pattern(&mut field.pattern, scopes, ctx);
                 }
             }
             PatternKind::Tuple(elems) => {
                 for e in elems {
-                    self.resolve_pattern(e, scopes);
+                    self.resolve_pattern(e, scopes, ctx);
                 }
             }
             PatternKind::Wild | PatternKind::Lit(_) | PatternKind::Error => {}
@@ -884,6 +1491,7 @@ mod tests {
             match self {
                 BlockItem::Expr(e) => e,
                 BlockItem::Let(l) => &l.init,
+                BlockItem::Assign(a) => &a.value,
                 BlockItem::EarlyReturn(e) => &e.init,
             }
         }
@@ -944,6 +1552,7 @@ mod tests {
         for item in &b.items {
             match item {
                 BlockItem::Let(l) => vars(&l.init, out),
+                BlockItem::Assign(a) => vars(&a.value, out),
                 BlockItem::EarlyReturn(e) => vars(&e.init, out),
                 BlockItem::Expr(e) => vars(e, out),
             }

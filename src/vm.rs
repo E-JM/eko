@@ -9,15 +9,17 @@
 //! 不在函数边界捕获、不是 `Err`，渲染成 `panic[E5002]`，退出码 1；
 //! `Internal` 是 VM 不变量被破坏，只可能来自编译器 bug。
 
+use std::cell::RefCell;
+use std::io::{BufRead, Read as IoRead, Write as IoWrite};
 use std::rc::Rc;
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
-use crate::ast::{builtin_ctor, Builtin};
+use crate::ast::{builtin_ctor, Builtin, CapabilityKind};
 use crate::bytecode::{BytecodeProgram, Chunk, Instr};
 use crate::span::Span;
-use crate::value::{Closure, Value};
+use crate::value::{Closure, FileHandle, Value};
 
 pub const MAX_CALL_DEPTH: usize = 100_000;
 
@@ -243,7 +245,81 @@ fn execute_callback(
         callback_depth + 1,
         top_values,
         Some(&chunk),
+        Vec::new(),
     )
+}
+
+fn fs_record(ctor: crate::ast::CtorId, name: &str, fields: Vec<(&str, Value)>) -> Value {
+    let mut fields = fields
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect::<Vec<_>>();
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    Value::variant(ctor.0, name, Some(Value::Record(Rc::new(fields))))
+}
+
+fn fs_io(path: &str, message: impl Into<String>) -> Value {
+    fs_record(
+        builtin_ctor::IO,
+        "Io",
+        vec![
+            ("path", Value::Str(Rc::from(path))),
+            ("msg", Value::Str(Rc::from(message.into().as_str()))),
+        ],
+    )
+}
+
+fn fs_from_io(error: &std::io::Error, path: &str) -> Value {
+    let path_value = || Value::Str(Rc::from(path));
+    match error.kind() {
+        std::io::ErrorKind::NotFound => fs_record(
+            builtin_ctor::NOT_FOUND,
+            "NotFound",
+            vec![("path", path_value())],
+        ),
+        std::io::ErrorKind::PermissionDenied => fs_record(
+            builtin_ctor::PERMISSION,
+            "Permission",
+            vec![("path", path_value())],
+        ),
+        _ => fs_io(path, error.to_string()),
+    }
+}
+
+/// 路径是 C API 的边界：含 NUL 必须失败，不能被 `fopen` 静默截断。
+fn fs_open(path: &str, mode: &str) -> Result<Rc<RefCell<FileHandle>>, Value> {
+    if path.contains('\0') {
+        return Err(fs_io(path, "路径含 U+0000，不能传给文件系统"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    match mode {
+        "r" => {
+            options.read(true);
+        }
+        "w" => {
+            options.write(true).create(true).truncate(true);
+        }
+        _ => {
+            return Err(fs_io(
+                path,
+                format!("不支持的打开模式 `{mode}`（只支持 `r` / `w`）"),
+            ))
+        }
+    }
+    options
+        .open(path)
+        .map(|file| {
+            Rc::new(RefCell::new(FileHandle {
+                path: path.to_string(),
+                file: Some(file),
+            }))
+        })
+        .map_err(|error| fs_from_io(&error, path))
+}
+
+fn close_file(file: &Rc<RefCell<FileHandle>>) {
+    // close 失败按设计不暴露；取走 File 后 Drop 负责关闭 OS 句柄。
+    let _ = file.borrow_mut().file.take();
 }
 
 /// 内建函数：实参类型由检查器保证，不对只可能是编译器 bug。
@@ -261,6 +337,7 @@ fn builtin(
     let some = |v: Value| Value::variant(builtin_ctor::SOME.0, "Some", Some(v));
     let none = || Value::variant(builtin_ctor::NONE.0, "None", None);
     let ok = |v: Value| Value::variant(builtin_ctor::OK.0, "Ok", Some(v));
+    let err = |e: Value| Value::variant(builtin_ctor::ERR.0, "Err", Some(e));
     let mut callback = |f: &Rc<Closure>, args| {
         execute_callback(
             program,
@@ -274,6 +351,94 @@ fn builtin(
         )
     };
     match (op, args.as_slice()) {
+        (Builtin::OutPrintln, [Value::Capability(CapabilityKind::Out), Value::Str(text)]) => {
+            // String 是 (ptr, len) 语义：NUL 只是普通字符，不能按 C 字符串截断。
+            let _ = writeln!(std::io::stdout().lock(), "{text}");
+            Ok(Value::Unit)
+        }
+        (Builtin::InReadline, [Value::Capability(CapabilityKind::In)]) => {
+            let mut bytes = Vec::new();
+            let read = std::io::stdin()
+                .lock()
+                .read_until(b'\n', &mut bytes)
+                .map_err(|error| RunError::Runtime {
+                    message: format!("读取标准输入失败：{error}"),
+                    span,
+                })?;
+            if read == 0 {
+                return Ok(none());
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            Ok(some(Value::Str(Rc::from(text.as_ref()))))
+        }
+        (
+            Builtin::FsOpen,
+            [Value::Capability(CapabilityKind::Fs), Value::Str(path), Value::Str(mode)],
+        ) => Ok(match fs_open(path, mode) {
+            Ok(file) => ok(Value::File(file)),
+            Err(error) => err(error),
+        }),
+        (
+            Builtin::FsWithOpen,
+            [Value::Capability(CapabilityKind::Fs), Value::Str(path), Value::Str(mode), Value::Closure(body)],
+        ) => {
+            match fs_open(path, mode) {
+                Err(error) => Ok(err(error)),
+                Ok(file) => {
+                    // 无论回调返回 Ok 还是 Err（以及 VM 失败），都先关闭再传播。
+                    let result = callback(body, vec![Value::File(file.clone())]);
+                    close_file(&file);
+                    result
+                }
+            }
+        }
+        (Builtin::FileRead, [Value::File(file)]) => {
+            let mut handle = file.borrow_mut();
+            let path = handle.path.clone();
+            let Some(raw) = handle.file.as_mut() else {
+                return Ok(err(fs_io(&path, "文件已经关闭")));
+            };
+            let mut bytes = Vec::new();
+            if let Err(error) = raw.read_to_end(&mut bytes) {
+                return Ok(err(fs_from_io(&error, &path)));
+            }
+            Ok(match String::from_utf8(bytes) {
+                Ok(text) => ok(Value::Str(Rc::from(text.as_str()))),
+                Err(error) => {
+                    let at = error.utf8_error().valid_up_to();
+                    err(fs_record(
+                        builtin_ctor::BAD_UTF8,
+                        "BadUtf8",
+                        vec![
+                            ("path", Value::Str(Rc::from(path.as_str()))),
+                            ("at", Value::Int(at.into())),
+                        ],
+                    ))
+                }
+            })
+        }
+        (Builtin::FileWrite, [Value::File(file), Value::Str(text)]) => {
+            let mut handle = file.borrow_mut();
+            let path = handle.path.clone();
+            let Some(raw) = handle.file.as_mut() else {
+                return Ok(err(fs_io(&path, "文件已经关闭")));
+            };
+            Ok(match raw.write_all(text.as_bytes()) {
+                Ok(()) => ok(Value::Unit),
+                Err(error) => err(fs_from_io(&error, &path)),
+            })
+        }
+        (Builtin::FileWith, [Value::File(file), Value::Closure(body)]) => {
+            let result = callback(body, vec![Value::File(file.clone())]);
+            close_file(file);
+            result
+        }
         (Builtin::Length, [Value::List(items)]) => Ok(Value::Int(items.len().into())),
         (Builtin::Length, [Value::Str(s)]) => Ok(Value::Int(s.chars().count().into())),
         (Builtin::Reverse, [Value::List(items)]) => {
@@ -346,8 +511,12 @@ fn builtin(
         }
         (Builtin::Contains, [Value::List(items), needle]) => {
             // `contains` 也是相等比较，不能让闭包经 `PartialEq` 退化成指针比较。
-            if needle.contains_closure() || items.iter().any(Value::contains_closure) {
-                return Err(internal("`contains` 的 list 含闭包，函数值不可比较", span));
+            if needle.contains_closure()
+                || needle.contains_capability()
+                || items.iter().any(Value::contains_closure)
+                || items.iter().any(Value::contains_capability)
+            {
+                return Err(internal("`contains` 的 list 含闭包或能力，不能比较", span));
             }
             Ok(Value::Bool(items.contains(needle)))
         }
@@ -454,27 +623,49 @@ enum TopValueState {
 }
 
 /// 从 `entry` 开始执行，返回它的返回值。每次执行都有独立的顶层值缓存。
+#[cfg(test)]
 pub fn run(program: &BytecodeProgram, entry: u32) -> Result<Value, RunError> {
-    execute(program, entry, None)
+    execute(program, entry, None, Vec::new())
+}
+
+/// 按入口签名注入运行时根能力；参数数量由 driver 校验，VM 再检查一次不变量。
+pub fn run_with_args(
+    program: &BytecodeProgram,
+    entry: u32,
+    args: Vec<Value>,
+) -> Result<Value, RunError> {
+    execute(program, entry, None, args)
 }
 
 #[cfg(test)]
 fn run_counting(program: &BytecodeProgram, entry: u32) -> (Result<Value, RunError>, Vec<usize>) {
     let mut counts = vec![0; program.functions.len()];
-    let result = execute(program, entry, Some(&mut counts));
+    let result = execute(program, entry, Some(&mut counts), Vec::new());
     (result, counts)
 }
 
 const CALLBACK_ENTRY: u32 = u32::MAX;
-const MAX_CALLBACK_NESTING: usize = 256;
+// 每次回调都会递归进入 `execute_inner`；在普通 8 MiB 主线程上，256 层已可能耗尽
+// Rust 原生栈。保留 100 层正常递归的余量，同时在原生栈溢出前返回 Runtime。
+const MAX_CALLBACK_NESTING: usize = 128;
 
 fn execute(
     program: &BytecodeProgram,
     entry: u32,
     eval_counts: Option<&mut [usize]>,
+    entry_args: Vec<Value>,
 ) -> Result<Value, RunError> {
     let mut top_values = vec![TopValueState::Unevaluated; program.functions.len()];
-    execute_inner(program, entry, eval_counts, 0, 0, &mut top_values, None)
+    execute_inner(
+        program,
+        entry,
+        eval_counts,
+        0,
+        0,
+        &mut top_values,
+        None,
+        entry_args,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +677,7 @@ fn execute_inner(
     callback_depth: usize,
     top_values: &mut [TopValueState],
     trampoline: Option<&Chunk>,
+    entry_args: Vec<Value>,
 ) -> Result<Value, RunError> {
     let functions = &program.functions;
     let chunk = if entry == CALLBACK_ENTRY {
@@ -495,7 +687,21 @@ fn execute_inner(
             .get(entry as usize)
             .ok_or_else(|| internal("入口函数索引越界", None))?
     };
+    if entry_args.len() != chunk.params as usize {
+        return Err(internal(
+            format!(
+                "入口 `{}` 需要 {} 个运行时实参，得到 {}",
+                chunk.name,
+                chunk.params,
+                entry_args.len()
+            ),
+            None,
+        ));
+    }
     let mut stack: Vec<Value> = vec![Value::Unit; chunk.n_locals as usize];
+    for (slot, value) in stack.iter_mut().zip(entry_args) {
+        *slot = value;
+    }
     let mut frames = vec![Frame {
         func: entry as usize,
         pc: 0,
@@ -545,6 +751,43 @@ fn execute_inner(
                     .get_mut(at)
                     .ok_or_else(|| internal("局部变量槽越界", span))?;
                 *target = value;
+            }
+            Instr::MakeCell => {
+                let value = stack
+                    .pop()
+                    .ok_or_else(|| internal("创建 cell 时栈下溢", span))?;
+                stack.push(Value::Cell(Rc::new(RefCell::new(value))));
+            }
+            Instr::LoadCell(slot) => {
+                let at = frame.base + slot as usize;
+                let cell = stack
+                    .get(at)
+                    .cloned()
+                    .ok_or_else(|| internal("局部变量槽越界", span))?;
+                let Value::Cell(cell) = cell else {
+                    return Err(internal("LoadCell 的槽位不是 var cell", span));
+                };
+                let value = cell
+                    .try_borrow()
+                    .map_err(|_| internal("读取 var cell 时已有写借用", span))?
+                    .clone();
+                stack.push(value);
+            }
+            Instr::StoreCell(slot) => {
+                let at = frame.base + slot as usize;
+                let value = stack
+                    .pop()
+                    .ok_or_else(|| internal("写 cell 时栈下溢", span))?;
+                let cell = stack
+                    .get(at)
+                    .cloned()
+                    .ok_or_else(|| internal("局部变量槽越界", span))?;
+                let Value::Cell(cell) = cell else {
+                    return Err(internal("StoreCell 的槽位不是 var cell", span));
+                };
+                *cell
+                    .try_borrow_mut()
+                    .map_err(|_| internal("写入 var cell 时已有借用", span))? = value;
             }
             Instr::Add
             | Instr::Sub
@@ -647,9 +890,9 @@ fn execute_inner(
                 let parts = pop_n(&mut stack, n, span)?;
                 let mut out = String::new();
                 for part in &parts {
-                    if part.contains_closure() {
+                    if part.contains_closure() || part.contains_capability() {
                         return Err(internal(
-                            "函数值不能插值：类型检查应已在代码生成前拒绝",
+                            "函数值或能力不能插值：类型检查应已在代码生成前拒绝",
                             span,
                         ));
                     }
@@ -1075,8 +1318,13 @@ fn binary(op: Instr, lhs: Value, rhs: Value) -> Result<Value, String> {
     use Value::*;
     // 函数值不可比较：类型检查拒绝（E4001），容器里的闭包也不能偷偷按指针比较；
     // 走到这里只能是编译器 bug。
-    if matches!(op, Eq | Ne) && (lhs.contains_closure() || rhs.contains_closure()) {
-        return Err("函数值（含容器里的闭包）不能比较相等".to_string());
+    if matches!(op, Eq | Ne)
+        && (lhs.contains_closure()
+            || rhs.contains_closure()
+            || lhs.contains_capability()
+            || rhs.contains_capability())
+    {
+        return Err("函数值或能力（含容器里的值）不能比较相等".to_string());
     }
     Ok(match (op, lhs, rhs) {
         (Add, Int(a), Int(b)) => Int(a + b),

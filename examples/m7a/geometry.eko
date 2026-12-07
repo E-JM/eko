@@ -1,0 +1,10 @@
+Shape: type =
+    | Circle Int
+    | Square Int
+
+Shape.sides: (s: Shape) -> Int =
+    case s:
+        Circle _ -> 0
+        Square _ -> 4
+
+double: (n: Int) -> Int = n * 2

@@ -29,8 +29,48 @@ pub mod builtin_ctor {
     pub const DIV_BY_ZERO: CtorId = CtorId(4);
     pub const REM_BY_ZERO: CtorId = CtorId(5);
     pub const NOT_INT: CtorId = CtorId(6);
+    pub const NOT_FOUND: CtorId = CtorId(7);
+    pub const PERMISSION: CtorId = CtorId(8);
+    pub const IO: CtorId = CtorId(9);
+    pub const BAD_UTF8: CtorId = CtorId(10);
     /// 内建构造器总数；用户构造器从它开始编号。
-    pub const COUNT: u32 = 7;
+    pub const COUNT: u32 = 11;
+}
+
+/// 不透明能力类型（M7b）。根能力只能由 VM 按入口签名注入；`File` 只能由 `Fs.open`
+/// 创建。所有能力都没有源码构造器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityKind {
+    Out,
+    In,
+    Fs,
+    File,
+}
+
+impl CapabilityKind {
+    pub fn from_name(name: &str) -> Option<CapabilityKind> {
+        Some(match name {
+            "Out" => CapabilityKind::Out,
+            "In" => CapabilityKind::In,
+            "Fs" => CapabilityKind::Fs,
+            "File" => CapabilityKind::File,
+            _ => return None,
+        })
+    }
+
+    pub fn from_root_name(name: &str) -> Option<CapabilityKind> {
+        let capability = Self::from_name(name)?;
+        (capability != CapabilityKind::File).then_some(capability)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CapabilityKind::Out => "Out",
+            CapabilityKind::In => "In",
+            CapabilityKind::Fs => "Fs",
+            CapabilityKind::File => "File",
+        }
+    }
 }
 
 /// 内建函数不是普通顶层声明；多数容器参数走 M5 的统一类型变量与合一，`length` 的
@@ -65,6 +105,19 @@ pub enum Builtin {
     Abort,
     /// `assert: (Bool) ~> ()`：条件为 False 时中止。
     Assert,
+    /// `Out.println: (Out, String) !-> ()`：运行时输出能力（M7b）。
+    OutPrintln,
+    /// `In.readline: (In) !-> Option String`；EOF 是 `None`，坏 UTF-8 用 U+FFFD 替换。
+    InReadline,
+    /// `Fs.open: (Fs, String, String) !-> Result File FsErr`。
+    FsOpen,
+    /// `Fs.with_open`：打开后执行回调，Ok / Err 两条路径都关闭文件。
+    FsWithOpen,
+    /// `File.read` / `File.write`：预期 IO 失败走 `Result`，不走 panic。
+    FileRead,
+    FileWrite,
+    /// `File.with`：在回调返回后关闭文件。
+    FileWith,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,7 +169,8 @@ impl ArrowKind {
         variable: true,
     };
 
-    /// 固定效应箭头（`->` `~>` `!->` `!~>`）：M4 检查；带 `?` 的要等效应变量（M7d）。
+    /// 固定效应箭头（`->` `~>` `!->` `!~>`）。
+    #[cfg(test)]
     pub fn is_fixed(self) -> bool {
         !self.variable
     }
@@ -147,7 +201,18 @@ impl fmt::Display for ArrowKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    /// 顶层 `import` 声明，按源码顺序（M7a）。
+    pub imports: Vec<ImportDecl>,
     pub decls: Vec<Decl>,
+}
+
+/// `import core, effects`（M7a）：一条声明一行，模块名必须是小写标识符；
+/// 点路径、`as` 改名与选择性导入由 parser 报 E4001，不进 AST。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportDecl {
+    pub names: Vec<Ident>,
+    /// 从 `import` 关键字到声明末尾（含诊断后跳过的内容）。
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +331,14 @@ pub enum TypeKind {
         head: Ident,
         args: Vec<Type>,
     },
+    /// `core.Shape` / `core.Box Int`：模块限定的类型名（M7a）。`args` 与 `App` 同一口径，
+    /// 空的是裸限定名；未限定的名字仍是 `Name` / `App`。只接受单个 `模块.类型`，
+    /// 更长的点路径由 parser 报 E4001，不产生嵌套限定。
+    Qualified {
+        module: Ident,
+        name: Ident,
+        args: Vec<Type>,
+    },
     Error,
 }
 
@@ -293,6 +366,8 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockItem {
     Let(Box<Let>),
+    /// `x = expr` / `x += expr`：只重新绑定局部 `var`，不是可链式表达式（M7c）。
+    Assign(Box<Assign>),
     /// `x <- expr` / `_ <- expr`：`None` / `Err` 原样提前返回，其余取出载荷（M4）。
     EarlyReturn(Box<EarlyReturn>),
     Expr(Box<Expr>),
@@ -302,6 +377,7 @@ impl BlockItem {
     pub fn span(&self) -> Span {
         match self {
             BlockItem::Let(l) => l.span,
+            BlockItem::Assign(a) => a.span,
             BlockItem::EarlyReturn(e) => e.span,
             BlockItem::Expr(e) => e.span,
         }
@@ -311,11 +387,29 @@ impl BlockItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Let {
     pub name: Ident,
+    /// `false` 是不可变绑定；`true` 是函数内的局部 `var`（M7c）。
+    pub mutable: bool,
     /// 局部绑定的注解类型；`None` 是 `名字 := 右边`（M5：类型由右边推断）。
     pub ty: Option<Type>,
     pub init: Expr,
     pub span: Span,
     /// 名称解析填入。
+    pub local: Option<LocalId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assign {
+    pub name: Ident,
+    pub op: AssignOp,
+    pub value: Expr,
+    pub span: Span,
+    /// 名称解析填入；只能指向 `LocalKind::Var`。
     pub local: Option<LocalId>,
 }
 
@@ -536,6 +630,9 @@ pub enum PatternKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CtorPattern {
+    /// 模块限定（M7a）：`core.Circle x` 的 `core`；未限定的构造器是 `None`。
+    /// 只接受单个 `模块.构造器`，更长的点路径由 parser 报 E4001。
+    pub module: Option<Ident>,
     pub name: Ident,
     /// 名称解析填入；未定义的构造器是 `None`（已报 E2002）。
     pub ctor: Option<CtorId>,

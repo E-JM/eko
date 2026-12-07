@@ -1,6 +1,6 @@
 // types.eko — 类型细则：参数位、签名省略、newtype 与上行图、协变、UFCS
 // tour.eko 讲有什么，这里讲底下的规则：一张上行图，一个约束机制，UFCS 与协变都查它
-// 结构：参数位 -> 签名省略 -> newtype -> 上行图与协变 -> UFCS -> 检查器会说 -> 入口 -> 测试
+// 结构：参数位 -> 签名省略 -> 声明顺序 -> newtype -> 上行图与协变 -> UFCS -> 检查器会说 -> 入口 -> 测试
 // 错误 ADT 与 <- 跨错误类型见 errors.eko
 
 // ---- 参数位
@@ -17,6 +17,12 @@ apply_to: (f: (Int) -> Int, x: Int) -> Int = f(x)       // 回调参数位可只
 // () 和 (Int) 必须写箭头，括号不能去，unit 是 ()
 double: (x: Int) = x * 2                                // 纯，返回推断为 Int
 shout: (o: Out, s: String) !-> () = o.println("{s}!")   // 非纯：箭头和返回类型都写全
+
+// ---- 声明顺序
+// 类型在检查顶层值前统一收集：顶层值可引用后声明的类型，注解、构造器和类型方法都不受声明先后影响
+// 类型没有运行时初始化顺序；这不开放顶层值之间的前向引用，后声明的顶层值仍不能读取
+one: Later = Later 1
+Later: type = Int
 
 // ---- newtype + 隐式上行：Name: type = T，无 |
 // Name v 是编译期牌子，运行时就是 v。Name <: T：进 T 位可直接用，出 T 位要重新打牌子；反向必须过构造器
@@ -102,6 +108,9 @@ bump: (x: Int) -> Int = x + 1
 //   错误：xs 是 [Meters]，装不回 Int；var xs: [Int] 或 Meters 2
 // [Meters 1, 2]
 //   错误：元素类型 Meters、Int 不同，注解列表类型
+// first: Int = second
+// second: Int = 1
+//   错误：顶层值不能读取后声明的顶层值；允许后声明类型不等于改变值的初始化顺序
 
 // ---- 入口
 main: (o: Out) !-> () =
@@ -113,6 +122,7 @@ main: (o: Out) !-> () =
 test_param_pos: test = assert(apply_to((x): x + 1, 1) == 2)
 
 test_arrow_omit: test = assert(double(21) == 42)
+test_decl_order: test = assert(one == Later 1)
 
 test_newtype: test =
     assert(m_total([Meters 1, Meters 2]) == Meters 3)

@@ -1,0 +1,8 @@
+import geometry
+
+describe: (s: geometry.Shape) -> Int =
+    case s:
+        geometry.Circle radius -> radius + s.sides()
+        geometry.Square width -> width + s.sides()
+
+main: () -> Int = describe(geometry.Square 5) + 21.double()

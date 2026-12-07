@@ -24,11 +24,12 @@ ThreadErr: type =
 spawn: (sp: Spawn, body: (Out) !~> a) !-> Join a
 join:  (j: Join a) !-> Result a ThreadErr
 
-// 三条规则，都是静态检查：
+// 四条规则，都是静态检查：
 //   1. body 不捕获不透明类型的值（能力、Join——封闭集合）
 //   2. body 不捕获 !-> / !~> 类型的值（潜在共享 cell）；~> 可以——没共享状态，只是可能崩
-//   3. 通信只走 Join（Ch 不要：共享 cell + 非确定性，等用例，NOTES.md 推迟清单）
-// 未决：body 直接捕获外层 var cell 不被“捕获值的类型”盖住；初版倾向禁捕获，见 NOTES.md「闭包捕获 var — 未决 · 纯性与 spawn」
+//   3. body 不捕获任何外层 var cell，读 / 写都一样；body 内自建 var 可以，携带计算前状态用不可变快照
+//      这条看捕获来源，不看捕获值的类型：直接捕获 Int cell 也拒绝，在 lowering 擦掉 cell 来源前检查
+//   4. 通信只走 Join（Ch 不要：共享 cell + 非确定性，等用例，NOTES.md 推迟清单）
 // 结果：线程间只能共享不可变数据，零拷贝；内存竞争为零
 // 调度不确定性不漏进 ->：并行只跑 ->，join 按序；任何"谁先完成谁赢"的原语必然带 bang
 // 先全 spawn 再 join：spawn 后立刻 join 会退化成串行
@@ -41,12 +42,26 @@ parallel_sum: (sp: Spawn, a: [Int], b: [Int]) !-> Result Int ThreadErr =
     y: Int <- join(jb)
     Ok (x + y)
 
+// i 仍可由外层修改，但 body 只捕获不可变快照 v，结果与调度无关
+snapshot_before_spawn: (sp: Spawn) !-> Result Int ThreadErr =
+    var i: Int = 0
+    v: Int = i
+    j: Join Int = spawn(sp, (_): v)
+    i = 1
+    join(j)
+
 // ---- 检查器会说
 // spawn(sp, (_): o.println(...))
 //   错误：spawn 的闭包捕获了能力 Out。每线程拿自己的 Out
 // c: () !-> Int = ...
-// spawn(sp, (): c())
+// spawn(sp, (_): c())
 //   错误：spawn 的闭包捕获了 !-> 值 c（可能是共享状态）
+// race: (sp: Spawn) !-> Result Int ThreadErr =
+//     var i := 0
+//     j := spawn(sp, (_): i)
+//     i = 1
+//     join(j)
+//   错误：spawn body 直接捕获外层 var cell i；i 的表面类型是 Int 也不能绕过。先写 v := i，再捕获 v
 
 // ---- 测试能力：Test
 // test_x: test = body ≡ test_x: (t: Test) !~> () = body。Test 是运行时的不透明能力，满足 extern.eko 三条规则
@@ -71,4 +86,10 @@ test_spawn: test =
     sp: Spawn = t.spawn()                       // 串行调度器
     case parallel_sum(sp, [1, 2, 3], [4, 5]):
         Ok n  -> assert(n == 15)
+        Err _ -> abort("should be Ok")
+
+test_spawn_snapshot: test =
+    sp: Spawn = t.spawn()
+    case snapshot_before_spawn(sp):
+        Ok n  -> assert(n == 0)
         Err _ -> abort("should be Ok")

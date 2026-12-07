@@ -3,12 +3,16 @@
 //! 初期允许复制实现（PLAN 3.3），复杂度承诺以后再用持久化结构替换。
 //! 和类型的值是构造器标签 + 载荷（M4）：标签是全程序唯一的构造器编号，运行时没有类型信息。
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
 
-/// 闭包（PLAN 3.3）：字节码函数 + 捕获环境。捕获只读；创建后不可变。
+use crate::ast::CapabilityKind;
+
+/// 闭包（PLAN 3.3）：字节码函数 + 捕获环境。环境本身不可变；外层 `var` 以共享
+/// `Cell` 捕获，闭包可以按效应规则读写 cell 的内容。
 #[derive(Clone, Debug)]
 pub struct Closure {
     /// `BytecodeProgram.functions` 的下标。
@@ -27,6 +31,14 @@ pub struct Variant {
     pub payload: Option<Value>,
 }
 
+/// `Fs.open` 创建的文件资源。`File.with` / `Fs.with_open` 把 `file` 取走即关闭；
+/// 逃逸出来的句柄之后只能得到正常的 `FsErr`，不能继续使用已关闭资源。
+#[derive(Debug)]
+pub struct FileHandle {
+    pub path: String,
+    pub file: Option<std::fs::File>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Unit,
@@ -41,6 +53,13 @@ pub enum Value {
     Record(Rc<Vec<(String, Value)>>),
     Closure(Rc<Closure>),
     Variant(Rc<Variant>),
+    /// 运行时注入的不透明根能力句柄；源码不能构造（M7b）。
+    Capability(CapabilityKind),
+    /// `Fs.open` 创建的不透明文件能力。
+    File(Rc<RefCell<FileHandle>>),
+    /// 局部 `var` 的共享存储。只能由局部槽与闭包捕获环境持有；源码读取时由
+    /// `LoadCell` 解引用，不作为普通数据值暴露。
+    Cell(Rc<RefCell<Value>>),
 }
 
 impl Value {
@@ -61,7 +80,32 @@ impl Value {
             Value::Tuple(elems) | Value::List(elems) => elems.iter().any(Value::contains_closure),
             Value::Record(fields) => fields.iter().any(|(_, v)| v.contains_closure()),
             Value::Variant(v) => v.payload.as_ref().is_some_and(Value::contains_closure),
-            Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Char(_) => false,
+            Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Char(_)
+            | Value::Capability(_)
+            | Value::File(_)
+            | Value::Cell(_) => false,
+        }
+    }
+
+    pub fn contains_capability(&self) -> bool {
+        match self {
+            Value::Capability(_) | Value::File(_) => true,
+            Value::Tuple(elems) | Value::List(elems) => {
+                elems.iter().any(Value::contains_capability)
+            }
+            Value::Record(fields) => fields.iter().any(|(_, v)| v.contains_capability()),
+            Value::Variant(v) => v.payload.as_ref().is_some_and(Value::contains_capability),
+            Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Char(_)
+            | Value::Closure(_)
+            | Value::Cell(_) => false,
         }
     }
 }
@@ -81,6 +125,9 @@ impl PartialEq for Value {
             // 和类型：标签与载荷都相等。名字由编号决定，不参与。
             (Value::Variant(a), Value::Variant(b)) => a.ctor == b.ctor && a.payload == b.payload,
             (Value::Closure(a), Value::Closure(b)) => Rc::ptr_eq(a, b),
+            (Value::Capability(a), Value::Capability(b)) => a == b,
+            (Value::File(a), Value::File(b)) => Rc::ptr_eq(a, b),
+            (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -180,6 +227,9 @@ impl fmt::Display for Value {
             }
             Value::Closure(_) => f.write_str("<closure>"),
             Value::Variant(v) => write!(f, "{v}"),
+            Value::Capability(capability) => write!(f, "<{}>", capability.name()),
+            Value::File(_) => f.write_str("<File>"),
+            Value::Cell(_) => f.write_str("<cell>"),
         }
     }
 }
