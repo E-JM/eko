@@ -1,0 +1,12 @@
+Cfg: type = {out: Out, verbose: Bool}
+
+make_config: (o: Out) -> Cfg = Cfg {out: o, verbose: True}
+
+make_printer: (o: Out) -> () !-> () = (): o.println("hello eko")
+
+run: (c: Cfg) !-> () = if c.verbose: c.out.println("config is pure to hold")
+
+main: (o: Out) !-> () =
+    print := make_printer(o)
+    print()
+    run(make_config(o))

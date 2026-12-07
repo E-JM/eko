@@ -819,6 +819,22 @@ main: () -> String =
 }
 
 #[test]
+fn early_return_does_not_force_the_success_channel_to_match() {
+    assert_runs(
+        "early-return-different-success",
+        r#"convert: (x: Option Int) -> Option String =
+    n <- x
+    Some "value {n}"
+read_text: (x: Result Int IntErr) -> Result String IntErr =
+    n <- x
+    Ok "value {n}"
+main: () -> String = "{convert(Some 7)}, {convert(None)}, {read_text(Ok 8)}, {read_text(Err DivByZero)}"
+"#,
+        "Some value 7, None, Ok value 8, Err DivByZero",
+    );
+}
+
+#[test]
 fn early_return_is_scoped_to_each_lambda_frame() {
     assert_runs(
         "early-return-lambda",
@@ -1222,15 +1238,7 @@ main: () ~> String =
 fn m6_and_later_features_remain_unsupported() {
     let cases: &[(&str, &str)] = &[
         // 方法声明与 UFCS 自 M6 起由 tests/m6.rs 验收。
-        // `?` 效应（M7d）
-        (
-            "variable-arrow",
-            "f: (g: () ?-> Int) -> Int = 1\nmain: () -> Int = 0\n",
-        ),
-        (
-            "var",
-            "f: () -> Int =\n    var x: Int = 0\n    x\nmain: () -> Int = f()\n",
-        ),
+        // `?` 效应与 var cell 捕获分别由 tests/m7d.rs / m7c.rs 验收。
         // 幂与测试声明
         ("pow", "f: (x: Int) ~> Int = x ^ 2\nmain: () -> Int = 0\n"),
         ("test", "main: () -> Int = 0\ntest_x: test = assert(True)\n"),

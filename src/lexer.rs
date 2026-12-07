@@ -368,6 +368,8 @@ impl<'a> Lexer<'a> {
             Some(b'+') => {
                 if self.eat("++") {
                     PlusPlus
+                } else if self.eat("+=") {
+                    PlusEq
                 } else {
                     self.pos += 1;
                     Plus
@@ -859,12 +861,12 @@ mod tests {
             ]
         );
         // `#{` 没闭合会有 E1006，所以直接看 token，不走 kinds()
-        let (tokens, _) = lex("<- := .. ..= #{ != <= >= == && || ++\n");
+        let (tokens, _) = lex("<- := .. ..= #{ != <= >= == && || ++ +=\n");
         assert_eq!(
             tokens.into_iter().map(|t| t.kind).collect::<Vec<_>>(),
             vec![
                 ArrowLeft, ColonEq, DotDot, DotDotEq, HashBrace, NotEq, Le, Ge, EqEq, AndAnd, OrOr,
-                PlusPlus, Newline, Eof
+                PlusPlus, PlusEq, Newline, Eof
             ]
         );
         assert_eq!(

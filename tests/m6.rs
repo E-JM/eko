@@ -491,21 +491,21 @@ main: () -> String =
 fn typed_group_patterns_narrow_and_analyze_coverage() {
     assert_runs(
         "typed-groups",
-        r#"FsErr: type =
-    | NotFound
+        r#"LocalFsErr: type =
+    | MissingFile
 ParseErr: type =
     | IntErr
     | Negative Int
 AppErr: type =
     | ParseErr
-    | FsErr
+    | LocalFsErr
     | Timeout
 group: (e: AppErr) -> String =
     case e:
-        fe: FsErr -> "fs"
+        fe: LocalFsErr -> "fs"
         pe: ParseErr -> "parse"
         Timeout -> "timeout"
-main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(NotFound)}, {group(Timeout)}"
+main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(MissingFile)}, {group(Timeout)}"
 "#,
         "parse, parse, fs, timeout",
     );

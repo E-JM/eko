@@ -16,6 +16,12 @@ pub enum Instr {
     LoadLocal(u32),
     /// 弹出栈顶存入局部变量槽。
     StoreLocal(u32),
+    /// 弹出初始值，压入一个新的共享 `var` cell。
+    MakeCell,
+    /// 读取局部槽里的 cell，压入它当前的值。
+    LoadCell(u32),
+    /// 弹出值并写入局部槽里的 cell；槽中的共享引用保持不变。
+    StoreCell(u32),
     Add,
     Sub,
     Mul,
@@ -120,6 +126,9 @@ impl fmt::Display for Instr {
             Instr::Const(i) => write!(f, "const #{i}"),
             Instr::LoadLocal(s) => write!(f, "load {s}"),
             Instr::StoreLocal(s) => write!(f, "store {s}"),
+            Instr::MakeCell => f.write_str("make_cell"),
+            Instr::LoadCell(s) => write!(f, "load_cell {s}"),
+            Instr::StoreCell(s) => write!(f, "store_cell {s}"),
             Instr::Add => f.write_str("add"),
             Instr::Sub => f.write_str("sub"),
             Instr::Mul => f.write_str("mul"),

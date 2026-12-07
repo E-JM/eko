@@ -24,10 +24,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::{ArrowKind, DefId};
+use crate::ast::{ArrowKind, CapabilityKind, DefId};
 use crate::span::Span;
 
-/// `?` 箭头绑定的效应变量。M4 里永远不出现 `Some`；实例化在 M7d。
+/// `?` 箭头绑定的效应变量。签名里的变量是 rigid；每次引用泛型函数时创建
+/// 新鲜的调用点变量，实参效应按并集写入它的替换。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EffectVar(pub u32);
 
@@ -46,35 +47,51 @@ impl Effect {
         variable: None,
     };
 
-    /// 把 `other` 用到的效应并进来（顺序组合取并）。
+    /// 把 `other` 用到的效应并进来（顺序组合取并）。两个不同的变量必须先由
+    /// `Infer::accumulate_effect` / checker 连接；这里只保存规范化后的至多一个变量。
     pub fn union(self, other: Effect) -> Effect {
+        let world = self.world || other.world;
+        let abort = self.abort || other.abort;
         Effect {
-            world: self.world || other.world,
-            abort: self.abort || other.abort,
-            variable: self.variable.or(other.variable),
+            world,
+            abort,
+            // `?` 只含世界 / 中止，因此两者都已固定存在时变量被吸收。
+            variable: if world && abort {
+                None
+            } else {
+                self.variable.or(other.variable)
+            },
         }
     }
 
     /// `used` 的效应是否装得进 `self`（声明）：`->` 装不下 `~>`，反过来可以。
     /// 效应已是子类型（types.eko 协变节），这是检查位唯一放宽的规则。
     pub fn allows(self, used: Effect) -> bool {
-        (!used.world || self.world) && (!used.abort || self.abort) && used.variable.is_none()
+        (!used.world || self.world)
+            && (!used.abort || self.abort)
+            && (used.variable.is_none()
+                || self.variable == used.variable
+                || (self.world && self.abort))
     }
 
-    /// 四种固定箭头里与这个效应对应的那种；带效应变量的不属于 M4。
+    /// 与这个规范化效应对应的表面箭头。顶集吸收保证不会建议非规范的 `!?~>`。
     pub fn arrow(self) -> Option<ArrowKind> {
-        Some(match (self.world, self.abort, self.variable) {
-            (false, false, None) => ArrowKind::PURE,
-            (false, true, None) => ArrowKind::ABORT,
-            (true, false, None) => ArrowKind::WORLD,
-            (true, true, None) => ArrowKind::WORLD_ABORT,
-            _ => return None,
+        Some(match (self.world, self.abort, self.variable.is_some()) {
+            (false, false, false) => ArrowKind::PURE,
+            (false, true, false) => ArrowKind::ABORT,
+            (true, false, false) => ArrowKind::WORLD,
+            (true, true, false) => ArrowKind::WORLD_ABORT,
+            (false, false, true) => ArrowKind::VARIABLE,
+            (false, true, true) => ArrowKind::VARIABLE_ABORT,
+            (true, false, true) => ArrowKind::VARIABLE_WORLD,
+            (true, true, true) => ArrowKind::VARIABLE_WORLD_ABORT,
         })
     }
 }
 
 impl ArrowKind {
-    /// 表面箭头 → 统一效应。`?` 的变量编号只是占位。
+    /// 表面箭头 → 统一效应。带 `?` 时的 0 号只是占位，签名解析必须换成该签名
+    /// 独有的新鲜变量；固定箭头可以直接使用。
     pub fn effect(self) -> Effect {
         Effect {
             world: self.world,
@@ -84,12 +101,13 @@ impl ArrowKind {
     }
 }
 
-/// 和类型的身份：prelude 的 `Option` / `Result`、stdlib 的 `IntErr`，或用户的 `type` 声明。
+/// 和类型的身份：prelude 的 `Option` / `Result`、stdlib 错误类型，或用户的 `type` 声明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SumId {
     Option,
     Result,
     IntErr,
+    FsErr,
     User(DefId),
 }
 
@@ -146,6 +164,8 @@ pub enum Type {
     /// Unicode 标量值（M3b）；与 String / Int 之间没有隐式转换。
     Char,
     Unit,
+    /// 运行时能力的不透明类型；无构造器、无子类型、不参与结构相等或显示（M7b）。
+    Capability(CapabilityKind),
     /// list：元素类型可以是类型变量（空 list 字面量 / 泛型参数）。
     List(Box<Type>),
     /// 元组：至少两个元素，按位置结构相等。
@@ -153,7 +173,7 @@ pub enum Type {
     /// 结构记录：字段按名字排序存放，类型相等与字段顺序无关（M3b）。
     Record(Vec<(String, Type)>),
     /// 函数类型：参数、返回类型、效应。顶层函数签名、参数位与绑定注解里的函数类型、
-    /// lambda 的期望类型都是它；带 `?` 的箭头在 resolve_type 被拒绝（M7d）。
+    /// lambda 的期望类型都是它；规范 `?` 箭头自 M7d 起携带签名共享的效应变量。
     Fn {
         params: Vec<Type>,
         ret: Box<Type>,
@@ -282,6 +302,8 @@ pub struct RigidInfo {
 #[derive(Clone, Debug)]
 pub struct Scheme {
     pub vars: Vec<TVar>,
+    /// 随这个方案量化的效应变量；同一签名的参数、返回值和声明箭头共享一次替换。
+    pub effect_vars: Vec<EffectVar>,
     pub ty: Type,
     /// 量化变量的上行约束；实例化时与类型一起替换并复制给 fresh 变量。
     pub bounds: Vec<(TVar, TypeBound)>,
@@ -380,6 +402,7 @@ impl Type {
             | Type::Str
             | Type::Char
             | Type::Unit
+            | Type::Capability(_)
             | Type::Abort
             | Type::Error
             | Type::Var(_)
@@ -398,6 +421,7 @@ impl fmt::Display for Type {
             Type::Str => f.write_str("String"),
             Type::Char => f.write_str("Char"),
             Type::Unit => f.write_str("()"),
+            Type::Capability(capability) => f.write_str(capability.name()),
             Type::Error => f.write_str("<错误>"),
             Type::Abort => f.write_str("abort"),
             Type::Var(_) => f.write_str("_"),
@@ -446,8 +470,18 @@ impl fmt::Display for Type {
 pub struct Infer {
     pub vars: Vec<VarInfo>,
     pub rigids: Vec<RigidInfo>,
+    /// 效应变量的替换与泛化信息，下标即 `EffectVar.0`。
+    effects: Vec<EffectInfo>,
     /// 当前泛化层级：顶层声明体为 1，lambda 体 / let 右边各加一。
     pub level: u32,
+}
+
+#[derive(Clone, Debug)]
+struct EffectInfo {
+    link: Option<Effect>,
+    level: u32,
+    /// 定义体内的签名变量不能由某个调用形状反向猜改。
+    rigid: bool,
 }
 
 impl Default for Infer {
@@ -461,7 +495,202 @@ impl Infer {
         Infer {
             vars: Vec::new(),
             rigids: Vec::new(),
+            effects: Vec::new(),
             level: 0,
+        }
+    }
+
+    /// 新的效应变量。签名解析用 `rigid = true`，scheme 实例化用 `false`。
+    pub fn fresh_effect(&mut self, _span: Span, rigid: bool) -> EffectVar {
+        let id = EffectVar(self.effects.len() as u32);
+        self.effects.push(EffectInfo {
+            link: None,
+            level: self.level,
+            rigid,
+        });
+        id
+    }
+
+    pub fn effect_is_flexible(&self, var: EffectVar) -> bool {
+        self.effects
+            .get(var.0 as usize)
+            .is_some_and(|info| !info.rigid)
+    }
+
+    /// 解析效应替换并做顶集吸收。
+    pub fn resolve_effect(&self, effect: Effect) -> Effect {
+        let mut out = Effect {
+            world: effect.world,
+            abort: effect.abort,
+            variable: None,
+        };
+        let mut pending = effect.variable;
+        let mut seen = Vec::new();
+        while let Some(var) = pending {
+            if seen.contains(&var) {
+                // 绑定入口会拒绝自包含；损坏的内部状态也不能被静默当成 pure。
+                out.variable = Some(var);
+                break;
+            }
+            seen.push(var);
+            let Some(info) = self.effects.get(var.0 as usize) else {
+                out.variable = Some(var);
+                break;
+            };
+            match info.link {
+                Some(link) => {
+                    out.world |= link.world;
+                    out.abort |= link.abort;
+                    pending = link.variable;
+                }
+                None => {
+                    out.variable = Some(var);
+                    break;
+                }
+            }
+        }
+        out.union(Effect::PURE)
+    }
+
+    /// 给调用点的 flexible 效应变量增加一个下界；同一签名多个回调因此取并集。
+    pub fn accumulate_effect(&mut self, var: EffectVar, used: Effect) -> bool {
+        let used = self.resolve_effect(used);
+        let mut var = var;
+        loop {
+            if !self.effect_is_flexible(var) {
+                return false;
+            }
+            if used.variable == Some(var) {
+                if !used.world && !used.abort {
+                    return true;
+                }
+                // flexible 的 E ≥ E ∪ W 可解为 W；这里只存固定位，不制造自环。
+                self.effects[var.0 as usize].link = Some(Effect {
+                    world: used.world,
+                    abort: used.abort,
+                    variable: None,
+                });
+                return true;
+            }
+            let root = self.resolve_effect(Effect {
+                world: false,
+                abort: false,
+                variable: Some(var),
+            });
+            // 若根已换成另一个变量，沿链迭代；长 HOF 链不消耗 Rust 调用栈。
+            if let Some(root_var) = root.variable {
+                if root_var != var {
+                    var = root_var;
+                    continue;
+                }
+            }
+            if root.variable == Some(var) && used == Effect::PURE {
+                // 累积期间 pure 不关闭槽；调用结束后再统一规范化仍未受约束的槽。
+                return true;
+            }
+            let combined = match (root.variable, used.variable) {
+                (Some(a), Some(b)) if a != b => Effect {
+                    world: root.world || used.world,
+                    abort: root.abort || used.abort,
+                    variable: Some(b),
+                },
+                (Some(a), None) if a == var => Effect {
+                    // 根变量自身不是额外下界；绑定到 concrete 效应时将它消去。
+                    world: root.world || used.world,
+                    abort: root.abort || used.abort,
+                    variable: None,
+                },
+                _ => root.union(used),
+            };
+            if combined == root {
+                return true;
+            }
+            // 到这里 var 就是解析后的根；若它曾有 concrete 下界，那些固定位已包含
+            // 在 root / combined 中。若旧链指向别的根，上面已继续迭代，不会绕链丢效应。
+            self.effects[var.0 as usize].link = Some(combined);
+            return true;
+        }
+    }
+
+    /// 效应等式合一。与 [`accumulate_effect`](Self::accumulate_effect) 的下界并集不同，
+    /// 这里要求两边最终相等；flexible 槽可以实例化，rigid 签名变量不能被改写。
+    pub fn unify_effects(&mut self, a: Effect, b: Effect) -> bool {
+        let a_raw_slot = a.variable.filter(|v| self.effect_is_flexible(*v));
+        let b_raw_slot = b.variable.filter(|v| self.effect_is_flexible(*v));
+        let ar = self.resolve_effect(a);
+        let br = self.resolve_effect(b);
+        if let Some(var) = ar.variable {
+            if br.variable == Some(var) && ar != br {
+                if !self.effect_is_flexible(var) {
+                    return false;
+                }
+                // E = E ∪ W 可把 flexible E 精确解为 W；rigid E 则不能改写。
+                let both = Effect {
+                    world: ar.world || br.world,
+                    abort: ar.abort || br.abort,
+                    variable: None,
+                }
+                .union(Effect::PURE);
+                self.effects[var.0 as usize].link = Some(both);
+                return true;
+            }
+        }
+
+        // 若解析后仍有 flexible 根，写到根上；若槽已有 concrete 下界，则保留原槽，
+        // 用包含全部旧固定位的新答案扩大它。若已换成 rigid，则不再是可解变量。
+        let a_root = ar.variable.filter(|v| self.effect_is_flexible(*v));
+        let b_root = br.variable.filter(|v| self.effect_is_flexible(*v));
+        let (a_slot, b_slot) = match (a_root, b_root) {
+            // 有未解析根时只写根；另一侧的 concrete 旧槽已经表达它的全部下界。
+            (Some(a), Some(b)) => (Some(a), Some(b)),
+            (Some(a), None) => (Some(a), None),
+            (None, Some(b)) => (None, Some(b)),
+            // 两边都没有 flexible 根时，才用 concrete 旧槽去满足 rigid / 固定目标。
+            (None, None) => (
+                ar.variable.is_none().then_some(a_raw_slot).flatten(),
+                br.variable.is_none().then_some(b_raw_slot).flatten(),
+            ),
+        };
+
+        if ar == br {
+            // 已有 concrete 答案的旧槽不能在这里重新互链，否则会覆盖旧链并
+            // 把已经消去的变量重新引入。未解析的不同根不会落在这一分支。
+            return true;
+        }
+
+        match (a_slot, b_slot) {
+            (None, None) => false,
+            (None, Some(_)) => self.unify_effects(b, a),
+            (Some(a), None) => {
+                let fixed_fits = (!ar.world || br.world) && (!ar.abort || br.abort);
+                if !fixed_fits {
+                    return false;
+                }
+                self.effects[a.0 as usize].link = Some(br);
+                true
+            }
+            (Some(a), Some(b)) if ar.world == br.world && ar.abort == br.abort => {
+                let level = self.effects[a.0 as usize]
+                    .level
+                    .min(self.effects[b.0 as usize].level);
+                self.effects[b.0 as usize].level = level;
+                self.effects[a.0 as usize].link = Some(br);
+                true
+            }
+            (Some(a), Some(b)) => {
+                // 两边带不同固定位时，最小精确解是让两个槽都吸收对方的固定位。
+                // 当前调用方合一后只保留代表类型，另一槽不再可达，因此两个 concrete
+                // 链接无需继续同步。若未来让两侧都可达，应改成保等式的 mgu 链接。
+                let both = Effect {
+                    world: ar.world || br.world,
+                    abort: ar.abort || br.abort,
+                    variable: None,
+                }
+                .union(Effect::PURE);
+                self.effects[a.0 as usize].link = Some(both);
+                self.effects[b.0 as usize].link = Some(both);
+                true
+            }
         }
     }
 
@@ -559,6 +788,7 @@ impl Infer {
             } => Type::Fn {
                 params: params.iter().map(|p| self.resolve(p)).collect(),
                 ret: Box::new(self.resolve(ret)),
+                // 保留槽身份：第一个 pure 实参不能把共享 `?` 从后续实参的检查中抹掉。
                 effect: *effect,
             },
             _ => t.clone(),
@@ -646,9 +876,9 @@ impl Infer {
                     self.unify(p, q)?;
                 }
                 self.unify(rx, ry)?;
-                // 效应是函数类型的一部分；检查位的子类型在 `expect_type` 里放宽。放在最后，
-                // 参数 / 返回类型的不一致先报出来（更具体）。
-                if ex != ey {
+                // 效应是函数类型的一部分；检查位的子类型 / 调用点下界在 `check.rs`
+                // 的 `expect_type` 里处理。合一这里只接受替换解析后的等式。
+                if !self.unify_effects(*ex, *ey) {
                     return Err(self.mismatch(a, b));
                 }
                 Ok(())
@@ -721,6 +951,7 @@ impl Infer {
             | Type::Str
             | Type::Char
             | Type::Unit
+            | Type::Capability(_)
             | Type::Abort
             | Type::Error
             | Type::Rigid(_) => false,
@@ -757,14 +988,15 @@ impl Infer {
             | Type::Str
             | Type::Char
             | Type::Unit
+            | Type::Capability(_)
             | Type::Abort
             | Type::Error
             | Type::Rigid(_) => {}
         }
     }
 
-    /// 泛化：`t` 里层级高于 `level` 的自由变量全部量化。调用方负责保证这符合 let 规则
-    /// （let 右边在 `level + 1` 推断、lambda 体在 `level + 1` 推断）。
+    /// 泛化：`t` 里层级高于 `level` 的自由类型 / 效应变量全部量化。调用方负责保证这符合
+    /// let 规则；外层签名的 rigid 效应层级不高于当前层，不会被局部 let 偷走。
     pub fn generalize(&self, t: &Type, level: u32) -> Scheme {
         let ty = self.resolve(t);
         let vars: Vec<TVar> = self
@@ -772,18 +1004,62 @@ impl Infer {
             .into_iter()
             .filter(|v| self.vars[v.0 as usize].level > level)
             .collect();
+        let effect_vars = self
+            .free_effects(&ty)
+            .into_iter()
+            .filter(|v| {
+                self.effects
+                    .get(v.0 as usize)
+                    .is_some_and(|info| info.level > level)
+            })
+            .collect();
         let mut bounds = Vec::new();
         for &v in &vars {
             for bound in &self.vars[v.0 as usize].bounds {
                 bounds.push((v, bound.clone()));
             }
         }
-        Scheme { vars, ty, bounds }
+        Scheme {
+            vars,
+            effect_vars,
+            ty,
+            bounds,
+        }
+    }
+
+    /// 类型里自由出现的效应变量，按出现顺序去重。
+    pub fn free_effects(&self, t: &Type) -> Vec<EffectVar> {
+        fn collect(infer: &Infer, t: &Type, out: &mut Vec<EffectVar>) {
+            match t {
+                Type::List(elem) => collect(infer, elem, out),
+                Type::Tuple(elems) => elems.iter().for_each(|t| collect(infer, t, out)),
+                Type::Record(fields) => fields.iter().for_each(|(_, t)| collect(infer, t, out)),
+                Type::Sum(sum) => sum.args.iter().for_each(|t| collect(infer, t, out)),
+                Type::Newtype(newtype) => newtype.args.iter().for_each(|t| collect(infer, t, out)),
+                Type::Fn {
+                    params,
+                    ret,
+                    effect,
+                } => {
+                    params.iter().for_each(|t| collect(infer, t, out));
+                    collect(infer, ret, out);
+                    if let Some(v) = infer.resolve_effect(*effect).variable {
+                        if !out.contains(&v) {
+                            out.push(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, &self.resolve(t), &mut out);
+        out
     }
 
     /// 实例化：量化变量换成当前层级的新变量（来源 `origin`，用于诊断）。
     pub fn instantiate(&mut self, scheme: &Scheme, span: Span, origin: VarOrigin) -> Type {
-        if scheme.vars.is_empty() {
+        if scheme.vars.is_empty() && scheme.effect_vars.is_empty() {
             return scheme.ty.clone();
         }
         let mut map: HashMap<TVar, TVar> = HashMap::with_capacity(scheme.vars.len());
@@ -808,12 +1084,32 @@ impl Infer {
                 span: bound.span,
             });
         }
-        rewrite(&scheme.ty, &mut |leaf| match leaf {
+        let ty = rewrite(&scheme.ty, &mut |leaf| match leaf {
             Type::Var(v) => match self.resolve_var(*v) {
                 Type::Var(root) => map.get(&root).copied().map(Type::Var),
                 _ => None,
             },
             _ => None,
+        });
+        self.instantiate_effect_list(&ty, &scheme.effect_vars, span)
+    }
+
+    /// SCC 内尚未形成 scheme 的引用：类型 rigid 单独实例化，签名里的所有效应变量
+    /// 也必须一起新鲜化，否则递归调用会反向修改定义体的 `?`。
+    pub fn instantiate_all_effects(&mut self, t: &Type, span: Span) -> Type {
+        let vars = self.free_effects(t);
+        self.instantiate_effect_list(t, &vars, span)
+    }
+
+    fn instantiate_effect_list(&mut self, t: &Type, vars: &[EffectVar], span: Span) -> Type {
+        let mut map = HashMap::new();
+        for &v in vars {
+            map.insert(v, self.fresh_effect(span, false));
+        }
+        rewrite_effects(t, &mut |effect| Effect {
+            world: effect.world,
+            abort: effect.abort,
+            variable: effect.variable.map(|v| map.get(&v).copied().unwrap_or(v)),
         })
     }
 
@@ -905,6 +1201,19 @@ impl Infer {
 
     pub fn show_all(&self, types: &[&Type]) -> Vec<String> {
         let mut namer = Namer::default();
+        let mut effects = Vec::new();
+        for t in types {
+            for v in self.free_effects(t) {
+                if !effects.contains(&v) {
+                    effects.push(v);
+                }
+            }
+        }
+        namer.effects = effects
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (v, i))
+            .collect();
         types
             .iter()
             .map(|t| self.fmt(&self.resolve(t), &mut namer))
@@ -949,10 +1258,17 @@ impl Infer {
                 effect,
             } => {
                 let parts: Vec<String> = params.iter().map(|p| self.fmt(p, namer)).collect();
-                let arrow = effect
+                let resolved = self.resolve_effect(*effect);
+                let mut arrow = resolved
                     .arrow()
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "->".to_string());
+                if namer.effects.len() > 1 {
+                    if let Some(v) = resolved.variable {
+                        let index = namer.effects.get(&v).copied().unwrap_or(0);
+                        arrow = arrow.replacen('?', &format!("?e{index}"), 1);
+                    }
+                }
                 format!("({}) {arrow} {}", parts.join(", "), self.fmt(ret, namer))
             }
             _ => t.to_string(),
@@ -998,6 +1314,40 @@ pub fn rewrite(t: &Type, leaf: &mut dyn FnMut(&Type) -> Option<Type>) -> Type {
     }
 }
 
+/// 只重写函数类型里的效应；普通类型变量与 rigid 叶子保持不变。
+pub fn rewrite_effects(t: &Type, f: &mut dyn FnMut(Effect) -> Effect) -> Type {
+    match t {
+        Type::List(elem) => Type::List(Box::new(rewrite_effects(elem, f))),
+        Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| rewrite_effects(e, f)).collect()),
+        Type::Record(fields) => Type::Record(
+            fields
+                .iter()
+                .map(|(n, t)| (n.clone(), rewrite_effects(t, f)))
+                .collect(),
+        ),
+        Type::Sum(sum) => Type::Sum(SumType::new(
+            sum.id,
+            &sum.name,
+            sum.args.iter().map(|a| rewrite_effects(a, f)).collect(),
+        )),
+        Type::Newtype(newtype) => Type::Newtype(NewtypeType::new(
+            newtype.id,
+            &newtype.name,
+            newtype.args.iter().map(|a| rewrite_effects(a, f)).collect(),
+        )),
+        Type::Fn {
+            params,
+            ret,
+            effect,
+        } => Type::Fn {
+            params: params.iter().map(|p| rewrite_effects(p, f)).collect(),
+            ret: Box::new(rewrite_effects(ret, f)),
+            effect: f(*effect),
+        },
+        _ => t.clone(),
+    }
+}
+
 /// 把用户类型载荷模板里的类型参数（rigid）换成应用点的实参：`Tree a` 的 `a := Int`。
 /// 内建 `Option` / `Result` 的载荷不经过这里（由检查器按 `args` 现算）。
 pub fn substitute_rigids(t: &Type, params: &[RigidVar], args: &[Type]) -> Type {
@@ -1018,6 +1368,7 @@ pub fn substitute_rigids(t: &Type, params: &[RigidVar], args: &[Type]) -> Type {
 struct Namer {
     vars: HashMap<TVar, String>,
     rigids: HashMap<u32, String>,
+    effects: HashMap<EffectVar, usize>,
     names: Vec<String>,
     next: usize,
 }
@@ -1134,11 +1485,86 @@ mod tests {
         assert!(!world.allows(abort));
         assert_eq!(pure.arrow(), Some(ArrowKind::PURE));
         assert_eq!(both.arrow(), Some(ArrowKind::WORLD_ABORT));
+        let q = ArrowKind::VARIABLE.effect();
+        let q_world = ArrowKind::VARIABLE_WORLD.effect();
+        assert_eq!(q.arrow(), Some(ArrowKind::VARIABLE));
+        assert!(q.allows(pure));
+        assert!(q_world.allows(q));
+        assert!(both.allows(q), "顶集吸收任意回调效应");
+        assert!(!pure.allows(q));
+        assert!(!world.allows(q));
+        assert_eq!(q_world.union(abort), both, "W ∪ A 吸收 ?");
+    }
+
+    #[test]
+    fn effect_schemes_share_and_freshen_variables() {
+        let mut inf = Infer::new();
+        inf.level = 1;
+        let q = inf.fresh_effect(span(), true);
+        let q_effect = ArrowKind::VARIABLE.effect();
+        let q_effect = Effect {
+            variable: Some(q),
+            ..q_effect
+        };
+        let callback = Type::fn_(Vec::new(), Type::Int, q_effect);
+        let higher = Type::fn_(vec![callback], Type::Int, q_effect);
+        let scheme = inf.generalize(&higher, 0);
+        assert_eq!(scheme.effect_vars, vec![q]);
+
+        let a = inf.instantiate(&scheme, span(), VarOrigin::Ref("q".into()));
+        let b = inf.instantiate(&scheme, span(), VarOrigin::Ref("q".into()));
+        let av = inf.free_effects(&a);
+        let bv = inf.free_effects(&b);
+        assert_eq!(av.len(), 1, "参数与声明箭头共享一个槽");
+        assert_eq!(bv.len(), 1);
+        assert_ne!(av[0], q);
+        assert_ne!(bv[0], q);
+        assert_ne!(av[0], bv[0], "两次实例化不能共享可变槽");
+        let shown = inf.show_all(&[&a, &b]);
+        assert!(shown[0].contains("?e0->"), "{shown:#?}");
+        assert!(shown[1].contains("?e1->"), "{shown:#?}");
+
+        assert!(inf.accumulate_effect(av[0], Effect::PURE));
+        assert!(inf.accumulate_effect(av[0], ArrowKind::WORLD.effect()));
         assert_eq!(
-            ArrowKind::VARIABLE.effect().arrow(),
-            None,
-            "带 ? 的效应不是固定箭头"
+            inf.resolve_effect(Effect {
+                world: false,
+                abort: false,
+                variable: Some(av[0]),
+            }),
+            ArrowKind::WORLD.effect()
         );
+        assert!(inf.accumulate_effect(av[0], ArrowKind::ABORT.effect()));
+        assert_eq!(
+            inf.resolve_effect(Effect {
+                world: false,
+                abort: false,
+                variable: Some(av[0]),
+            }),
+            ArrowKind::WORLD_ABORT.effect()
+        );
+    }
+
+    #[test]
+    fn effect_equality_handles_distinct_roots_without_cycles() {
+        let mut inf = Infer::new();
+        let a = inf.fresh_effect(span(), false);
+        let b = inf.fresh_effect(span(), false);
+        let with = |world, abort, variable| Effect {
+            world,
+            abort,
+            variable: Some(variable),
+        };
+        assert!(inf.unify_effects(with(true, false, a), with(false, true, b)));
+        for v in [a, b] {
+            assert_eq!(
+                inf.resolve_effect(with(false, false, v)),
+                ArrowKind::WORLD_ABORT.effect()
+            );
+        }
+
+        let rigid = inf.fresh_effect(span(), true);
+        assert!(!inf.unify_effects(with(true, false, rigid), with(false, true, rigid)));
     }
 
     #[test]
@@ -1443,6 +1869,7 @@ mod tests {
         // 实例化：量化变量换成新变量
         let scheme = Scheme {
             vars: vec![a],
+            effect_vars: Vec::new(),
             ty: Type::Tuple(vec![Type::Var(a), Type::Int, Type::list(Type::Var(a))]),
             bounds: Vec::new(),
         };

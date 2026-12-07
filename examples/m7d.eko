@@ -1,0 +1,44 @@
+// `?` 是签名共享的效应变量；持有 / 转手函数不染色，调用才染色。
+pass: (f: () ?-> Int) -> () ?-> Int = f
+compose: (f: () ?-> Int) -> () ?-> Int = (): f()
+twice: (f: () ?-> Int) ?-> Int = f() + f()
+both: (f: () ?-> Int, g: () ?-> Int) ?-> Int = f() + g()
+apply: (g: (() ?-> Int) ?-> Int, f: () ?-> Int) ?-> Int = g(f)
+
+// 持久化切片实现 each；Range 语法留给后续 stdlib 阶段。
+each: (xs: [a], f: (a) ?-> ()) ?-> () =
+    case first(xs):
+        None -> ()
+        Some x ->
+            f(x)
+            each(xs[1:], f)
+
+// 固定世界效应与回调的 ? 求并；不凭空增加中止。
+each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
+    each(xs, f)
+    o.println("done")
+
+// 内层 each 的 ? := 外层 ? ∪ 世界。
+print_table: (o: Out, rows: [a], fmt: (a) ?-> String) !?-> () =
+    each(rows, (row): o.println(fmt(row)))
+
+// fmt 纯，因此这个调用只需要 !->。
+print_numbers: (o: Out) !-> () = print_table(o, [1, 2], (n): "{n}")
+
+// 除法 / 索引的固定中止与回调效应求并。
+map_div: (xs: [Int], f: (Int) ?-> Int) ?~> [Int] = [f(xs[0]) / length(xs)]
+
+make_counter: () !-> () !-> Int =
+    var i := 0
+    ():
+        i += 1
+        i
+
+main: (o: Out) !~> () =
+    o.println("{pass((): 7)()}, {compose((): 9)()}, {twice((): 1)}")
+    counter := make_counter()
+    o.println("{apply(twice, counter)}")
+    o.println("{both((): 4, counter)}")
+    print_numbers(o)
+    each_then_print([2], (x): o.println("{x / 2}"), o)
+    o.println("{map_div([2, 4], (n): n)}")

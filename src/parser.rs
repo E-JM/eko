@@ -1,8 +1,9 @@
 //! 递归下降（声明、类型、块）+ Pratt（表达式）。
 //!
 //! MVP parser 只接受当前里程碑的文法（M5 起含 `:=`、可省略箭头与返回类型的纯函数、用户泛型
-//! `type a b`；M7a 起含 `import`、模块限定类型名 `core.Shape` 与限定构造器模式 `core.Circle x`）。认识但不支持的构造（`var`、newtype、`?` 效应箭头……）给出带位置的 `E4001`
-//! 诊断，不悄悄按别的语义解析。错误恢复以声明 / 行为单位：
+//! `type a b`；M7a 起含 `import`、模块限定类型名，M7c 起含局部 `var` 与赋值，M7d 起含
+//! `?` 效应箭头）。认识但不支持的构造给出带位置的 `E4001` 诊断，不悄悄按别的语义解析。
+//! 错误恢复以声明 / 行为单位：
 //! 每个解析函数要么消费至少一个 token，要么返回后由调用方跳到行尾，任意输入都能终止。
 
 use crate::ast::*;
@@ -126,6 +127,7 @@ fn expr_depth(expr: &Expr) -> u32 {
 fn block_exprs(block: &Block) -> impl Iterator<Item = &Expr> {
     block.items.iter().map(|item| match item {
         BlockItem::Let(l) => &l.init,
+        BlockItem::Assign(a) => &a.value,
         BlockItem::EarlyReturn(e) => &e.init,
         BlockItem::Expr(e) => e,
     })
@@ -618,14 +620,14 @@ impl Parser {
     /// 并落成 `Error`，不会走到这里。
     fn decl_kind(&mut self, ty: Type, body: Block) -> DeclKind {
         let ty_span = ty.span;
-        let arrow_text = arrow_symbol(&ty);
         match &ty.kind {
             TypeKind::Fn {
                 params,
                 ret: Some(_),
                 arrow: Some(arrow),
-            } if arrow.is_fixed() => {
-                // 固定效应箭头（-> ~> !-> !~>）都可以声明函数：体里的效应由检查器对照箭头。
+            } => {
+                // 固定与 `?` 效应箭头都可以声明函数；效应变量的绑定、组合与
+                // 非规范 `!?~>` 诊断由检查器负责。
                 let arrow = *arrow;
                 if params.iter().all(|p| p.name.is_some()) {
                     // 参数全部命名（或无参）：函数声明。
@@ -643,15 +645,6 @@ impl Parser {
                     );
                     DeclKind::Error
                 }
-            }
-            TypeKind::Fn {
-                ret: Some(_),
-                arrow: Some(_),
-                ..
-            } => {
-                // 带 `?` 的箭头：M7。`arrow_text` 已带着符号。
-                self.unsupported(ty_span, format!("`?` 效应箭头 `{arrow_text}`（M7）"));
-                DeclKind::Error
             }
             TypeKind::Fn {
                 ret: None,
@@ -994,6 +987,13 @@ impl Parser {
                     format!("块必须以表达式结尾：绑定 `{name}` 不是值"),
                 );
             }
+            Some(BlockItem::Assign(last)) => {
+                self.error(
+                    codes::BLOCK_END,
+                    last.name.span,
+                    format!("块必须以表达式结尾：赋值 `{}` 不是值", last.name.name),
+                );
+            }
             Some(BlockItem::EarlyReturn(last)) => {
                 let span = last.span;
                 let what = match &last.name {
@@ -1019,16 +1019,14 @@ impl Parser {
     fn parse_item(&mut self) -> BlockItem {
         let span = self.peek_span();
         match self.peek() {
-            TokenKind::Var => {
-                self.unsupported(span, "`var` 可变绑定");
-                self.bump();
-                self.skip_to_line_end();
-                BlockItem::Expr(Box::new(self.error_expr(span)))
-            }
+            TokenKind::Var => self.parse_var(),
             TokenKind::Ident(_)
                 if matches!(self.peek_at(1), TokenKind::Colon | TokenKind::ColonEq) =>
             {
                 self.parse_let()
+            }
+            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Eq | TokenKind::PlusEq) => {
+                self.parse_assignment()
             }
             TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::ArrowLeft) => {
                 self.parse_early_return()
@@ -1056,6 +1054,90 @@ impl Parser {
             self.error(codes::SYNTAX, span, format!("期望换行，发现 {found}"));
             self.skip_to_line_end();
         }
+    }
+
+    /// `var 名字: 类型 = 右边` / `var 名字 := 右边`。只出现在块里；顶层值块的
+    /// 直接 `var` 会由 resolver 拒绝，lambda 自己的局部 var 合法。
+    fn parse_var(&mut self) -> BlockItem {
+        let var_tok = self.bump();
+        let name_tok = match self.peek() {
+            TokenKind::Ident(_) => self.bump(),
+            _ => {
+                let span = self.peek_span();
+                self.error(codes::SYNTAX, span, "`var` 后面要写绑定名字");
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(var_tok.span)));
+            }
+        };
+        let TokenKind::Ident(name) = name_tok.kind else {
+            return BlockItem::Expr(Box::new(self.error_expr(name_tok.span)));
+        };
+        let name = Ident {
+            name,
+            span: name_tok.span,
+        };
+        if name.name == "_" {
+            self.unsupported(name.span, "`var _` 通配绑定");
+        }
+        let sep = match self.peek() {
+            TokenKind::Colon | TokenKind::ColonEq => self.bump(),
+            _ => {
+                let span = self.peek_span();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    "`var` 绑定写 `var 名字: 类型 = 值` 或 `var 名字 := 值`",
+                );
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(name.span)));
+            }
+        };
+        let ty = if sep.kind == TokenKind::ColonEq {
+            None
+        } else {
+            let ty = self.parse_type();
+            if self.expect(&TokenKind::Eq, "`var` 绑定的 `=`").is_none() {
+                self.skip_to_line_end();
+                return BlockItem::Expr(Box::new(self.error_expr(name.span)));
+            }
+            Some(ty)
+        };
+        let init = self.parse_rhs();
+        let span = var_tok.span.to(init.span);
+        BlockItem::Let(Box::new(Let {
+            name,
+            mutable: true,
+            ty,
+            init,
+            span,
+            local: None,
+        }))
+    }
+
+    /// `名字 = 右边` / `名字 += 右边`。赋值是块项，结果只为 `()`，不支持链式赋值。
+    fn parse_assignment(&mut self) -> BlockItem {
+        let name_tok = self.bump();
+        let TokenKind::Ident(name) = name_tok.kind else {
+            return BlockItem::Expr(Box::new(self.error_expr(name_tok.span)));
+        };
+        let op = if self.bump().kind == TokenKind::PlusEq {
+            AssignOp::Add
+        } else {
+            AssignOp::Set
+        };
+        let name = Ident {
+            name,
+            span: name_tok.span,
+        };
+        let value = self.parse_rhs();
+        let span = name_tok.span.to(value.span);
+        BlockItem::Assign(Box::new(Assign {
+            name,
+            op,
+            value,
+            span,
+            local: None,
+        }))
     }
 
     /// `名字 <- 右边` / `_ <- 右边`（M4 的 early return）：`None` / `Err` 原样提前返回。
@@ -1097,6 +1179,7 @@ impl Parser {
             p.skip_to_line_end();
             let error = Let {
                 name: name.clone(),
+                mutable: false,
                 ty: Some(p.error_type(name_tok.span)),
                 init: p.error_expr(init),
                 span: name_tok.span,
@@ -1135,6 +1218,7 @@ impl Parser {
         let span = name_tok.span.to(init.span);
         BlockItem::Let(Box::new(Let {
             name,
+            mutable: false,
             ty,
             init,
             span,
@@ -1292,7 +1376,12 @@ impl Parser {
                             }
                         }
                     };
-                    if name.name == "with" && self.at(&TokenKind::LParen) {
+                    // `x.with(field: value)` 是记录更新；`f.with(callback)` / `f.with((x): …)`
+                    // 是 File.with 的普通 UFCS。按括号里的形状区分，不能只抢 `.with(`。
+                    let record_with = matches!(self.peek_at(1), TokenKind::RParen)
+                        || (matches!(self.peek_at(1), TokenKind::Ident(_))
+                            && matches!(self.peek_at(2), TokenKind::Colon));
+                    if name.name == "with" && self.at(&TokenKind::LParen) && record_with {
                         let open = self.bump();
                         let (fields, end) = self.parse_with_fields(open.span);
                         let span = lhs.span.to(end);
@@ -3115,15 +3204,6 @@ enum Bracket {
     },
 }
 
-fn arrow_symbol(ty: &Type) -> String {
-    match &ty.kind {
-        TypeKind::Fn {
-            arrow: Some(arrow), ..
-        } => arrow.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// 参数全部命名的函数类型 → 函数声明；`ret` 原样保留（`None` 是省略的返回类型），
 /// `arrow` 是声明的箭头（省略时调用方传 `PURE`）。
 fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
@@ -3279,7 +3359,15 @@ mod tests {
             .items
             .iter()
             .map(|it| match it {
-                BlockItem::Let(l) => format!("let {} = {}", l.name.name, shape(&l.init)),
+                BlockItem::Let(l) => format!(
+                    "{} {} = {}",
+                    if l.mutable { "var" } else { "let" },
+                    l.name.name,
+                    shape(&l.init)
+                ),
+                BlockItem::Assign(a) => {
+                    format!("assign {} {:?} {}", a.name.name, a.op, shape(&a.value))
+                }
                 BlockItem::EarlyReturn(e) => format!("early {:?} <- {}", e.name, shape(&e.init)),
                 BlockItem::Expr(e) => shape(e),
             })
@@ -3418,6 +3506,31 @@ mod tests {
         };
         assert_eq!(second.name.name, "b");
         assert_eq!(second.span, Span::new(44, 66));
+    }
+
+    #[test]
+    fn var_bindings_and_assignments_parse_as_block_items() {
+        let program = parse_ok(
+            "main: () -> Int =\n    var x: Int = 1\n    var y := 2\n    x = y\n    x += 3\n    x\n",
+        );
+        let items = &func_body(&program).items;
+        assert_eq!(items.len(), 5);
+        let BlockItem::Let(x) = &items[0] else {
+            panic!("expected var x")
+        };
+        let BlockItem::Let(y) = &items[1] else {
+            panic!("expected var y")
+        };
+        assert!(x.mutable && x.ty.is_some());
+        assert!(y.mutable && y.ty.is_none());
+        assert!(matches!(
+            &items[2],
+            BlockItem::Assign(a) if a.op == AssignOp::Set && a.name.name == "x"
+        ));
+        assert!(matches!(
+            &items[3],
+            BlockItem::Assign(a) if a.op == AssignOp::Add && a.name.name == "x"
+        ));
     }
 
     #[test]
@@ -3687,7 +3800,6 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_e4001_not_silently_parsed() {
         let cases: Vec<(&str, &str)> = vec![
-            ("f: () -> Int =\n    var x: Int = 1\n    x\n", "var"),
             ("var n: Int = 1\n", "var"),
             ("f: () -> Int =\n    x, y: Int, _ = t\n", "元组解构"),
             ("f: () -> Int =\n    {}\n", "空记录"),
@@ -3702,7 +3814,6 @@ mod tests {
             ("_ = 1\n", "_"),
             ("_ := 1\n", "_"),
             ("f: () -> Int =\n    _ := 1\n    1\n", "_"),
-            ("f: (x: Int) ?-> Int = x\n", "M7"),
         ];
         for (src, needle) in cases {
             let d = parse_diags(src);

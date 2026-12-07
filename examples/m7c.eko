@@ -1,0 +1,39 @@
+// 局部 var 是可重新绑定的名字，数据本身仍不可变；它不产生世界效应。
+local_state: () -> ([Int], Int) =
+    var nums: [Int] = []
+    nums = nums ++ [1]
+    nums = nums ++ [2]
+    var total := 0
+    total = nums.sum()
+    (nums, total)
+
+// 纯闭包要捕获不可变快照；直接读 cell 的闭包则是 !->。
+frozen_total: (xs: [Int]) -> () -> Int =
+    var total := 0
+    total = xs.sum()
+    result := total
+    (): result
+
+// reader 创建是纯的；writer 的创建与调用都带世界效应。
+make_reader: () -> () !-> Int =
+    var i := 0
+    (): i
+
+make_counter: () !-> () !-> Int =
+    var i := 0
+    ():
+        i += 1
+        i
+
+// 捕获的是 cell 而不是创建时的值：0 与 1 的差为 1。
+demo: () !-> Int =
+    var i := 0
+    f: () !-> Int = (): i
+    before := f()
+    i = 1
+    f() - before
+
+main: () !-> String =
+    reader := make_reader()
+    counter := make_counter()
+    "{local_state()}, {frozen_total([5, 6])()}, {reader()}, {counter()}, {counter()}, {demo()}"

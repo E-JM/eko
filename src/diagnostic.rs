@@ -40,6 +40,8 @@ pub mod codes {
     pub const EFFECT_MISMATCH: &str = "E3010";
     /// UFCS 方法候选遮蔽了可直接接收原值的自由函数。
     pub const UFCS_SHADOW: &str = "E3011";
+    /// 声明的箭头比函数体实际效应宽（如 `~>` 的函数体是纯的），建议收窄。
+    pub const WIDE_ARROW: &str = "E3012";
     // 支持范围
     pub const UNSUPPORTED: &str = "E4001";
     // 运行时 / 内部

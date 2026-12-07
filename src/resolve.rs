@@ -33,6 +33,8 @@ pub enum LocalKind {
     /// lambda 的参数：类型来自期望的函数类型，不进顶层签名。
     LambdaParam,
     Let,
+    /// 函数 / lambda 的局部 `var`；被内层 lambda 引用时捕获的是共享 cell（M7c）。
+    Var,
     /// `case` 分支模式里的绑定（`Some v`、`Rect {w, h}`）。
     Pattern,
 }
@@ -44,12 +46,21 @@ pub struct LocalDecl {
     pub kind: LocalKind,
 }
 
+/// 一个 lambda 直接读取 / 写入外层 `var` cell 的情况。嵌套 lambda 单独登记：把 cell
+/// 继续传给内层闭包不等于外层闭包自己读写了它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VarCapture {
+    pub read: bool,
+    pub write: bool,
+}
+
 /// 和类型的身份：prelude / stdlib 的内建类型，或用户的 `type` 声明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypeOwner {
     Option,
     Result,
     IntErr,
+    FsErr,
     User(DefId),
 }
 
@@ -90,6 +101,7 @@ pub enum MethodOwner {
     Bool,
     String,
     Char,
+    Capability(CapabilityKind),
     Type(TypeOwner),
 }
 
@@ -139,6 +151,14 @@ pub struct Resolution {
     pub decl_modules: Vec<ModuleId>,
     pub root: ModuleId,
     pub diagnostics: Vec<Diagnostic>,
+    /// 当前嵌套 lambda 深度；普通函数体为 0，lambda 自己的 var 与更内层 lambda 由此区分。
+    lambda_depth: usize,
+    /// 每个局部名字的声明 lambda 深度（与 `locals` 平行）。
+    var_depths: Vec<usize>,
+    /// lambda 的 Span → 它直接读 / 写外层 var cell 的效应来源。
+    pub lambda_var_captures: HashMap<Span, VarCapture>,
+    /// 正在解析的 lambda 捕获栈；嵌套 lambda 只写自己的记录，不污染外层。
+    var_capture_stack: Vec<VarCapture>,
 }
 
 type Scopes = Vec<HashMap<String, LocalId>>;
@@ -149,6 +169,25 @@ struct Ctx<'a> {
 }
 
 fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
+    let field = |name: &str, ty: &str| TypeRecordField {
+        name: Ident {
+            name: name.to_string(),
+            span: Span::default(),
+        },
+        ty: Type {
+            kind: TypeKind::Name(Ident {
+                name: ty.to_string(),
+                span: Span::default(),
+            }),
+            span: Span::default(),
+        },
+    };
+    let fields = match name {
+        "NotFound" | "Permission" => Some(vec![field("path", "String")]),
+        "Io" => Some(vec![field("path", "String"), field("msg", "String")]),
+        "BadUtf8" => Some(vec![field("path", "String"), field("at", "Int")]),
+        _ => None,
+    };
     CtorDecl {
         name: name.to_string(),
         span: Span::default(),
@@ -156,7 +195,7 @@ fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
         index,
         transparent: false,
         payload: None,
-        fields: None,
+        fields,
     }
 }
 
@@ -182,6 +221,13 @@ pub(crate) fn builtin_fn(name: &str) -> Option<Builtin> {
         "map_err" => Builtin::ResultMapErr,
         "abort" => Builtin::Abort,
         "assert" => Builtin::Assert,
+        "println" => Builtin::OutPrintln,
+        "readline" => Builtin::InReadline,
+        "open" => Builtin::FsOpen,
+        "with_open" => Builtin::FsWithOpen,
+        "read" => Builtin::FileRead,
+        "write" => Builtin::FileWrite,
+        "with" => Builtin::FileWith,
         _ => return None,
     })
 }
@@ -350,6 +396,9 @@ impl Resolution {
             "Bool" => NameLookup::Found(MethodOwner::Bool),
             "String" => NameLookup::Found(MethodOwner::String),
             "Char" => NameLookup::Found(MethodOwner::Char),
+            _ if CapabilityKind::from_name(name).is_some() => NameLookup::Found(
+                MethodOwner::Capability(CapabilityKind::from_name(name).unwrap()),
+            ),
             _ => match self.type_for(current, name) {
                 NameLookup::Missing => NameLookup::Missing,
                 NameLookup::Found(owner) => NameLookup::Found(MethodOwner::Type(owner)),
@@ -411,6 +460,7 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
     res.types.insert("Option".into(), TypeOwner::Option);
     res.types.insert("Result".into(), TypeOwner::Result);
     res.types.insert("IntErr".into(), TypeOwner::IntErr);
+    res.types.insert("FsErr".into(), TypeOwner::FsErr);
     for (name, owner, index) in [
         ("None", TypeOwner::Option, 0),
         ("Some", TypeOwner::Option, 1),
@@ -419,6 +469,10 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
         ("DivByZero", TypeOwner::IntErr, 0),
         ("RemByZero", TypeOwner::IntErr, 1),
         ("NotInt", TypeOwner::IntErr, 2),
+        ("NotFound", TypeOwner::FsErr, 0),
+        ("Permission", TypeOwner::FsErr, 1),
+        ("Io", TypeOwner::FsErr, 2),
+        ("BadUtf8", TypeOwner::FsErr, 3),
     ] {
         let id = CtorId(res.ctors.len() as u32);
         res.ctors.push(builtin_ctor_decl(name, owner, index));
@@ -499,7 +553,18 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
         }
         let builtin = matches!(
             decl.name.name.as_str(),
-            "Int" | "Bool" | "String" | "Char" | "Option" | "Result" | "IntErr"
+            "Int"
+                | "Bool"
+                | "String"
+                | "Char"
+                | "Option"
+                | "Result"
+                | "IntErr"
+                | "FsErr"
+                | "Out"
+                | "In"
+                | "Fs"
+                | "File"
         );
         let def = DefId(i);
         let module = res.decl_module(def);
@@ -517,8 +582,8 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
                     decl.name.name
                 ),
             );
-            if decl.name.name == "IntErr" {
-                diag = diag.with_help("IntErr 是 prelude 的 stdlib 类型（errors.eko 替它声明一遍只是文档），直接用 `DivByZero` / `RemByZero` / `NotInt`");
+            if matches!(decl.name.name.as_str(), "IntErr" | "FsErr") {
+                diag = diag.with_help("stdlib 错误类型是 prelude（errors.eko 替它声明一遍只是文档），直接使用它的构造器");
             }
             res.diagnostics.push(diag);
             continue;
@@ -750,7 +815,17 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
 fn builtin_ctor_name(name: &str) -> bool {
     matches!(
         name,
-        "None" | "Some" | "Ok" | "Err" | "DivByZero" | "RemByZero" | "NotInt"
+        "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "DivByZero"
+            | "RemByZero"
+            | "NotInt"
+            | "NotFound"
+            | "Permission"
+            | "Io"
+            | "BadUtf8"
     )
 }
 
@@ -766,6 +841,7 @@ fn block_top_refs(block: &Block, out: &mut Vec<DefId>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => expr_top_refs(&l.init, out),
+            BlockItem::Assign(a) => expr_top_refs(&a.value, out),
             BlockItem::EarlyReturn(e) => expr_top_refs(&e.init, out),
             BlockItem::Expr(e) => expr_top_refs(e, out),
         }
@@ -934,6 +1010,7 @@ impl Resolution {
 
     fn declare_local(&mut self, name: &Ident, kind: LocalKind) -> LocalId {
         let id = LocalId(self.locals.len());
+        self.var_depths.push(self.lambda_depth);
         self.locals.push(LocalDecl {
             name: name.name.clone(),
             span: name.span,
@@ -976,9 +1053,47 @@ impl Resolution {
             match item {
                 BlockItem::Let(l) => {
                     self.resolve_expr(&mut l.init, scopes, ctx);
-                    let local = self.declare_local(&l.name, LocalKind::Let);
+                    if l.mutable && !ctx.is_func[ctx.current.0] && self.lambda_depth == 0 {
+                        self.diagnostics.push(Diagnostic::error(
+                            codes::UNSUPPORTED,
+                            l.span,
+                            "顶层值块里的 `var`：可变状态只能活在函数或 lambda 里",
+                        ));
+                    }
+                    let kind = if l.mutable {
+                        LocalKind::Var
+                    } else {
+                        LocalKind::Let
+                    };
+                    let local = self.declare_local(&l.name, kind);
                     l.local = Some(local);
                     self.bind(scopes, &l.name, local);
+                }
+                BlockItem::Assign(a) => {
+                    self.resolve_expr(&mut a.value, scopes, ctx);
+                    match lookup_local(scopes, &a.name.name) {
+                        Some(local) => {
+                            if matches!(&self.locals[local.0].kind, LocalKind::Var)
+                                && self.var_depths[local.0] < self.lambda_depth
+                            {
+                                if let Some(capture) = self.var_capture_stack.last_mut() {
+                                    capture.write = true;
+                                    capture.read |= a.op == AssignOp::Add;
+                                }
+                            }
+                            a.local = Some(local);
+                        }
+                        None => {
+                            self.diagnostics.push(Diagnostic::error(
+                                codes::UNDEFINED_NAME,
+                                a.name.span,
+                                format!(
+                                    "赋值目标 `{}` 不是已声明的局部绑定；顶层值不能重新赋值",
+                                    a.name.name
+                                ),
+                            ));
+                        }
+                    }
                 }
                 BlockItem::EarlyReturn(e) => {
                     self.resolve_expr(&mut e.init, scopes, ctx);
@@ -994,9 +1109,17 @@ impl Resolution {
     }
 
     fn resolve_expr(&mut self, expr: &mut Expr, scopes: &mut Scopes, ctx: &Ctx) {
+        let expr_span = expr.span;
         match &mut expr.kind {
             ExprKind::Name(ident) => {
                 if let Some(local) = lookup_local(scopes, &ident.name) {
+                    if matches!(&self.locals[local.0].kind, LocalKind::Var)
+                        && self.var_depths[local.0] < self.lambda_depth
+                    {
+                        if let Some(capture) = self.var_capture_stack.last_mut() {
+                            capture.read = true;
+                        }
+                    }
                     expr.kind = ExprKind::Var(Var::Local(local));
                     return;
                 }
@@ -1088,6 +1211,8 @@ impl Resolution {
                 // lambda 有自己的作用域；与函数内其他绑定一样，不允许遮蔽任何可见名字
                 // （MVP 编译器限制，见 spec/mvp.md）。外层不可变绑定对它可见，成为捕获。
                 // `_` 参数有槽位但不绑定名字。
+                self.lambda_depth += 1;
+                self.var_capture_stack.push(VarCapture::default());
                 scopes.push(HashMap::new());
                 for p in params.iter_mut() {
                     let local = self.declare_local(&p.name, LocalKind::LambdaParam);
@@ -1098,6 +1223,11 @@ impl Resolution {
                 }
                 self.resolve_block(body, scopes, ctx);
                 scopes.pop();
+                self.lambda_depth -= 1;
+                let capture = self.var_capture_stack.pop().unwrap_or_default();
+                if capture.read || capture.write {
+                    self.lambda_var_captures.insert(expr_span, capture);
+                }
             }
             ExprKind::If { cond, then, else_ } => {
                 self.resolve_expr(cond, scopes, ctx);
@@ -1187,6 +1317,13 @@ impl Resolution {
                         ("Result", "or") => Some(Builtin::ResultOr),
                         ("Option", "ok_or") => Some(Builtin::OptionOkOr),
                         ("Result", "map_err") => Some(Builtin::ResultMapErr),
+                        ("Out", "println") => Some(Builtin::OutPrintln),
+                        ("In", "readline") => Some(Builtin::InReadline),
+                        ("Fs", "open") => Some(Builtin::FsOpen),
+                        ("Fs", "with_open") => Some(Builtin::FsWithOpen),
+                        ("File", "read") => Some(Builtin::FileRead),
+                        ("File", "write") => Some(Builtin::FileWrite),
+                        ("File", "with") => Some(Builtin::FileWith),
                         _ => None,
                     };
                     if let Some(builtin) = builtin {
@@ -1354,6 +1491,7 @@ mod tests {
             match self {
                 BlockItem::Expr(e) => e,
                 BlockItem::Let(l) => &l.init,
+                BlockItem::Assign(a) => &a.value,
                 BlockItem::EarlyReturn(e) => &e.init,
             }
         }
@@ -1414,6 +1552,7 @@ mod tests {
         for item in &b.items {
             match item {
                 BlockItem::Let(l) => vars(&l.init, out),
+                BlockItem::Assign(a) => vars(&a.value, out),
                 BlockItem::EarlyReturn(e) => vars(&e.init, out),
                 BlockItem::Expr(e) => vars(e, out),
             }

@@ -17,7 +17,7 @@ use crate::ast::*;
 use crate::bytecode::{BytecodeProgram, Chunk, Instr};
 use crate::check::{CallHints, CallTarget};
 use crate::diagnostic::{codes, Diagnostic};
-use crate::resolve::{Resolution, TypeOwner};
+use crate::resolve::{LocalKind, Resolution, TypeOwner};
 use crate::span::Span;
 use crate::value::Value;
 
@@ -213,6 +213,16 @@ impl<'a> FuncBuilder<'a> {
         }
     }
 
+    /// 读取普通局部值；`var` 槽保存共享 cell，源码读取得到 cell 当前的值。
+    fn load_local(&mut self, local: LocalId, span: Span) {
+        let slot = self.existing_slot(local, span);
+        if matches!(self.resolution.locals[local.0].kind, LocalKind::Var) {
+            self.emit(Instr::LoadCell(slot), span);
+        } else {
+            self.emit(Instr::LoadLocal(slot), span);
+        }
+    }
+
     /// 编译一个块。`tail` 表示块的值同时是整个函数的返回值：最后一个表达式在尾位置，
     /// 其中的调用可以复用当前帧。
     fn block(&mut self, block: &Block, tail: bool) {
@@ -221,6 +231,9 @@ impl<'a> FuncBuilder<'a> {
             match item {
                 BlockItem::Let(l) => {
                     self.expr(&l.init);
+                    if l.mutable {
+                        self.emit(Instr::MakeCell, l.span);
+                    }
                     match l.local {
                         Some(local) => {
                             let slot = self.slot(local);
@@ -229,6 +242,20 @@ impl<'a> FuncBuilder<'a> {
                         None => self.internal(l.span, "绑定没有经过名称解析"),
                     }
                 }
+                BlockItem::Assign(a) => match a.local {
+                    Some(local) => {
+                        let slot = self.existing_slot(local, a.name.span);
+                        if a.op == AssignOp::Add {
+                            self.emit(Instr::LoadCell(slot), a.name.span);
+                        }
+                        self.expr(&a.value);
+                        if a.op == AssignOp::Add {
+                            self.emit(Instr::Add, a.span);
+                        }
+                        self.emit(Instr::StoreCell(slot), a.span);
+                    }
+                    None => self.internal(a.span, "赋值没有经过名称解析"),
+                },
                 BlockItem::EarlyReturn(e) => {
                     // `x <- 右边`：右边是 `Option` / `Result` 值；`None` / `Err` 时指令把它
                     // 当作当前帧的返回值，否则压入载荷：绑定到 x，或（`_ <-`）弹掉。
@@ -336,8 +363,7 @@ impl<'a> FuncBuilder<'a> {
         if let ExprKind::Member { obj, .. } = &callee.kind {
             if let Some(target) = self.hints.targets.get(&callee.span).copied() {
                 if let CallTarget::Local(local) = target {
-                    let slot = self.existing_slot(local, callee.span);
-                    self.emit(Instr::LoadLocal(slot), callee.span);
+                    self.load_local(local, callee.span);
                     self.expr(obj);
                     for arg in args {
                         self.expr(arg);
@@ -553,10 +579,7 @@ impl<'a> FuncBuilder<'a> {
             }
             ExprKind::Lit(Lit::Char(c)) => self.const_(Value::Char(*c), e.span),
             ExprKind::Name(_) => self.internal(e.span, "名字没有经过名称解析"),
-            ExprKind::Var(Var::Local(local)) => {
-                let slot = self.existing_slot(*local, e.span);
-                self.emit(Instr::LoadLocal(slot), e.span);
-            }
+            ExprKind::Var(Var::Local(local)) => self.load_local(*local, e.span),
             ExprKind::Var(Var::Top(def)) => {
                 if matches!(self.decls[def.0].kind, DeclKind::Binding(_)) {
                     self.emit(
@@ -890,6 +913,13 @@ fn collect_used_block(block: &Block, out: &mut Vec<LocalId>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => collect_used_expr(&l.init, out),
+            BlockItem::Assign(a) => {
+                // 只写不读的闭包也必须捕获 cell；否则 `(): x = 1; ()` 会缺槽。
+                if let Some(local) = a.local {
+                    out.push(local);
+                }
+                collect_used_expr(&a.value, out);
+            }
             BlockItem::EarlyReturn(e) => collect_used_expr(&e.init, out),
             BlockItem::Expr(e) => collect_used_expr(e, out),
         }
@@ -985,6 +1015,7 @@ fn collect_declared_block(block: &Block, out: &mut HashSet<LocalId>) {
                 }
                 collect_declared_expr(&l.init, out);
             }
+            BlockItem::Assign(a) => collect_declared_expr(&a.value, out),
             BlockItem::EarlyReturn(e) => {
                 if let Some(local) = e.local {
                     out.insert(local);
@@ -1018,6 +1049,12 @@ fn type_pattern_ctors(
                 builtin_ctor::DIV_BY_ZERO,
                 builtin_ctor::REM_BY_ZERO,
                 builtin_ctor::NOT_INT,
+            ]),
+            TypeOwner::FsErr => out.extend([
+                builtin_ctor::NOT_FOUND,
+                builtin_ctor::PERMISSION,
+                builtin_ctor::IO,
+                builtin_ctor::BAD_UTF8,
             ]),
             TypeOwner::User(def) => {
                 if visiting.contains(&def) {

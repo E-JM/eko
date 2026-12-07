@@ -165,7 +165,7 @@ fn user_errors_have_spans_and_no_backtrace() {
 }
 
 #[test]
-fn run_without_main_or_with_params_is_an_error() {
+fn run_without_main_or_with_non_capability_params_is_an_error() {
     let path = write_temp("nomain", b"f: () -> Int = 1\n");
     let out = eko(&["run", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
@@ -174,7 +174,11 @@ fn run_without_main_or_with_params_is_an_error() {
     let path = write_temp("params", b"main: (x: Int) -> Int = x\n");
     let out = eko(&["run", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("不能有参数"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("入口参数必须是运行时根能力"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

@@ -37,7 +37,11 @@ use value::Value;
 use vm::RunError;
 
 #[derive(Parser)]
-#[command(name = "eko", version, about = "eko 编译器：PLAN.md M0–M7a 子集")]
+#[command(
+    name = "eko",
+    version,
+    about = "eko 编译器：PLAN.md M0–M7 子集（模块、能力、共享 var 与效应多态）"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -153,7 +157,11 @@ fn run(fe: ModuleFrontEnd) -> ExitCode {
         Ok(it) => it,
         Err(d) => return report_module(d, &fe.graph),
     };
-    match vm::run(&program, entry) {
+    let args = match fe.entry_args() {
+        Ok(args) => args,
+        Err(d) => return report_module(d, &fe.graph),
+    };
+    match vm::run_with_args(&program, entry, args) {
         Ok(value) => {
             if value != Value::Unit {
                 print_stdout(&format!("{value}\n"));

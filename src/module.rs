@@ -580,6 +580,11 @@ fn rebase_block(block: &mut Block, base: usize) {
                 rebase_expr(&mut let_.init, base);
                 rebase_span(&mut let_.span, base);
             }
+            BlockItem::Assign(assign) => {
+                rebase_ident(&mut assign.name, base);
+                rebase_expr(&mut assign.value, base);
+                rebase_span(&mut assign.span, base);
+            }
             BlockItem::EarlyReturn(early) => {
                 if let Some(name) = &mut early.name {
                     rebase_ident(name, base);

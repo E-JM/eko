@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::ast::{DeclKind, Program};
+use crate::ast::{CapabilityKind, Decl, DeclKind, Program, TypeKind};
 use crate::bytecode::BytecodeProgram;
 use crate::check::{self, CallHints};
 use crate::diagnostic::{self, codes, Diagnostic};
@@ -22,6 +22,7 @@ use crate::parser;
 use crate::resolve::{self, Resolution};
 use crate::source::{LoadError, SourceFile};
 use crate::span::Span;
+use crate::value::Value;
 
 #[derive(Debug)]
 pub struct LoadDiagnostic {
@@ -94,29 +95,70 @@ pub fn front_end_modules(mut graph: ModuleGraph) -> ModuleFrontEnd {
     }
 }
 
+fn entry_capabilities(decl: &Decl) -> Result<Vec<CapabilityKind>, Diagnostic> {
+    let DeclKind::Func(func) = &decl.kind else {
+        return Err(Diagnostic::error(
+            codes::NO_ENTRY,
+            decl.span,
+            "入口 `main` 必须是函数：`main: () -> T = ...`",
+        ));
+    };
+    let mut capabilities = Vec::new();
+    for param in &func.params {
+        let capability = match &param.ty.kind {
+            TypeKind::Name(name) => match CapabilityKind::from_root_name(&name.name) {
+                Some(capability) => capability,
+                None => {
+                    return Err(Diagnostic::error(
+                        codes::NO_ENTRY,
+                        param.ty.span,
+                        "入口参数必须是运行时根能力（`Out` / `In` / `Fs`）；`File` 只能由 `Fs.open` 创建",
+                    ))
+                }
+            },
+            _ => {
+                return Err(Diagnostic::error(
+                    codes::NO_ENTRY,
+                    param.ty.span,
+                    "入口参数必须是运行时根能力（`Out` / `In` / `Fs`）；按类型匹配，参数名任意",
+                ))
+            }
+        };
+        if capabilities.contains(&capability) {
+            return Err(Diagnostic::error(
+                codes::NO_ENTRY,
+                param.ty.span,
+                format!(
+                    "根能力 `{}` 重复声明；每种能力最多一个入口参数",
+                    capability.name()
+                ),
+            ));
+        }
+        capabilities.push(capability);
+    }
+    Ok(capabilities)
+}
+
 impl ModuleFrontEnd {
     pub fn entry(&self) -> Result<u32, Diagnostic> {
         let Some(def) = self.resolution.own_top(self.graph.root, "main") else {
             return Err(Diagnostic::error(
                 codes::NO_ENTRY,
                 Span::at(self.graph.module(self.graph.root).span_base),
-                "`eko run` 需要入口模块的 `main: () -> T = ...`",
+                "`eko run` 需要入口模块的 `main`，参数只能是运行时根能力",
             ));
         };
         let decl = &self.program.decls[def.0];
-        match &decl.kind {
-            DeclKind::Func(f) if f.params.is_empty() => Ok(def.0 as u32),
-            DeclKind::Func(_) => Err(Diagnostic::error(
-                codes::NO_ENTRY,
-                decl.span,
-                "入口 `main` 不能有参数（能力参数将在 M7b 接入）",
-            )),
-            _ => Err(Diagnostic::error(
-                codes::NO_ENTRY,
-                decl.span,
-                "入口 `main` 必须是函数：`main: () -> T = ...`",
-            )),
-        }
+        entry_capabilities(decl)?;
+        Ok(def.0 as u32)
+    }
+
+    pub fn entry_args(&self) -> Result<Vec<Value>, Diagnostic> {
+        let def = self.entry()?;
+        Ok(entry_capabilities(&self.program.decls[def as usize])?
+            .into_iter()
+            .map(Value::Capability)
+            .collect())
     }
 
     pub fn bytecode(&self) -> Result<(BytecodeProgram, u32), Diagnostic> {
@@ -181,19 +223,17 @@ impl FrontEnd {
             ));
         };
         let decl = &self.program.decls[def.0];
-        match &decl.kind {
-            DeclKind::Func(f) if f.params.is_empty() => Ok(def.0 as u32),
-            DeclKind::Func(_) => Err(Diagnostic::error(
-                codes::NO_ENTRY,
-                decl.span,
-                "入口 `main` 不能有参数",
-            )),
-            _ => Err(Diagnostic::error(
-                codes::NO_ENTRY,
-                decl.span,
-                "入口 `main` 必须是函数：`main: () -> T = ...`",
-            )),
-        }
+        entry_capabilities(decl)?;
+        Ok(def.0 as u32)
+    }
+
+    #[cfg(test)]
+    fn entry_args(&self) -> Result<Vec<Value>, Diagnostic> {
+        let def = self.entry()?;
+        Ok(entry_capabilities(&self.program.decls[def as usize])?
+            .into_iter()
+            .map(Value::Capability)
+            .collect())
     }
 
     /// 字节码 + 入口下标。调用前应确认 `diagnostics` 没有错误。
@@ -234,29 +274,35 @@ pub fn run_source(src: &str) -> Result<crate::value::Value, String> {
     }
     match fe.bytecode() {
         Err(d) => Err(render_all(&[d], &fe.source)),
-        Ok((program, entry)) => match vm::run(&program, entry) {
-            Ok(value) => Ok(value),
-            Err(RunError::Runtime { message, span }) => Err(render_all(
-                &[Diagnostic::error(
-                    codes::RUNTIME,
-                    span.unwrap_or_default(),
-                    message,
-                )],
-                &fe.source,
-            )),
-            Err(RunError::Panic { message, span }) => Err(render_all(
-                &[Diagnostic::panic(
-                    codes::PANIC,
-                    span.unwrap_or_default(),
-                    message,
-                )],
-                &fe.source,
-            )),
-            Err(RunError::Internal { message, span }) => Err(render_all(
-                &[Diagnostic::internal(codes::INTERNAL, span, message)],
-                &fe.source,
-            )),
-        },
+        Ok((program, entry)) => {
+            let args = match fe.entry_args() {
+                Ok(args) => args,
+                Err(d) => return Err(render_all(&[d], &fe.source)),
+            };
+            match vm::run_with_args(&program, entry, args) {
+                Ok(value) => Ok(value),
+                Err(RunError::Runtime { message, span }) => Err(render_all(
+                    &[Diagnostic::error(
+                        codes::RUNTIME,
+                        span.unwrap_or_default(),
+                        message,
+                    )],
+                    &fe.source,
+                )),
+                Err(RunError::Panic { message, span }) => Err(render_all(
+                    &[Diagnostic::panic(
+                        codes::PANIC,
+                        span.unwrap_or_default(),
+                        message,
+                    )],
+                    &fe.source,
+                )),
+                Err(RunError::Internal { message, span }) => Err(render_all(
+                    &[Diagnostic::internal(codes::INTERNAL, span, message)],
+                    &fe.source,
+                )),
+            }
+        }
     }
 }
 
@@ -340,7 +386,7 @@ mod tests {
             "{err}"
         );
         let err = run_source("main: (x: Int) -> Int = x\n").unwrap_err();
-        assert!(err.contains("入口 `main` 不能有参数"), "{err}");
+        assert!(err.contains("入口参数必须是运行时根能力"), "{err}");
         let err = run_source("main: Int = 1\n").unwrap_err();
         assert!(err.contains("入口 `main` 必须是函数"), "{err}");
     }

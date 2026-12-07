@@ -10,8 +10,8 @@ MVP 子集还跑不了这些文件（见 `spec/support.md`），先把来源登�
 | `design/core.eko` `test_tco` `test_bignum` | 尾递归保证、任意精度 | M2：`ints_are_arbitrary_precision`；M3a：`tail_calls_reuse_the_frame` |
 | `design/core.eko` `test_build`、持久化 list 节 | `++` 不修改原 list、数据值跨尾调用传递 | M3b：`list_concat_is_persistent`、`data_flows_through_closures_and_tail_calls`、`tco_with_data_beyond_depth_limit_and_data_thunk_caches_once` |
 | `design/core.eko` 孪生节 | `/` `%` `[]` 的 total 孪生 | M4 |
-| `design/types.eko` “检查器会说”与声明顺序节 | `==` 两边互不上行、参数类型不符、裸 lambda 不是 newtype、`var` 装不回、混合字面量、后声明类型 / 值的不同规则 | M6：`tests/m6.rs`（`var` 负例仍归 M7c）；另覆盖 `test_newtype` / `test_upcast` / `test_ufcs` 的可运行核心 |
-| `design/effects.eko` “检查器会说” | 13 条效应 / `?` / `var` / 资源诊断，6 条警告 | M4、M7 |
+| `design/types.eko` “检查器会说”与声明顺序节 | `==` 两边互不上行、参数类型不符、裸 lambda 不是 newtype、`var` 装不回、混合字面量、后声明类型 / 值的不同规则 | M6：`tests/m6.rs`；M7c：`assignment_is_invariant_but_initializer_can_upcast`；另覆盖 `test_newtype` / `test_upcast` / `test_ufcs` 的可运行核心 |
+| `design/effects.eko` “检查器会说” | 固定效应 / `?` / `var` / 资源诊断与警告 | M4；M7b：`tests/m7b.rs` 覆盖固定箭头、过宽警告、Out / In / Fs、FsErr 平铺、Result 丢弃与资源关闭；M7c / M7d 覆盖 cell 捕获与全部规范 `?` 用例 |
 | `design/errors.eko` | 和类型、只平铺、按组匹配 | M4；M6：`flattened_errors_*`、`typed_group_patterns_*`、`ordinary_constructors_*` 与 UFCS 组合子测试 |
 | `design/extern.eko` | 三条信任边界 | M9 |
 | `design/thread.eko` | 结构化并发、测试能力 | M9 |
@@ -39,3 +39,19 @@ MVP 子集还跑不了这些文件（见 `spec/support.md`），先把来源登�
 `examples/m7a/` 与 `tests/m7a.rs` 覆盖 M7a：直接 import、裸名和限定名、使用点歧义、不再导出、
 导入环与钻石依赖、跨模块泛型 / newtype / 错误平铺 / UFCS、同名类型身份、方法归属、根模块入口、
 可达 `test_*` 收集，以及静态诊断和运行时 panic 的跨文件定位。`test` 糖与 `eko test` 仍待后续能力。
+
+`examples/m7b/` 与 `tests/m7b.rs` 覆盖 M7b：四种固定箭头、过宽声明警告、入口根能力按类型注入、
+`Out.println`、`In.readline` 的 EOF / 空行 / 坏 UTF-8 行为、`Fs.open`、`File.read` / `write`、
+`FsErr` 构造器与平铺、`File.with` / `Fs.with_open` 的 Ok / Err 关闭语义，以及不透明能力的负例。
+另回归 `<-` 的成功类型独立规则（`design/effects.eko` 资源包装依赖它）。`?` 效应多态与局部 `var` 见下两节。
+
+`examples/m7c.eko` 与 `tests/m7c.rs` 覆盖 M7c：`local_state`、局部读写保持纯、持久化快照、
+`=` / `+=`、var 不泛化与赋值不变性、尾调用、不可变 / 未定义目标、顶层 var 拒绝，以及 NOTES 的
+`demo`、reader / writer 纯性反例、嵌套 writer、HOF 写回调、不可变快照和 RC 自环正例。捕获外层 var
+已开放：reader 创建纯、调用为 `!->`，writer 创建与调用都为 `!->`。spawn 的 `race` 专项仍归 M9，
+resolver 已保留直接 cell 捕获来源；初版 RC 按设计容忍环泄漏。
+
+`examples/m7d.eko` 与 `tests/m7d.rs` 覆盖 M7d：签名内 `?` 绑定、scheme 新鲜实例化、SCC 递归 `each`、
+`pass` / `compose` / `twice` / `both` / `apply`、多个回调效应并集（含 pure 在前）、局部别名独立实例化、
+`each_then_print` / `print_table` 的嵌套效应表达式、`map_div` 的中止并集，以及未绑定 `?`、type 声明
+禁用 `?`、非规范 `!?~>` 和过宽箭头警告。效应在 codegen 前擦除，运行时结果与固定箭头参考一致。
