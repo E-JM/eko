@@ -1,72 +1,77 @@
 // tour.eko — 语言特性巡览
-// 结构：模块 -> 绑定 -> 类型（结构体 / 和类型 / 泛型）-> 函数 -> 样本数据 -> 容器函数 -> 运算与索引 -> Char 与 String -> 控制流与解构 -> 可变绑定与闭包 -> 入口 -> 测试
-// 效应符号与 <- 见 effects.eko；错误 ADT 见 errors.eko；类型细则见 types.eko
+// 本文件是新设计文档：语法按 design/README.md 总纲书写，不要求被当前编译器接受；真实支持状态以 spec/support.md 为准
+// 结构：模块 -> 绑定 -> 结构体 -> 和类型 -> 泛型 -> 函数 -> 样本数据 -> 容器函数 -> 运算与索引 -> Char 与 Str -> 控制流与解构 -> 可变绑定与闭包 -> 检查器会说 -> 入口 -> 测试
+// 效应符号与 <- 见 effects.eko；错误 ADT 见 errors.eko；类型细则（静态参数、约束、UFCS）见 types.eko
 
 // ---- 模块
-// 文件 = 模块，模块名 = 文件名，没有 module 关键字。模块只做三件事：命名空间、显式依赖、入口与测试的归属
-//   import core, effects     被导入模块的顶层名进作用域（裸名，供调用和 UFCS 第 3 级），core.Name 限定名同时可用
-//   两个导入带进同名裸名 → 用到时才报错："Name 来自 tour 与 core，写 tour.Name"
-//   顶层全部导出；main 与 test_* 不是导出。类型和方法必须同模块，跨模块扩展走 UFCS 第 3 级
-//   构造器随类型所在模块走；撞名写 core.NotInt，模式匹配里同样。stdlib 是 prelude，不用 import
-//   导入无环；编译入口文件的 main；test_* 从入口可达的所有模块收集；模块可带 main，不作入口时忽略
-//   同一链接名在所有模块签名必须一致（链接期检查）
-//   不做：重命名导入、选择性导入、嵌套模块、再导出
+// 文件 = 模块，模块名 = 文件名，目录参与模块路径：geometry/vector.eko 对应 geometry.vector；没有 module 关键字
+//   顶层声明默认私有，pub 才导出；main 与 test_* 不是导出
+//   import geometry.vector as vec            导入模块，vec.Vec2 限定调用
+//   import geometry.vector {Vec2, norm}      选择性导入裸名
+//   两个导入带进同名裸名 → 用到时才报错："Vec2 来自 a 与 b，写 a.Vec2"
+//   类型与方法必须同模块；跨模块扩展走自由函数（UFCS 第 3 级，types.eko）
+//   构造器随类型所在模块；撞名写限定名，模式匹配里同样。stdlib 是 prelude，不用 import
+//   import 环拒绝；opaque type 的表示边界由模块可见性保证（types.eko）
+//   main 只在作为入口模块时执行；test_* 从入口可达的所有模块收集
+//   不做：再导出
+// 本章除标注 pub 的演示项外，顶层名默认私有，只服务本模块与测试
 
 // ---- 绑定
-name: String = "Alice"
+name: Str = "Alice"
 age: Int = 20
 height: Float = 1.68
 is_student: Bool = True
-nothing: Option Int = None
+nothing: Option<Int> = None
 // := 免注解，类型由右边自明：xs := [1, 2, 3]、n := 0；可变同形，var nums := [1, 2, 3]；顶层同样可用。None、#{} 给不全的仍要注解，var 只能活在函数里（effects.eko）
 
 // ---- 结构体
-// type = T 无 |：newtype + 隐式上行（Point <: {x: Float, y: Float}）
-Point: type = {x: Float, y: Float}
+// type = T 无 |：newtype + 隐式上行（Point <: {x: Float, y: Float}；细则与 opaque / alias 见 types.eko）
+pub Point: type = {x: Float, y: Float}
 
 // 结构位接受 Point 或裸记录；反向要写 Point {...}
-norm: (v: {x: Float, y: Float}) -> Float =
+pub norm: (v: {x: Float, y: Float}) -> Float =
     (v.x * v.x + v.y * v.y).sqrt()
 
 // ---- 和类型
 // 方法 = 带点的函数，s.area() ≡ Shape.area(s)（UFCS 见 types.eko）
 // 构造器应用吃一个原子：单个字面量或名字免括号（Some 5、Dog "rex"、Err e），含后缀链（Ok s.strip()）；实参带中缀运算或本身是应用才括起来（Some (n - 1)、Err (Negative n)），运算归外层
-Shape: type =
+pub Shape: type =
     | Circle Float
     | Rect {w: Float, h: Float}
 
-Shape.area: (s: Shape) -> Float =
+pub Shape.area: (s: Shape) -> Float =
     case s:
         Circle r    -> 3.14159 * r * r
         Rect {w, h} -> w * h
 
-Animal: type =
-    | Dog String
-    | Cat String
+pub Animal: type =
+    | Dog Str
+    | Cat Str
     | Horse
 
-Animal.speak: (a: Animal) -> String =
+pub Animal.speak: (a: Animal) -> Str =
     case a:
         Dog _ -> "Woof"
         Cat _ -> "Meow"
         Horse -> "Neigh"
 
 // ---- 泛型
-Tree: type a =
+// 静态参数统一写 <>；当前全部是普通类型参数。方法的静态参数由 owner 类型头绑定，不重复列
+pub Tree<a>: type =
     | Leaf
-    | Node {left: Tree a, value: a, right: Tree a}
+    | Node {left: Tree<a>, value: a, right: Tree<a>}
 
-Tree.size: (t: Tree a) -> Int =
+pub Tree.size: (t: Tree<a>) -> Int =
     // 记录模式字段要列全；_ 丢弃单个字段（.. 收尾见 effects.eko）
     case t:
         Leaf                  -> 0
         Node {left, _, right} -> 1 + left.size() + right.size()
 
 // ---- 函数
-// 定义形式见 types.eko；lambda：(x): body
+// 定义形式见 types.eko；lambda：(x): body。自由泛型函数在名字后显式列出静态参数（types.eko 的 id<a>）
 
 // 可变参数：...args
-add: (x: Int, y: Int, ...args: [Int]) -> Int =
+pub add: (x: Int, y: Int, ...args: [Int]) -> Int =
     x + y + args.sum()
 
 // 参数表含 : 且是 -> 才可省箭头和返回类型；效应符号不能单独出现
@@ -77,38 +82,40 @@ repeat: (n: Int, f: (i: Int) ?-> ()) ?-> () =
 lst: [Int] = [1, 2, 3]
 tup: (Int, Int, Int) = (1, 2, 3)
 // #{K: V} 是 dict，#{T} 是 set；空 #{} 两可，必须注解（e: #{Int} = #{}），裸写报“空 #{} 需要注解”
-dct: #{String: String} = #{"name": "bob", "age": "18"}
+dct: #{Str: Str} = #{"name": "bob", "age": "18"}
 st: #{Int} = #{3, 1, 2, 1}
 p: Point = Point {x: 3.0, y: 4.0}
 sh: Shape = Rect {w: 3.0, h: 4.0}
 dog: Animal = Dog "Tom"
-t: Tree Int = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
-intro: String = "{name} is {age} years old"
+t: Tree<Int> = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
+// 字符串插值：未转义 { 一律开始插值，允许空格 "{ name }"；字面 { 写 \{
+intro: Str = "{name} is {age} years old"
 
 // ---- 容器函数
 // 名单（以本节用法为准）：
 //   [a]:      map / filter / fold / reverse / sum / max / min / contains / length / get / first / find / each；切片 xs[a:b]
-// sum / max / min 是 Int 族：sum: ([Int]) -> Int，max / min: ([Int]) -> Option Int（空表 None）；[Meters] [Id] 靠协变进，牌子掉了回打
+// sum / max / min 是 Int 族：sum: ([Int]) -> Int，max / min: ([Int]) -> Option<Int>（空表 None）；[Meters] [Id] 靠协变进，牌子掉了回打
 // Float 是另一个族：[Float] 用 fold(0.0, …) / max_by((a, b): a > b)；跨族比大小、排序，运算当参数（sort_by / max_by）
-//   String:   length / get / upper / lower / strip / split / has / chars    // 内建不是 [a]：map / filter / ++ [c] 都不接，见 Char 与 String 节
+//   Str:   length / get / upper / lower / strip / split / has / chars    // 内建不是 [a]：map / filter / ++ [c] 都不接，见 Char 与 Str 节
 //   #{K: V}:  get / with / remove / keys / values / contains / each    // 合并走 with，不走 ++
 //   #{T}:     contains / add / remove / ++（并集）/ length / each       // 字面量去重
 // 纯组合子返回新容器，原值不动（持久化见 core.eko）；each 是终结符，效应跟随回调（见 effects.eko）
-// keys / values 和 each 迭代都保插入序（见 core.eko）；remove 遇不存在的键 / 元素原样返回
+// keys / values 和 each 迭代都保插入序，相等与顺序无关（见 core.eko）；remove 遇不存在的键 / 元素原样返回
 
-list_fns: (xs: [Int]) -> String =
-    "{xs.map((n): n * 2)}, {xs.filter((n): n % 2 == 0)}, {xs.reverse()}, {xs.contains(2)}, {xs[1:]}"
+// % 会中止：纯函数里用孪生 Int.rem（core.eko 孪生节），不要为这个把整条函数染成 ~>
+list_fns: (xs: [Int]) -> Str =
+    "{xs.map((n): n * 2)}, {xs.filter((n): Int.rem(n, 2).or(0) == 0)}, {xs.reverse()}, {xs.contains(2)}, {xs[1:]}"
 
-string_fns: (s: String) -> String =
-    t: String = s.strip()
+string_fns: (s: Str) -> Str =
+    t: Str = s.strip()
     "{t.upper()}, {t.lower()}, {s.has("lo")}"
 
 // fold：累加器在左；sum 是它的特例
 total: (xs: [Int]) -> Int = xs.fold(0, (acc, n): acc + n)
 
-peaks: (xs: [Int]) -> (Option Int, Option Int) = (xs.max(), xs.min())
+peaks: (xs: [Int]) -> (Option<Int>, Option<Int>) = (xs.max(), xs.min())
 
-dict_fns: (d: #{String: Int}) -> ([String], [Int], #{String: Int}) =
+dict_fns: (d: #{Str: Int}) -> ([Str], [Int], #{Str: Int}) =
     (d.keys(), d.values(), d.remove("b"))
 
 set_fns: (s: #{Int}) -> (#{Int}, #{Int}, #{Int}) =
@@ -116,43 +123,50 @@ set_fns: (s: #{Int}) -> (#{Int}, #{Int}, #{Int}) =
 
 // ---- 运算与索引
 
-// / 与 % 可能中止，所以是弯箭头；a ^ b 的 b 是变量，负指数也中止（同款 ~>）
-arith: (a: Int, b: Int) ~> String =
+// Int 的 / 与 % 可能中止（除零），所以是弯箭头；a ^ b 的 b 是变量，负指数也中止（同款 ~>，core.eko 幂节）；Float 的 / 是 IEEE，不中止（core.eko）
+arith: (a: Int, b: Int) ~> Str =
     "{a + b}, {a - b}, {a * b}, {a / b}, {a % b}, {a ^ b}"
 
 // ^ 幂：x ^ n ≡ x * … * x，x ^ 0 == 1；右结合，比 * 紧；指数是 Int（次数是计数，不是量），^ 不给 xor（以后是 Int.xor）
-//   变量指数负数运行时中止，孪生 Int.pow: (Int, Int) -> Result Int IntErr；字面量指数不中止，不用孪生；量纲桥见 units.eko
+//   字面量指数不中止，不用孪生；变量指数对 Int 底负数中止，孪生 Int.pow: (Int, Int) -> Result<Int, IntErr>；Float 底负数按 IEEE 取倒数（core.eko 幂节）
+// 前缀 - 是一元运算，INT token 本身不含符号；普通 -42、get(-1) 都按一元负号求值。
+// 在只收静态整数字面量的位置，`-` 直接紧跟无括号 INT 的形式（如 -1）也算负静态字面量；0 - 1、-(1)、变量或函数调用不算。
+// 因而 Float 的 t ^ -1 合法且为纯运算，Int 的 x ^ -1 在检查期拒绝，变量负指数才走 Int 的 ~> / Int.pow 通道。
 
-compare: (a: Int, b: Int, flag: Bool) -> String =
+compare: (a: Int, b: Int, flag: Bool) -> Str =
     "{a > b}, {a == b}, {a != b}, {flag.not()}"
 
-// s[i] 是 Char，越界中止；s[a:b] 是 String，两端 clamp，不中止；xs[a:b] 同形，给所有 [a]（core.eko 孪生节）
-string_index: (s: String) ~> String =
+// s[i] 是 Char，越界中止；s[a:b] 是 Str，两端 clamp，不中止；xs[a:b] 同形，给所有 [a]（core.eko 孪生节）
+// tuple 的 t[0] / t[2] 只收静态非负 Int 字面量，检查器在编译期验证元数；越界或动态索引是静态错误，所以合法 tuple 索引是纯的
+string_index: (s: Str) ~> Str =
     "{s[0]}, {s[-1]}, {s[0:5]}"
 
-// ---- Char 与 String
-// 字面量 ''：'a'、'\n'、'\t'、'\\'、'\''、'\u{4e2d}'；转义集和 String 共用（String 同样有 \u{…}）
-// Char 是 Unicode 标量值，内建，不是 Int 的牌子：'a' + 1 报错，桥只走 Char.to_int / Char.from_int
-//   Char.to_int: (Char) -> Int；to_upper / to_lower: (Char) -> Char，简单映射（ß 不变），不是全映射（ß → SS）
-//   Char.from_int: (Int) -> Result Char CharErr（errors.eko），与 Int.parse 同形：负数、孤代理（D800–DFFF）、> 10FFFF 给 Err (NotChar n)。它是 UTF-8 不变量的源头（core.eko String 节）
-//     不做 ~>：json.eko 的 hex_ch 调它，弯箭头会把整条 dump 染色；区间已验过的调用写 .or('\u{FFFD}')，units.eko round().or(0) 同款
+// ---- Char 与 Str
+// 字面量 ''：'a'、'\n'、'\t'、'\\'、'\''、'\u{4e2d}'；转义集和 Str 共用（Str 同样有 \u{…}）
+// Char 是 Unicode 标量值，内建，不是 Int 的牌子：'a' + 1 报错，桥只走 Int.from_char / Char.from_int
+//   Int.from_char: (Char) -> Int；to_upper / to_lower: (Char) -> Char，简单映射（ß 不变），不是全映射（ß → SS）
+//   Char.from_int: (Int) -> Result<Char, CharErr>（errors.eko），与 Int.from_str 同为可失败转换：负数、孤代理（D800–DFFF）、> 10FFFF 给 Err (NotChar n)。它是 UTF-8 不变量的源头
+//     不做 ~>：json.eko 的 hex_ch 调它，弯箭头会把整条 dump 染色；区间已验过的调用写 .or('\u{FFFD}')，Float.round(...).or(0) 同款
 //
-// == < > <= >= 按码点序：'0' < '9' < 'A' < 'Z' < 'a' < 'z' < '中'；Char → String 只走插值 "{c}"，不隐式；s ++ [c] 报错
+// == < > <= >= 按码点序：'0' < '9' < 'A' < 'Z' < 'a' < 'z' < '中'；Char → Str 走 Str.from_char 或插值 "{c}"，不隐式；s ++ [c] 报错
 //
-// 转换的命名：X.from_y / X.parse 挂目的地，限定调用（Char.from_int、Float.from_int、Int.parse / Float.parse、String.from）；x.to_y 挂源，接收者调用（c.to_int()）
-//   文本 → 值只叫 parse，不写 from_string：String 是唯一文本类型；数 → String 同 Char，只走插值 "{n}"（json.eko Json.num）
+// 转换统一挂目标类型：Target.from_source。Int.from_str / Float.from_str: (Str) -> Result<..., ...>；不再有 Int.parse / Float.parse
+//   Str.from_int 是 total 的规范十进制转换；Str.from_float / Str.from_bool / Str.from_char 与插值共用显示规则
+//   Json.from_str 是构造 JSON 字符串，不是解析 JSON；文法解析仍写 parse_json（json.eko）
 //
-// String 内建，不是 [Char]，只有码点、没有字素簇：[Char] 语义全对，但 show / 插值、extern 参数位、字面量模式、叶子布局都得为一个泛型实例化特判，内建把特判关进一个类型
-//   代价是 String 与 [Char] 之间没有边，list 方法接不住（UFCS 第 3 级按第一位查，map 的第一位是 [a]）：所以是桥 + 原生函数
-//   桥：s.chars() -> [Char]（拷贝不是视图）、String.from: ([Char]) -> String
+// Str 内建，不是 [Char]，只有码点、没有字素簇：[Char] 语义全对，但 show / 插值、extern 参数位、字面量模式、叶子布局都得为一个泛型实例化特判，内建把特判关进一个类型
+//   代价是 Str 与 [Char] 之间没有边，list 方法接不住（UFCS 第 3 级按第一位查，map 的第一位是 [a]）：所以是桥 + 原生函数
+//   桥：s.chars() -> [Char]（拷贝不是视图）、Str.from_chars: ([Char]) -> Str
 //   原生函数是自由函数，UFCS 第 3 级接得住：upper / lower = map(Char.to_upper / to_lower)，长度不变；split() 只按空白
-//   has 是子串查找（"abc".has("bc")），不叫 contains——那是 list / dict / set 按元素的；Char 成员测试写 == 链（json.eko is_num_char）或 chars().contains(c)
-// 表示与复杂度见 core.eko String 节；要知道"到头没"用孪生 s.get(i) -> Option Char，EOF 是 None；json.eko 全程如此
+//   has 是子串查找（"abc".has("bc")），不叫 contains——那是 list / dict / set 按元素的；Char 成员测试写 == 链或 chars().contains(c)
+// 语义承诺只有标量值序列与码点索引（core.eko Str 节）；要知道"到头没"用孪生 s.get(i) -> Option<Char>，EOF 是 None；json.eko 全程如此
 is_digit: (c: Char) -> Bool = c >= '0' && c <= '9'
-char_demo: (s: String) -> String =
-    c: Char = s[1]
+
+// s[1] 会中止，纯函数里用孪生 s.get（同 list_fns 的 Int.rem）
+char_demo: (s: Str) -> Str =
+    c: Char = s.get(1).or('?')
     zh: Char = '\u{4e2d}'
-    "{c}, {c.to_int()}, {zh}, {Char.from_int(20013)}, {'ß'.to_upper()}, {s.get(99)}"
+    "{c}, {Int.from_char(c)}, {zh}, {Char.from_int(20013)}, {'ß'.to_upper()}, {s.get(99)}"
 
 // ---- 控制流与解构
 // 元组解构：元数必须相等，_ 显式丢弃
@@ -160,26 +174,26 @@ drop_third: (triple: (Int, Int, Int)) -> (Int, Int) =
     x: Int, y: Int, _ = triple
     (x, y)
 
-// if 是表达式：分支最后一行是值；无 else 时补 ()
-age_group: (years: Int) -> String =
+// if 是表达式：分支最后一行是值；无 else 时类型为 ()，分支也必须是 ()，不能隐式丢弃其他值
+age_group: (years: Int) -> Str =
     if years >= 18: "adult" else: "kid"
 
 // 无被匹配值的 case：一排守卫，_ 保穷尽；没有 elif，链式条件就是它（json.eko any_digit / hex_digit 同款）
-classify: (years: Int, student: Bool) -> String =
+classify: (years: Int, student: Bool) -> Str =
     case:
         years >= 18 && student -> "adult student"
-        years >= 18           -> "adult"
-        _                     -> "not adult"
+        years >= 18            -> "adult"
+        _                      -> "not adult"
 
 // 守卫 + 绑定模式：n 把被匹配值绑定进来
-describe: (v: Int) -> String =
+describe: (v: Int) -> Str =
     case v:
         0          -> "zero"
         n if n > 5 -> "big: {n}"
         _          -> "other"
 
 // Option。穷尽性检查：变体必须全覆盖
-show_option: (mv: Option Int) -> String =
+show_option: (mv: Option<Int>) -> Str =
     case mv:
         None   -> "none"
         Some v -> "some {v}"
@@ -194,20 +208,36 @@ div_or_log: (o: Out, a: Int, b: Int, fallback: Int) !-> Int =
 
 // ---- 可变绑定与闭包
 // 绑定可变、数据不可变；#{} 裸标识符是计算键
-rebind: (key: String) -> ([Int], #{String: String}) =
+rebind: (key: Str) -> ([Int], #{Str: Str}) =
     var nums := [1, 2, 3]
     nums = nums ++ [4]
-    var person: #{String: String} = #{}
+    var person: #{Str: Str} = #{}
     person = person.with(#{"name": "bob"})
     person = person.with(#{key: "Beijing"})
     (nums, person)
 
-// 闭包捕获可变绑定：lambda 里改外层的 var；创建即 bang
+// 闭包捕获可变绑定：lambda 里改外层的 var；创建即 bang（effects.eko）
 counter_demo: (o: Out) !-> () =
     var i := 0
     Range.each(0..3, (_):
         o.println("i: {i}")
         i += 1)
+
+// ---- 检查器会说
+// list_fns 里写 xs.filter((n): n % 2 == 0)，函数声明 ->
+//   错误（效应，filter 回调处）：% 可能中止。用孪生 Int.rem(n, 2)，或声明 ~>
+// char_demo 里写 c: Char = s[1]，函数声明 ->
+//   错误（效应，s[1] 处）：[] 可能中止。用 s.get(1)，或声明 ~>
+// nothing: Option Int = None
+//   错误（语法，类型位）：静态参数统一写 <>；写 Option<Int>
+// Tree: type a = ...
+//   错误（语法，声明头）：泛型类型写 Tree<a>: type = ...
+// 另一模块写 tour.name
+//   错误（可见性，使用处）：name 未标 pub，是 tour 的私有名
+// a.eko import b；b.eko import a
+//   错误（模块，import 处）：import 环
+// s: Str = "花括号 { 不转义"
+//   错误（词法，{ 处）：未转义 { 开始插值；字面 { 写 \{
 
 // ---- 入口：按节演示
 // 只留测试覆盖不到的：容器与变体的打印格式、块体 lambda、?-> 实参、Result 分支、闭包写 var
@@ -227,7 +257,7 @@ main: (o: Out) !-> () =
 
     counter_demo(o)
 
-// ---- 测试：test 允许 !；能力从 t 拿（Test，见 thread.eko），本章不用
+// ---- 测试：test 允许 ! 与 ~；能力从 t 拿（Test，见 thread.eko），本章不用
 
 // 函数 / 运算
 test_add: test =
@@ -249,17 +279,22 @@ test_string_ops: test =
     assert("a b  c".split() == ["a", "b", "c"])
     assert("hello".has("ell") && "hello".has("x").not())
     assert("中文".chars() == ['中', '文'])
-    assert(String.from(['e', 'k', 'o']) == "eko")
+    assert(Str.from_chars(['e', 'k', 'o']) == "eko")
+    assert(Str.from_int(0 - 42) == "-42")
+    assert(Str.from_float(1.5) == "1.5")
+    assert(Str.from_bool(True) == "True")
+    assert(Str.from_char('中') == "中")
 test_string_index: test = assert(string_index(intro) == "A, d, Alice")
 test_char: test =
     assert(char_demo("abc") == "b, 98, 中, Ok 中, ß, None")
+    assert(char_demo("") == "?, 63, 中, Ok 中, ß, None")   // get 的 fallback：空串不中止
     assert(Char.from_int(55296) == Err (NotChar 55296))              // 孤代理
     assert(Char.from_int(1114112) == Err (NotChar 1114112))          // > 10FFFF
     assert('a'.to_upper() == 'A' && 'ß'.to_upper() == 'ß')   // 简单映射
     assert(is_digit('7'))
     assert(is_digit('a').not())
     assert('A' < 'a' && 'z' < '中')                  // 码点序
-    assert('\n'.to_int() == 10 && '\\'.to_int() == 92)
+    assert(Int.from_char('\n') == 10 && Int.from_char('\\') == 92)
 
 // 可变绑定 / 元组
 test_rebind: test =
@@ -268,7 +303,7 @@ test_rebind: test =
     assert(person.get("name") == Some "bob")
     assert(person.get("city") == Some "Beijing")
 test_get: test =
-    assert(lst[1] == 2)                   // [] 中止，.get() 是 total 孪生（见 core.eko）
+    assert(lst[1] == 2)                   // [] 中止，.get() 是 total 孪生（见 core.eko）；test 允许 ~
     assert(lst.get(1) == Some 2)
     assert(lst.get(10) == None)
 test_drop_third: test = assert(drop_third(tup) == (1, 2))

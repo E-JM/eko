@@ -1,6 +1,6 @@
 # 特性支持矩阵
 
-状态只反映**当前编译器**（`src/`，M0–M7），不是语言设计。每个里程碑结束更新。
+状态只反映**当前编译器**（`src/`，M0–M7 旧表面语法），不是当前 `design/` 的新版语言设计。设计迁移完成后逐行更新，不能提前把新设计标成已支持。
 
 - **已支持**：能检查并按设计语义执行。
 - **部分支持**：语法 / 词法已认出，语义只实现了一部分，或有限制。
@@ -16,7 +16,7 @@
 | `String` 字面量 | 已支持 | 转义 `\" \\ \/ \n \t \r \u{…}`；不能跨行；`++`、比较、按码点的 `length` / `get` / `[]` / 切片（M4）；`upper` / `split` / `has` / `chars` 等方法走 UFCS，未开放 |
 | 字符串插值 `"{x}"` | 已支持 | 插值内是普通表达式，按值的显示规则拼接；支持嵌套（上限 32 层）；函数值或递归含函数的容器报 `E4001`；和类型值按构造器写法显示（M4） |
 | `Char` 字面量与类型 | 已支持 | 恰好一个 Unicode 标量值；支持 `\n`、`\u{…}` 等转义；按码点比较，不与 `String` / `Int` 隐式转换；可作字面量模式（M4） |
-| `Float` | 未支持 | 词法认出 `1.5` / `1e3` 并报 `E4001` |
+| `Float` | 未支持 | M10；当前词法认出 `1.5` / `1e3` 并报 `E4001` |
 | 注释 `//` | 已支持 | |
 | `//` 以外的注释 | 不存在 | 设计里没有块注释 |
 
@@ -35,7 +35,7 @@
 | 函数值调用 | 已支持 | `f(x)` 间接调用与直接调用同一套实参检查；record 的函数字段可用 `r.f(x)` 调用；函数值相等报 `E4001`（设计未定义） |
 | `:=` / 返回类型推断 | 已支持 | M5：类型变量、合一、occurs check、let 泛化与实例化；顶层按依赖 SCC 检查，递归推断有回归测试 |
 | 函数声明里的无名参数 | 未支持 | 参数全部无名的函数类型写法是**值绑定**注解；函数声明参数必须全命名，混合命名报 `E4001` |
-| lambda 捕获外层 `var` / 共享 cell | 已支持 | M7c：reader 创建纯、调用为 `!->`，writer 创建与调用都为 `!->`；`demo` 验证捕获后续写可见，快照版保持纯。resolver 保留捕获来源供 M9 spawn 拒绝；初版 RC 容忍环泄漏并有自环回归 |
+| lambda 捕获外层 `var` / 共享 cell | 已支持 | M7c：reader 创建纯、调用为 `!->`，writer 创建与调用都为 `!->`；`demo` 验证捕获后续写可见，快照版保持纯。resolver 保留捕获来源供 M14 spawn / Share 检查；初版 RC 容忍环泄漏并有自环回归 |
 | 可变参数 `...args` | 未支持 | 词法认识 `..`，`E4001` |
 | 记录字段读取 `x.f` | 已支持 | 字段是 UFCS 第 1 级；record newtype 沿表示边读字段；字段不存在时可继续找同名 UFCS 方法 |
 | 方法声明 `Type.name`、方法调用 / UFCS | 已支持 | M6：字段 → 上行闭包 BFS → 自由函数；近处候选优先，同深度歧义报错，自由函数遮蔽产生 `E3011` 警告；`Type.f(x)` 可显式限定 |
@@ -57,12 +57,12 @@
 | 内建 `Option a` / `Result a e`、prelude `IntErr` | 已支持 | `None` / `Some` / `Ok` / `Err` / `DivByZero` / `RemByZero` / `NotInt` 是 prelude 构造器；M5 起与用户泛型共用和类型参数、fresh 变量与合一机制；独立裸 `None` 等无法确定参数时 `E3007` |
 | `case` 模式匹配 | 已支持 | M4：构造器 / 记录 / 字面量（Int、Char、String、Bool）/ 通配 / 绑定 / tuple 模式，嵌套构造器模式 `Some (Some v)`，记录模式字段要列全、`_` 丢弃、`名字: 模式` 改名、`..` 收尾；M6 顶层分组模式 `e: ErrorType` 覆盖该子类型的全部构造器；分支体可为缩进块；守卫 `模式 if 条件`；穷尽性（`E3008`）与不可达分支（`E3009`）检查；模式类型 / 载荷错误是 `E3xxx` 静态诊断，都在 codegen 前 |
 | `case:` 无被匹配值的守卫形（design/tour.eko `classify`） | 部分支持 | 普通 `case value:` 的守卫已支持；无被匹配值时目前只接受 `_ if 条件 -> …`，tour 的直接布尔条件写法尚未开放 |
-| dict / set 类型与字面量 | 未支持 | `#{` 报 `E4001` |
+| dict / set 类型与字面量 | 未支持 | M9；当前 `#{` 报 `E4001` |
 | 用户泛型类型（`Tree a`、`Pair a b`） | 已支持 | M5：参数小写且不重复；位置 / 记录载荷、递归应用、构造器与模式匹配都按使用点替换参数；参数数量错误 `E3002`；运行时擦除类型参数 |
 | newtype `Name: type a = T` | 已支持 | M6：泛型 / 非泛型同名构造器、表示边、运行时只保留载荷；裸值不自动获得牌子；构造器模式仍明确报 `E4001` |
 | 上行图与方差 | 已支持 | 表示边 + 裸变体边的自反传递闭包；M7a 裸变体只识别本模块类型与 prelude，import 不改变空构造器含义；list / tuple / Option / Result 协变，函数参数逆变、返回协变，用户类型按声明体推断方差；record width 与不透明类型留给后续；类型变量约束随 scheme 传播并在调用点检查 |
 | 跨错误类型平铺（`\| IntErr` 裸变体、`F <: E`） | 已支持 | `IntErr <: ParseErr <: AppErr` 可传递；`<-` 原样返回 Err，不增加包装；普通构造器不自动平铺，需要 `map_err` |
-| 量纲 | 未支持 | M8 |
+| 量纲 | 未支持 / 已推迟 | 不是当前核心特性；提案保存在 `design/proposals/`，没有活跃实施里程碑 |
 
 ## 效应
 
@@ -86,7 +86,7 @@
 | `&&`（短路） | 已支持 | eko 没有 `!` 运算符；`not(x)` / `x.not()` / `Bool.not(x)` 已支持 |
 | `if` / `else`（单行与块，`else: if` 链） | 已支持 | 无 `else` 时类型 `()`；分支按期望类型检查，所以 `if n < 0: Err (Msg "x") else: Ok n` 能由返回类型定类型 |
 | `case`、守卫 | 已支持 | 见类型系统表；`E3008` 非穷尽、`E3009` 不可达 |
-| `^` | 未支持 | `E4001`（负指数中止与 `Int.pow` 孪生一起留给后续） |
+| `^` | 未支持 | M10；当前 `E4001`（负指数与 Int.pow 孪生随数值语义一起落地） |
 | 索引 `xs[i]`、`s[i]` | 已支持 | M4：可能中止（越界 `E5002`），所以是 `~>`；负下标从末尾数；String 按码点不按字节（`"a中🙂文"[2] == '🙂'`）；total 孪生 `get(xs, i)` / `get(s, i)` 给 `Option` |
 | 切片 `xs[a:b]`、`s[a:b]` | 已支持 | M4：纯 `->`，两端 clamp、不中止；负边界从末尾数；start > end 给空；`a` / `b` 可省略；`a..b` / `a..=b` 同义 |
 | `..` / `..=` 区间值（`0..n`） | 未支持 | `Range` / `each` 留待后续 stdlib 阶段 |
@@ -124,10 +124,10 @@
 | 单文件 | 已支持 | 支持 LF / CRLF；文件开头 UTF-8 BOM 被跳过 |
 | 源码嵌套防护 | 已支持 | 表达式 / 类型 / 绑定块深度上限 200，插值预算逐级减半；超过报 `E1009`，不发生进程栈溢出 |
 | 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `String` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（design/tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
-| panic（中止） | 已支持 | M4：`/ 0`、`% 0`、正 / 负越界、`assert(False)`、`abort(msg)` 在运行时以 `panic[E5002]` 用户诊断结束：退出码 1、带出错表达式的 span，不是 `I0001` 内部错误，不是 `Ok` / `Err`，也不在函数边界被捕获（线程边界吸收在 M9）；`<-` 只接 `Option` / `Result`，接不住 panic |
+| panic（中止） | 已支持 | M4：`/ 0`、`% 0`、正 / 负越界、`assert(False)`、`abort(msg)` 在运行时以 `panic[E5002]` 用户诊断结束：退出码 1、带出错表达式的 span，不是 `I0001` 内部错误，不是 `Ok` / `Err`，也不在函数边界被捕获（任务边界吸收在 M14）；`<-` 只接 `Option` / `Result`，接不住 panic |
 | `import`、限定名、模块系统 | 已支持 | M7a：文件 stem 即模块名，`import a, b` 相对当前文件加载 sibling `.eko`；本模块声明优先，直接 import 的顶层名可裸用，也可用 `a.name` / `a.Type` / `a.Ctor`（含模式与构造器原子实参）；两个来源的裸名只在实际使用时报 `E2005`；不再导出，`main` / `test_*` 不导出；导入环 `E2004`，钻石依赖只加载一次；类型与方法必须同模块，跨模块自由函数可参与 UFCS |
-| extern / FFI | 未支持 | M9 |
-| `spawn` / `join` | 未支持 | M9；捕获语义已定：不捕获能力、不纯函数值或任何外层 `var` cell，不可变快照通过 |
+| extern / FFI | 未支持 | M13 |
+| `spawn` / `join` | 未支持 | M14；目标为根 Spawn → 不可逃逸 Scope、深层 Share、结构化回收和幂等 join |
 | `eko check` / `eko run` | 已支持 | 两者都检查入口可达的全部模块；`run` 只执行入口模块的 `main`（无参或声明 `Out` / `In` / `Fs` 根能力参数；按类型匹配、参数名任意、每种至多一个，`File` 不是根能力），其他模块的 `main` 忽略；多文件诊断与运行时 panic 均映射到定义文件 |
 | `eko test` | 未支持 | |
 | 调试子命令 `dump-tokens` / `dump-ast` / `dump-bytecode` | 已支持 | 开发期工具，不属于语言规范 |
@@ -137,4 +137,4 @@
 | 文件 | `eko check` | 说明 |
 |---|---|---|
 | `examples/mvp.eko`、`examples/bignum.eko`、`examples/functions.eko`、`examples/data.eko`、`examples/m4.eko`、`examples/m5.eko`、`examples/m6.eko`、`examples/m7a/`、`examples/m7b/`、`examples/m7c.eko`、`examples/m7d.eko` | 通过并可运行 | functions.eko 演示函数值、闭包与 TCO；data.eko 演示结构数据、字段读取、Char、插值与持久化 `++`；m4.eko 演示和类型、模式匹配、`Option` / `Result` 与 `<-`、`~>`、索引 / 切片与容器自由函数；m5.eko 演示 HM、多态高阶函数、递归与用户泛型；m6.eko 演示 newtype、方差、约束、错误平铺、类型分组、UFCS 与 with；m7a 演示模块，m7b 演示固定效应与能力，m7c 演示局部 var、共享 cell、纯局部状态与不可变快照，m7d 演示效应多态与嵌套 HOF |
-| `design/tour.eko` 及另外 10 个设计文件 | 不通过 | 全部用到 Float、量纲、extern、并发或其他尚未开放的能力，超出当前子集；逐文件的“检查器会说”与 `test_*` 登记在 `tests/conformance/README.md`，按里程碑转化为一致性测试（M4 的来源：`design/core.eko` 孪生节、`design/errors.eko` 和类型、`design/effects.eko` 的 `~>` / `abort` / `<-`；M5 另覆盖签名省略与泛型 `Tree`；M6 覆盖 `design/types.eko` 的 newtype / 方差 / UFCS 和 `design/errors.eko` 的平铺 / 分组） |
+| `design/` 下 9 个核心 `.eko` 设计文件 | 不通过 | 核心设计已迁移到统一 `<...>` 静态参数、`alias` / `opaque type` 等新语法，并使用 Float、extern、结构化并发等未实现能力。当前旧 parser 会在语法迁移处拒绝；逐条“检查器会说”和 `test_*` 登记在 `tests/conformance/README.md`，按 `PLAN.md` 转成一致性测试，不用旧语法回写设计。`design/proposals/` 中的量纲示例不属于当前验收目标 |

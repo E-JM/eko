@@ -1,27 +1,34 @@
-// json.eko — JSON：和类型承载 JSON 值、递归下降解析（全程 ->：切片 clamp 不中止，一个 ~ 都没有）、序列化
-// 从简处：数字存原样字面量（JNum String），提取时过 Int.parse / Float.parse（任意精度透传）；数字形状不在解析期校验
-// 光标是 Char：s.get(i) -> Option Char 判 EOF，字面量模式派发（tour.eko Char 与 String 节）；全程没有一次 s[i:i+1] 切片
-// 独立模块（README 约定）：不 import；IntErr / FloatErr 是 stdlib 类型（errors.eko），prelude 不用声明
-// 结构：错误 -> Json 值 -> 解析 -> 序列化 -> 入口 -> 测试
+// json.eko — JSON：和类型承载 JSON 值、严格递归下降解析（全程 ->：只用 s.get 与切片 clamp，一个 ~ 都没有）、序列化
+// 新设计（README 总纲）：Option<T> / Result<T, E> / 静态参数 <...>、pub 才导出、多行构造允许尾随逗号、字符串里字面 { 写 \{
+//   本目录是设计规范，不要求当前编译器接受本文件语法（README §4）；真实支持状态以 spec/support.md 为准
+// 数字：解析期按 JSON 语法严格校验——-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+//   JNum 里只可能是合法数字，dump 原样写回必为合法 JSON；1+2、01、1.、.5、+1 在解析期就是 Syntax，不留给提取期
+//   旧版 any_digit 标 -> 却用 raw[i]（[] 是 ~> 叶子，effects.eko）的效应矛盾随之消失：数字扫描全程 s.get，无 [] 无 %
+// 深度：嵌套超过 max_depth 层给 Syntax 错误，不拿 VM 栈限制兜底
+// 光标是 (Str, Int)：s.get(i) -> Option<Char> 判 EOF，字面量模式派发；按码点取字符，中文不拆
+// 独立模块（README §3 约定）：不 import；IntErr / FloatErr 是 stdlib 类型（errors.eko），prelude 直接用
+// 结构：错误 -> Json 值 -> 解析 -> 序列化 -> 入口 -> 检查器会说 -> 测试
 
 // ---- 错误：平铺。<- 遇 Err 原样上行（运行时恒等），JsonErr 收编 IntErr / FloatErr，提取链一行 map_err 都不用写
-JsonErr: type =
-    | Syntax {msg: String, at: Int}          // 解析期：在哪一列出错
-    | Expect {want: String, got: String}     // 提取期：形状不对
-    | IntErr                                 // Json.int 走 Int.parse，平铺进来
-    | FloatErr                               // Json.float 走 Float.parse，平铺进来
+pub JsonErr: type =
+    | Syntax {msg: Str, at: Int}          // 解析期：在哪一列出错
+    | Expect {want: Str, got: Str}     // 提取期：形状不对
+    | IntErr                                 // Json.int 走 Int.from_str，平铺进来
+    | FloatErr                               // Json.float 走 Float.from_str，平铺进来
 
 // ---- Json 值
-// 数字留原样字面量：dump 原样写回，round trip 不动一个字节；要数值走 Json.int
-Json: type =
+// 数字存校验过的原样字面量：dump 原样写回，round trip 不动一个字节；要数值走 Json.int / Json.float
+pub Json: opaque type =
     | JNull
     | JBool Bool
-    | JNum String
-    | JStr String
+    | JNum Str
+    | JStr Str
     | JArr [Json]
-    | JObj #{String: Json}
+    | JObj #{Str: Json}
+// opaque 和类型导出 Json 身份与结构相等，但不导出构造器；只有本模块能构造 JNum，保证数字不变量。
+// 跨模块构造值使用下面的 Json.from_* / Json.num，读取使用提取器，不在外部匹配内部构造器。
 
-Json.type_name: (j: Json) -> String =
+pub Json.type_name: (j: Json) -> Str =
     case j:
         JNull   -> "null"
         JBool _ -> "bool"
@@ -30,52 +37,62 @@ Json.type_name: (j: Json) -> String =
         JArr _  -> "array"
         JObj _  -> "object"
 
-// 提取：形状不对给 Expect；JsonErr 平铺进上层错误（TodoErr），<- 一路无感
-Json.int: (j: Json) -> Result Int JsonErr =
+// 提取：形状不对给 Expect；IntErr / FloatErr 平铺进 JsonErr，<- 一路无感
+pub Json.int: (j: Json) -> Result<Int, JsonErr> =
     case j:
         JNum raw ->
-            n <- Int.parse(raw)
+            n <- Int.from_str(raw)
             Ok n
         other -> Err (Expect {want: "number", got: other.type_name()})
 
-Json.float: (j: Json) -> Result Float JsonErr =
+pub Json.float: (j: Json) -> Result<Float, JsonErr> =
     case j:
         JNum raw ->
-            n <- Float.parse(raw)
+            n <- Float.from_str(raw)
             Ok n
         other -> Err (Expect {want: "number", got: other.type_name()})
 
-Json.str: (j: Json) -> Result String JsonErr =
+pub Json.str: (j: Json) -> Result<Str, JsonErr> =
     case j:
         JStr s -> Ok s
         other  -> Err (Expect {want: "string", got: other.type_name()})
 
-Json.bool: (j: Json) -> Result Bool JsonErr =
+pub Json.bool: (j: Json) -> Result<Bool, JsonErr> =
     case j:
         JBool b -> Ok b
         other   -> Err (Expect {want: "bool", got: other.type_name()})
 
-Json.arr: (j: Json) -> Result [Json] JsonErr =
+pub Json.arr: (j: Json) -> Result<[Json], JsonErr> =
     case j:
         JArr xs -> Ok xs
         other   -> Err (Expect {want: "array", got: other.type_name()})
 
-Json.obj: (j: Json) -> Result #{String: Json} JsonErr =
+pub Json.obj: (j: Json) -> Result<#{Str: Json}, JsonErr> =
     case j:
         JObj d -> Ok d
         other  -> Err (Expect {want: "object", got: other.type_name()})
 
-Json.num: (n: Int) -> Json = JNum "{n}"
+// Int → Json：Str.from_int 给规范十进制写法（可带负号），必为合法 JSON 数字
+pub Json.num: (n: Int) -> Json = JNum (Str.from_int(n))
+
+// 跨模块构造器；JNum 没有接受任意 Str 的公开构造器，外部无法制造 dump 会输出无效 JSON 的值
+pub Json.null: () -> Json = JNull
+pub Json.from_bool: (value: Bool) -> Json = JBool value
+pub Json.from_str: (value: Str) -> Json = JStr value
+pub Json.from_array: (value: [Json]) -> Json = JArr value
+pub Json.from_object: (value: #{Str: Json}) -> Json = JObj value
 
 // ---- 解析：递归下降，全程 ->
-// 光标就是 (String, Int)，每个解析器吃 i 吐 i；s.get(i) 越界是 None，EOF 天然是 None
-// 派发用 Char 字面量模式，谓词才落守卫；skip_ws / scan_* 尾递归；按码点取字符，中文不拆
+// 光标就是 (Str, Int)，每个解析器吃 i 吐 i；s.get(i) 越界是 None，EOF 天然是 None
+// 派发用 Char 字面量模式，谓词才落守卫；skip_ws / scan_* 尾递归
+// 深度：数组 / 对象每下潜一层 depth + 1，超过 max_depth 给 Syntax——深嵌套是预期失败，走 Result，不依赖 VM 栈限制
 
-// 只认 ASCII 0-9（码点序，tour.eko Char 与 String 节）；Int.parse 收不收别的写法是它的事
+max_depth: Int = 200
+
+// 只认 ASCII 0-9（码点序，tour.eko Char 与 Str 节）
 is_digit: (c: Char) -> Bool = c >= '0' && c <= '9'
-is_num_char: (c: Char) -> Bool = is_digit(c) || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E'
 
-skip_ws: (s: String, i: Int) -> Int =
+skip_ws: (s: Str, i: Int) -> Int =
     case s.get(i):
         Some ' '  -> skip_ws(s, i + 1)
         Some '\n' -> skip_ws(s, i + 1)
@@ -83,38 +100,42 @@ skip_ws: (s: String, i: Int) -> Int =
         Some '\t' -> skip_ws(s, i + 1)
         _         -> i                                   // 别的字符或 EOF
 
-lit: (s: String, i: Int, word: String, j: Json) -> (Int, Result Json JsonErr) =
-    if s[i:i+word.length()] == word:
+lit: (s: Str, i: Int, word: Str, j: Json) -> (Int, Result<Json, JsonErr>) =
+    if s[i:i+word.length()] == word:                     // 切片两端 clamp，不中止
         (i + word.length(), Ok j)
     else:
         (i, Err (Syntax {msg: "这里要 {word}", at: i}))
 
 // 字符串：scan_str 吃 i 吐 i，acc 是攒的内容；转义 \" \\ \/ \n \t \r \uXXXX（代理对合成，scan_u）
-parse_string: (s: String, i: Int) -> (Int, Result String JsonErr) =
-    // i 在开引号上
-    scan_str(s, i + 1, "")
+parse_string: (s: Str, i: Int) -> (Int, Result<Str, JsonErr>) =
+    // 必须确实从双引号开始；对象键不能从裸标识符侥幸开始
+    if s.get(i) == Some '"':
+        scan_str(s, i + 1, "")
+    else:
+        (i, Err (Syntax {msg: "字符串要双引号", at: i}))
 
-scan_str: (s: String, i: Int, acc: String) -> (Int, Result String JsonErr) =
+scan_str: (s: Str, i: Int, acc: Str) -> (Int, Result<Str, JsonErr>) =
     case s.get(i):
         None      -> (i, Err (Syntax {msg: "字符串没有收尾引号", at: i}))
         Some '"'  -> (i + 1, Ok acc)
         Some '\\' -> scan_escape(s, i + 1, acc)
-        Some c    -> scan_str(s, i + 1, acc ++ "{c}")     // Char → String 只走插值
+        Some c if Int.from_char(c) < 32 -> (i, Err (Syntax {msg: "控制字符必须转义", at: i}))
+        Some c    -> scan_str(s, i + 1, acc ++ "{c}")     // Char → Str 可用插值
 
 // 码点序：0-9 / a-f / A-F 三段各自连续，三行区间；没有 or-pattern，链式条件走 case 守卫
-hex_digit: (c: Char) -> Option Int =
-    n: Int = c.to_int()
+hex_digit: (c: Char) -> Option<Int> =
+    n: Int = Int.from_char(c)
     case:
         n >= 48 && n <= 57  -> Some (n - 48)
         n >= 97 && n <= 102 -> Some (n - 87)
         n >= 65 && n <= 70  -> Some (n - 55)
         _                   -> None
 
-one_hex: (s: String, i: Int) -> Result Int JsonErr =
+one_hex: (s: Str, i: Int) -> Result<Int, JsonErr> =
     c <- s.get(i).ok_or(Syntax {msg: "要四位十六进制", at: i})        // EOF 也是"不足四位"
     hex_digit(c).ok_or(Syntax {msg: "要四位十六进制", at: i})
 
-hex4: (s: String, i: Int) -> Result Int JsonErr =
+hex4: (s: Str, i: Int) -> Result<Int, JsonErr> =
     h1 <- one_hex(s, i)
     h2 <- one_hex(s, i + 1)
     h3 <- one_hex(s, i + 2)
@@ -122,8 +143,8 @@ hex4: (s: String, i: Int) -> Result Int JsonErr =
     Ok (h1 * 4096 + h2 * 256 + h3 * 16 + h4)
 
 // \uXXXX：高代理（55296..56319）要紧跟低代理（56320..57343），合成一个码点；孤代理是错
-// Char.from_int 是 -> Result Char CharErr（tour.eko）：下面两处 or 都到不了，区间在调用前已验过
-scan_u: (s: String, i: Int, acc: String) -> (Int, Result String JsonErr) =
+// Char.from_int 是 -> Result<Char, CharErr>（tour.eko）：下面两处 or 都到不了，区间在调用前已验过
+scan_u: (s: Str, i: Int, acc: Str) -> (Int, Result<Str, JsonErr>) =
     case hex4(s, i):
         Err e -> (i, Err e)
         Ok cp ->
@@ -144,7 +165,7 @@ scan_u: (s: String, i: Int, acc: String) -> (Int, Result String JsonErr) =
                 scan_str(s, i + 4, acc ++ "{Char.from_int(cp).or('\u{FFFD}')}")
 
 // i 在反斜杠之后；转义完接着扫，不回调用方
-scan_escape: (s: String, i: Int, acc: String) -> (Int, Result String JsonErr) =
+scan_escape: (s: Str, i: Int, acc: Str) -> (Int, Result<Str, JsonErr>) =
     case s.get(i):
         Some '"'  -> scan_str(s, i + 1, acc ++ "\"")
         Some '\\' -> scan_str(s, i + 1, acc ++ "\\")
@@ -152,61 +173,95 @@ scan_escape: (s: String, i: Int, acc: String) -> (Int, Result String JsonErr) =
         Some 'n'  -> scan_str(s, i + 1, acc ++ "\n")
         Some 't'  -> scan_str(s, i + 1, acc ++ "\t")
         Some 'r'  -> scan_str(s, i + 1, acc ++ "\r")
+        Some 'b'  -> scan_str(s, i + 1, acc ++ "\u{8}")
+        Some 'f'  -> scan_str(s, i + 1, acc ++ "\u{c}")
         Some 'u'  -> scan_u(s, i + 1, acc)
         None      -> (i, Err (Syntax {msg: "转义后面没有字符", at: i}))
         Some c    -> (i, Err (Syntax {msg: "不支持的转义 \\{c}", at: i}))
 
-// 数字：扫一段原样留下；起手要 - 或数字，中间至少一位；形状（1.5 / 1e3）提取时 Int.parse / Float.parse 把关
-scan_num: (s: String, i: Int) -> Int =
+// 数字：严格 JSON 语法，解析期验完；全程 s.get，没有 [] 没有 %，-> 名副其实
+//   number = -? int frac? exp?；int = 0 | [1-9][0-9]*；frac = .[0-9]+；exp = [eE][+-]?[0-9]+
+scan_digits: (s: Str, i: Int) -> Int =
     case s.get(i):
-        Some c if is_num_char(c) -> scan_num(s, i + 1)
-        _                        -> i                   // 别的字符或 EOF
+        Some c if is_digit(c) -> scan_digits(s, i + 1)
+        _                     -> i                   // 是否至少一位由调用方查（比较光标）
 
-any_digit: (raw: String, i: Int) -> Bool =
-    case:
-        i >= raw.length() -> False
-        is_digit(raw[i])  -> True                      // 守卫从上往下，raw[i] 只在界内求值
-        _                 -> any_digit(raw, i + 1)
+int_part: (s: Str, i: Int) -> Result<Int, JsonErr> =
+    case s.get(i):
+        Some '0' ->
+            case s.get(i + 1):
+                Some c if is_digit(c) -> Err (Syntax {msg: "数字不能有前导零", at: i})
+                _                     -> Ok (i + 1)
+        Some c if is_digit(c) -> Ok (scan_digits(s, i + 1))
+        _                     -> Err (Syntax {msg: "不是数字", at: i})
 
-parse_number: (s: String, i: Int) -> (Int, Result Json JsonErr) =
-    end: Int = scan_num(s, i)
-    raw: String = s[i:end]
-    if raw == "-" || any_digit(raw, 0).not():
-        (i, Err (Syntax {msg: "不是数字", at: i}))
-    else:
-        (end, Ok (JNum raw))
+frac_part: (s: Str, i: Int) -> Result<Int, JsonErr> =
+    case s.get(i):
+        Some '.' ->
+            d: Int = scan_digits(s, i + 1)
+            if d == i + 1: Err (Syntax {msg: "小数点后要数字", at: i + 1}) else: Ok d
+        _ -> Ok i
+
+exp_part: (s: Str, i: Int) -> Result<Int, JsonErr> =
+    case s.get(i):
+        Some 'e' -> exp_digits(s, i + 1)
+        Some 'E' -> exp_digits(s, i + 1)
+        _        -> Ok i
+
+exp_digits: (s: Str, i: Int) -> Result<Int, JsonErr> =
+    j: Int = case s.get(i):
+        Some '+' -> i + 1
+        Some '-' -> i + 1
+        _        -> i
+    d: Int = scan_digits(s, j)
+    if d == j: Err (Syntax {msg: "指数要数字", at: j}) else: Ok d
+
+// i 在 '-' 或数字上（parse_value 已派发）；三段各走 <-，任一不合语法即 Err
+number_end: (s: Str, i: Int) -> Result<Int, JsonErr> =
+    d0: Int = case s.get(i):
+        Some '-' -> i + 1
+        _        -> i
+    d1 <- int_part(s, d0)
+    d2 <- frac_part(s, d1)
+    d3 <- exp_part(s, d2)
+    Ok d3
+
+parse_number: (s: Str, i: Int) -> (Int, Result<Json, JsonErr>) =
+    case number_end(s, i):
+        Err e  -> (i, Err e)
+        Ok end -> (end, Ok (JNum s[i:end]))          // 切片 clamp；raw 已过语法，dump 原样写回必合法
 
 // 数组
-parse_array: (s: String, i: Int) -> (Int, Result Json JsonErr) =
+parse_array: (s: Str, i: Int, depth: Int) -> (Int, Result<Json, JsonErr>) =
     // i 在 '[' 之后
     i1: Int = skip_ws(s, i)
     if s.get(i1) == Some ']':
         (i1 + 1, Ok (JArr []))
     else:
-        items_from(s, i1, [])
+        items_from(s, i1, [], depth)
 
-items_from: (s: String, i: Int, acc: [Json]) -> (Int, Result Json JsonErr) =
-    i1, r := parse_value(s, i)
+items_from: (s: Str, i: Int, acc: [Json], depth: Int) -> (Int, Result<Json, JsonErr>) =
+    i1, r := parse_value(s, i, depth)
     case r:
         Err e -> (i1, Err e)
         Ok v ->
             i2: Int = skip_ws(s, i1)
             acc2: [Json] = acc ++ [v]
             case s.get(i2):
-                Some ',' -> items_from(s, skip_ws(s, i2 + 1), acc2)
+                Some ',' -> items_from(s, skip_ws(s, i2 + 1), acc2, depth)
                 Some ']' -> (i2 + 1, Ok (JArr acc2))
                 _        -> (i2, Err (Syntax {msg: "数组要 , 或 ]", at: i2}))
 
-// 对象：键必须字符串；重复键后者赢（with 合并）；键序保留（core.eko 插入序）
-parse_object: (s: String, i: Int) -> (Int, Result Json JsonErr) =
+// 对象：键必须字符串；重复键后者取值、保留首次位置（README 2.7：with 更新已有键不动位置）；键序 = 插入序
+parse_object: (s: Str, i: Int, depth: Int) -> (Int, Result<Json, JsonErr>) =
     // i 在 '{' 之后
     i1: Int = skip_ws(s, i)
     if s.get(i1) == Some '}':
         (i1 + 1, Ok (JObj #{}))
     else:
-        pairs_from(s, i1, #{})
+        pairs_from(s, i1, #{}, depth)
 
-pairs_from: (s: String, i: Int, acc: #{String: Json}) -> (Int, Result Json JsonErr) =
+pairs_from: (s: Str, i: Int, acc: #{Str: Json}, depth: Int) -> (Int, Result<Json, JsonErr>) =
     i1, kr := parse_string(s, i)
     case kr:
         Err e -> (i1, Err e)
@@ -215,53 +270,57 @@ pairs_from: (s: String, i: Int, acc: #{String: Json}) -> (Int, Result Json JsonE
             if s.get(i2) != Some ':':
                 (i2, Err (Syntax {msg: "对象要 :", at: i2}))
             else:
-                i3, vr := parse_value(s, skip_ws(s, i2 + 1))
+                i3, vr := parse_value(s, skip_ws(s, i2 + 1), depth)
                 case vr:
                     Err e -> (i3, Err e)
                     Ok v ->
                         i4: Int = skip_ws(s, i3)
-                        acc2: #{String: Json} = acc.with(#{k: v})
+                        acc2: #{Str: Json} = acc.with(#{k: v})
                         case s.get(i4):
-                            Some ',' -> pairs_from(s, skip_ws(s, i4 + 1), acc2)
+                            Some ',' -> pairs_from(s, skip_ws(s, i4 + 1), acc2, depth)
                             Some '}' -> (i4 + 1, Ok (JObj acc2))
                             _        -> (i4, Err (Syntax {msg: "对象要 , 或 }", at: i4}))
 
-parse_jstr: (s: String, i: Int) -> (Int, Result Json JsonErr) =
+parse_jstr: (s: Str, i: Int) -> (Int, Result<Json, JsonErr>) =
     i1, r := parse_string(s, i)
     case r:
         Ok v  -> (i1, Ok (JStr v))
         Err e -> (i1, Err e)
 
-// 值派发：i 在值首 -> (值后, Result)
-parse_value: (s: String, i: Int) -> (Int, Result Json JsonErr) =
-    case s.get(i):
-        None                  -> (i, Err (Syntax {msg: "不是 JSON 值", at: i}))
-        Some '{'              -> parse_object(s, i + 1)
-        Some '['              -> parse_array(s, i + 1)
-        Some '"'              -> parse_jstr(s, i)
-        Some 'n'              -> lit(s, i, "null", JNull)
-        Some 't'              -> lit(s, i, "true", JBool True)
-        Some 'f'              -> lit(s, i, "false", JBool False)
-        Some '-'              -> parse_number(s, i)
-        Some c if is_digit(c) -> parse_number(s, i)
-        Some _                -> (i, Err (Syntax {msg: "不是 JSON 值", at: i}))
+// 值派发：i 在值首 -> (值后, Result)；深度检查集中在入口，下潜只在这里 + 1，一处记账
+parse_value: (s: Str, i: Int, depth: Int) -> (Int, Result<Json, JsonErr>) =
+    if depth > max_depth:
+        (i, Err (Syntax {msg: "嵌套超过 {max_depth} 层", at: i}))
+    else:
+        case s.get(i):
+            None                  -> (i, Err (Syntax {msg: "不是 JSON 值", at: i}))
+            Some '{'              -> parse_object(s, i + 1, depth + 1)
+            Some '['              -> parse_array(s, i + 1, depth + 1)
+            Some '"'              -> parse_jstr(s, i)
+            Some 'n'              -> lit(s, i, "null", JNull)
+            Some 't'              -> lit(s, i, "true", JBool True)
+            Some 'f'              -> lit(s, i, "false", JBool False)
+            Some '-'              -> parse_number(s, i)
+            Some c if is_digit(c) -> parse_number(s, i)
+            Some _                -> (i, Err (Syntax {msg: "不是 JSON 值", at: i}))
 
 // 总入口：前后吃空白，值后必须到头
-parse_json: (s: String) -> Result Json JsonErr =
+pub parse_json: (s: Str) -> Result<Json, JsonErr> =
     i1: Int = skip_ws(s, 0)
-    i2, r := parse_value(s, i1)
+    i2, r := parse_value(s, i1, 0)
     case r:
         Err e -> Err e
         Ok v ->
             i3: Int = skip_ws(s, i2)
             case s.get(i3):
-                None    -> Ok v
+                None   -> Ok v
                 Some _ -> Err (Syntax {msg: "值结束了还有内容", at: i3})
 
 // ---- 序列化
 // dump 紧凑（", " / ": "），dump_pretty 两空格缩进；键序 = 插入序，round trip 保序
+// JNum 只存解析期验过的字面量（或 Json.num 的插值），原样写回必为合法 JSON
 
-join: (xs: [String], sep: String) -> String =
+pub join: (xs: [Str], sep: Str) -> Str =
     xs.fold("", (acc, s): if acc == "": s else: acc ++ sep ++ s)
 
 // 控制字符 U+0000–U+001F 转 \u00XX（parse 侧的 \u 能收，round trip 保）；\/ 不必转义；U+007F 及非 ASCII 原样
@@ -269,97 +328,124 @@ hex_ch: (n: Int) -> Char =
     base: Int = if n < 10: 48 else: 87
     Char.from_int(base + n).or('\u{FFFD}')        // n 在 0..15，or 不到
 
-ctrl_esc: (c: Char) -> String =
-    n: Int = c.to_int()                                       // n < 32：两位十六进制够
+ctrl_esc: (c: Char) -> Str =
+    n: Int = Int.from_char(c)                                       // n < 32：两位十六进制够
     if n < 16: "\\u000{hex_ch(n)}" else: "\\u001{hex_ch(n - 16)}"
 
-escape_ch: (ch: Char) -> String =
+escape_ch: (ch: Char) -> Str =
     case ch:
         '"'  -> "\\\""
         '\\' -> "\\\\"
         '\n' -> "\\n"
         '\t' -> "\\t"
         '\r' -> "\\r"
-        c if c.to_int() < 32 -> ctrl_esc(c)
+        c if Int.from_char(c) < 32 -> ctrl_esc(c)
         c    -> "{c}"
 
-escape_from: (s: String, i: Int, acc: String) -> String =
+escape_from: (s: Str, i: Int, acc: Str) -> Str =
     case s.get(i):
         None   -> acc
         Some c -> escape_from(s, i + 1, acc ++ escape_ch(c))
 
-escape: (s: String) -> String = escape_from(s, 0, "")
+escape: (s: Str) -> Str = escape_from(s, 0, "")
 
-dump_str: (s: String) -> String = "\"" ++ escape(s) ++ "\""
+dump_str: (s: Str) -> Str = "\"" ++ escape(s) ++ "\""
 
-kv_compact: (d: #{String: Json}, k: String) -> String =
+kv_compact: (d: #{Str: Json}, k: Str) -> Str =
     case d.get(k):
         Some v -> dump_str(k) ++ ": " ++ v.dump()
         None   -> ""                          // keys() 给出来的键不会走到
 
-Json.dump: (j: Json) -> String =
+// 字符串里未转义 { 一律开始插值，字面 { 写 \{（README 2.11）："\{" 才是一个左花括号
+pub Json.dump: (j: Json) -> Str =
     case j:
         JNull    -> "null"
         JBool b  -> if b: "true" else: "false"
         JNum raw -> raw
         JStr s   -> dump_str(s)
         JArr xs  -> "[" ++ join(xs.map((x): x.dump()), ", ") ++ "]"
-        JObj d   -> "{" ++ join(d.keys().map((k): kv_compact(d, k)), ", ") ++ "}"
+        JObj d   -> "\{" ++ join(d.keys().map((k): kv_compact(d, k)), ", ") ++ "}"
 
-pad: (depth: Int) -> String =
+pad: (depth: Int) -> Str =
     if depth <= 0: "" else: "  " ++ pad(depth - 1)      // 深度小，不尾递归无妨（factorial 同款）
 
-kv_at: (d: #{String: Json}, k: String, depth: Int) -> String =
+kv_at: (d: #{Str: Json}, k: Str, depth: Int) -> Str =
     case d.get(k):
         Some v -> pad(depth) ++ dump_str(k) ++ ": " ++ dump_at(v, depth)
         None   -> ""
 
-dump_at: (j: Json, depth: Int) -> String =
+dump_at: (j: Json, depth: Int) -> Str =
     case j:
         JArr xs ->
             if xs.length() == 0:
                 "[]"
             else:
-                lines: [String] = xs.map((x): pad(depth + 1) ++ dump_at(x, depth + 1))
+                lines: [Str] = xs.map((x): pad(depth + 1) ++ dump_at(x, depth + 1))
                 "[\n" ++ join(lines, ",\n") ++ "\n" ++ pad(depth) ++ "]"
         JObj d ->
             if d.keys().length() == 0:
-                "{}"
+                "\{}"
             else:
-                lines: [String] = d.keys().map((k): kv_at(d, k, depth + 1))
-                "{\n" ++ join(lines, ",\n") ++ "\n" ++ pad(depth) ++ "}"
+                lines: [Str] = d.keys().map((k): kv_at(d, k, depth + 1))
+                "\{\n" ++ join(lines, ",\n") ++ "\n" ++ pad(depth) ++ "}"
         other    -> other.dump()                            // 标量：与紧凑版同形
 
-Json.dump_pretty: (j: Json) -> String = dump_at(j, 0)
+pub Json.dump_pretty: (j: Json) -> Str = dump_at(j, 0)
 
 // ---- 入口：解析与两种 dump 的直观样子
 main: (o: Out) !-> () =
-    j: Json = parse_json("{ \"name\": \"eko\", \"n\": -12, \"xs\": [1, 2.5, null] }").or(JNull)
+    j: Json = parse_json("\{ \"name\": \"eko\", \"n\": -12, \"xs\": [1, 2.5, null] }").or(JNull)
     o.println(j.dump())
     o.println(j.dump_pretty())
 
+// ---- 检查器会说（新设计的目标诊断，README §4；当前编译器不检查本目录，spec/support.md 为准）
+// any_digit: (raw: Str, i: Int) -> Bool = case: i >= raw.length() -> False; is_digit(raw[i]) -> True; _ -> any_digit(raw, i + 1)
+//   错误：声明 ->，但 raw[i] 的 [] 可能中止。用 raw.get(i)，或声明 ~>
+//   ——旧版 json.eko 正是这个矛盾；本版数字扫描全程 s.get，这个函数已不存在
+// parse_json: (s: Str) ~> Result<Json, JsonErr> = ...
+//   警告：可以是 ->（解析不中止，可预期失败全走 Result；~> 是 panic 通道，不是错误通道）
+// pairs_from 里写成 r: Result<Int, JsonErr> = one_hex(...) 之后不接 r
+//   错误：丢弃了 Result。用 v <- 或 _ <-
+// 另一模块写 bad: Json = JNum "1+2"
+//   错误：Json 是 opaque 和类型，JNum 不是公开构造器；用 parse_json / Json.num，不能在模块外破坏数字不变量
+
 // ---- 测试
+is_syntax: (r: Result<Json, JsonErr>) -> Bool =
+    case r:
+        Err (Syntax _) -> True
+        _              -> False
+
+// 平衡嵌套 n 层：[ [ [ … 1 … ] ] ]；深度测试用
+deep_brackets: (n: Int) -> Str =
+    if n <= 0: "1" else: "[" ++ deep_brackets(n - 1) ++ "]"
+
 test_parse_basic: test =
-    case parse_json("{\"name\": \"eko\", \"n\": -12, \"ok\": true, \"xs\": [1, 2.5, null], \"big\": 9223372036854775808}"):
+    case parse_json("\{\"name\": \"eko\", \"n\": -12, \"ok\": true, \"xs\": [1, 2.5, null], \"big\": 9223372036854775808}"):
         Ok (JObj d) ->
             assert(d.get("name") == Some (JStr "eko"))
             assert(d.get("n") == Some (JNum "-12"))
             assert(d.get("ok") == Some (JBool True))
             assert(d.get("xs") == Some (JArr [JNum "1", JNum "2.5", JNull]))
             case d.get("big"):
-                Some j -> assert(j.int() == Ok 9223372036854775808)   // 任意精度经 Int.parse 透传
+                Some j -> assert(j.int() == Ok 9223372036854775808)   // 任意精度经 Int.from_str 透传
                 None   -> abort("no big")
         _ -> abort("should be JObj")
+
 test_parse_ws_order_dup: test =
-    assert(parse_json("  { \"a\" : 1 , \"b\" : [ 2 ] }  ") == Ok (JObj #{"a": JNum "1", "b": JArr [JNum "2"]}))
-    case parse_json("{\"b\": 1, \"a\": 2}"):                     // 键序保留（core.eko 插入序）
+    assert(parse_json("  \{ \"a\" : 1 , \"b\" : [ 2 ] }  ") == Ok (JObj #{"a": JNum "1", "b": JArr [JNum "2"]}))
+    case parse_json("\{\"b\": 1, \"a\": 2}"):                    // 键序保留（core.eko 插入序）
         Ok (JObj d) ->
             assert(d.keys() == ["b", "a"])
             assert(d.get("b") == Some (JNum "1"))
         _ -> abort("should be JObj")
-    case parse_json("{\"a\": 1, \"a\": 2}"):                     // 重复键后者赢
-        Ok (JObj d) -> assert(d.get("a") == Some (JNum "2"))
+    case parse_json("\{\"a\": 1, \"b\": 2, \"a\": 3}"):          // 重复键：后者取值，保留首次位置（README 2.7）
+        Ok (JObj d) ->
+            assert(d.keys() == ["a", "b"])
+            assert(d.get("a") == Some (JNum "3"))
         _ -> abort("should be JObj")
+    // dict 相等与顺序无关（README 2.7）：同键同值不同序，相等
+    assert(parse_json("\{\"a\": 1, \"b\": 2}") == parse_json("\{\"b\": 2, \"a\": 1}"))
+
 test_parse_str: test =
     case parse_json("\"a\\\"b\\\\c\\n\\t\""):
         Ok (JStr s) -> assert(s == "a\"b\\c\n\t")
@@ -370,66 +456,66 @@ test_parse_str: test =
     case parse_json("\"\\uD83D\\uDE00\""):                       // 代理对合成一个码点
         Ok (JStr s) -> assert(s == "😀")
         _ -> abort("should be emoji")
-    case parse_json("\"\\uD800\""):                              // 孤高代理
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("\"\\uDE00\""):                              // 孤低代理
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("\"\\u00\""):                                // 不足四位
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("\"\\x\""):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("\"没关上"):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
+    assert(is_syntax(parse_json("\"\\uD800\"")))                 // 孤高代理
+    assert(is_syntax(parse_json("\"\\uDE00\"")))                 // 孤低代理
+    assert(is_syntax(parse_json("\"\\u00\"")))                   // 不足四位
+
 test_parse_num: test =
+    // 合法形状全收，字面量原样保留
     assert(parse_json("-0") == Ok (JNum "-0"))
     assert(parse_json("2.5") == Ok (JNum "2.5"))
     assert(parse_json("1e3") == Ok (JNum "1e3"))
-    case parse_json("2.5"):                                      // 小数走 Float.parse
+    assert(parse_json("0.5e-2") == Ok (JNum "0.5e-2"))
+    assert(parse_json("9223372036854775808") == Ok (JNum "9223372036854775808"))
+    assert(Json.num(-42) == JNum "-42")                          // 插值十进制，必合法
+    case parse_json("2.5"):                                      // 小数走 Float.from_str
         Ok j -> assert(j.float() == Ok 2.5)
         _    -> abort("should be JNum")
-    case parse_json("1e3"):                                      // 指数走 Float.parse
+    case parse_json("1e3"):                                      // 指数走 Float.from_str
         Ok j -> assert(j.float() == Ok 1000.0)
         _    -> abort("should be JNum")
     case parse_json("42"):                                       // 整数字面量也能当 Float 用
         Ok j -> assert(j.float() == Ok 42.0)
         _    -> abort("should be JNum")
-    case parse_json("2.5"):                                      // 小数过不了 Int.parse：形状把关在提取
+    case parse_json("2.5"):                                      // 小数过不了 Int.from_str：形状把关在提取
         Ok j ->
             case j.int():
                 Err (NotInt _) -> assert(True)
                 _              -> abort("should be NotInt")
         _ -> abort("should be JNum")
-    case parse_json("-"):
+    // 非法形状解析期就是 Syntax：进不了 JNum，dump 不出无效 JSON
+    bad: [Str] = ["-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "1+2", "--1", "1..2", "0x10", "tru"]
+    bad.each((s): assert(is_syntax(parse_json(s))))
+    assert(is_syntax(parse_json("[1+2]")))                       // 数组里同样拒
+    assert(is_syntax(parse_json("\{\"a\": 01}")))                // 对象里同样拒
+
+test_parse_depth: test =
+    case parse_json(deep_brackets(100)):                         // 限内：正常解析
+        Ok _  -> assert(True)
+        Err e -> abort("depth 100 should parse: {e}")
+    case parse_json(deep_brackets(300)):                         // 超限：Syntax，不靠 VM 栈限制兜底
         Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("tru"):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
+        _              -> abort("depth 300 should be Syntax")
+
 test_parse_err: test =
-    case parse_json(""):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("[1, 2"):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("{\"a\": 1"):
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
-    case parse_json("[1, 2] x"):                                 // 尾随内容
-        Err (Syntax _) -> assert(True)
-        _              -> abort("should be Syntax")
+    assert(is_syntax(parse_json("")))
+    assert(is_syntax(parse_json("[1, 2")))                       // 数组未收尾
+    assert(is_syntax(parse_json("\{\"a\": 1")))
+    assert(is_syntax(parse_json("[1, 2] x")))                    // 尾随内容
+    assert(is_syntax(parse_json("\"\\x\"")))                     // 不支持的转义
+    assert(is_syntax(parse_json("\{a\" : 1}")))                 // 对象键必须有开引号
+    assert(is_syntax(parse_json("\"a\nb\"")))                    // 未转义换行是 JSON 控制字符
+    assert(parse_json("\"\\b\\f\"") == Ok (JStr "\u{8}\u{c}"))  // 合法 b / f 转义
+    assert(is_syntax(parse_json("\"没关上")))                    // 没有收尾引号
+
 test_dump: test =
     j: Json = JObj #{"b": JNum "2", "a": JArr [JNum "1", JBool False]}
-    assert(j.dump() == "{\"b\": 2, \"a\": [1, false]}")
-    assert(j.dump_pretty() == "{\n  \"b\": 2,\n  \"a\": [\n    1,\n    false\n  ]\n}")
+    assert(j.dump() == "\{\"b\": 2, \"a\": [1, false]}")
+    assert(j.dump_pretty() == "\{\n  \"b\": 2,\n  \"a\": [\n    1,\n    false\n  ]\n}")
     assert(dump_str("他说\"好\"\n") == "\"他说\\\"好\\\"\\n\"")
     assert(dump_str("a\u{1}b\u{1f}") == "\"a\\u0001b\\u001f\"")     // 控制字符 → \u00XX
     assert(parse_json(dump_str("x\u{1f}y")) == Ok (JStr "x\u{1f}y")) // round trip
-    case parse_json(j.dump()):                                   // 紧凑 round trip
+    case parse_json(j.dump()):                                   // 紧凑 round trip：dump 出的一定是合法 JSON
         Ok back -> assert(back == j)
         Err e   -> abort("round trip: {e}")
+    assert(parse_json(j.dump_pretty()) == Ok j)                  // pretty 同样 round trip

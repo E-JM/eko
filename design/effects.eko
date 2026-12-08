@@ -1,57 +1,58 @@
-// effects.eko — 效应系统演示
-//   ->   纯：结果只看输入，不会中止
-//   ~>   只可能中止：可能到不了，不碰世界；是 panic 通道，不是错误通道（见下 abort）
-//   !->  碰世界（能力 / extern）或分配状态；不中止
+// effects.eko — 效应系统：固定箭头、单 ? 多态、var cell、<-、资源管理
+// 规范总纲见 README.md（2.5 效应、错误与资源）；本文件是设计示例，不表示当前编译器已支持（实现状态见 spec/support.md）
+//   ->   无世界效应、无 panic：结果只看输入。不保证终止——无限递归、宿主资源耗尽不在箭头承诺内
+//   ~>   只可能 panic：不碰世界
+//   !->  碰世界（能力 / 非 pure extern）或分配状态；不 panic
 //   !~>  两者都有
-//   ?->  效应跟随回调；签名里所有 ? 是同一个变量，按实参实例化
-//   ?~>  ? ∪ 中止
-//   !?-> ? ∪ 世界
-// 形状 = 箭头本身可不可靠（到不到得了）；前缀 = 往箭头上加东西（路上有事）
-// 文法：prefix（空 / ! / ? / !?）+ base（-> / ~>），只收固定顺序 !?，不收 ?!
-// !?~> ≡ !~>：parser 识别它以便报“请写 !~>”，规范检查拒绝；内部规范化仍吸收已达顶集的 ?
+//   ?->  效应跟随回调；同一签名里所有 ? 是同一个变量，按实参实例化
+//   ?~>  ? ∪ panic；!?->  ? ∪ 世界
+// 文法：prefix（空 / ! / ? / !?）+ base（-> / ~>），只收固定顺序 !?；!?~> ≡ !~>，parser 识别以便报“请写 !~>”，规范检查拒绝
 // 叶子是封闭集合，其余全是传播：
-//   中止：/ % [] s[i]、abort
-//   世界：创建写外层 var 的闭包、非 pure 的 extern
+//   panic：Int /、Int %、list / Str 索引 []、abort；Float / 按 IEEE 求值，不是 panic 叶子
+// tuple 的 t[0] 等索引要求静态非负字面量并由检查器验证元数，越界 / 动态索引是编译错误，不属于 panic 叶子
+//   世界：创建写外层 var 的闭包、非 pure extern（extern.eko）
 // IO 不是独立效应：o.println 是 !->，用它的函数一路 !-> 到 extern（见 extern.eko）
+// panic 与 Result 分离：~> 是 panic 通道，给前置条件被违反的 bug；可预期失败一律走 Result（errors.eko），两个通道不混
+// 可见性：顶层默认私有，pub 才导出；资源方法声明与 File / Fs 同在 extern.eko，本文件只有私有演示；main 与 test_* 不导出
 // 结构：箭头 -> ? -> 闭包与 var -> <- -> .. -> 资源 -> 检查器会说 -> 入口 -> 测试
 
 // ---- 箭头
 
-// 纯。调用它的函数仍是 ->
+// 纯。调用它的函数仍是 ->；-> 只承诺"不碰世界、不 panic"，不承诺算得完
 inc: (x: Int) -> Int = x + 1
 
-// 中止染色：/ 可能停，箭头是弯的；孪生 Int.div 是直的 ->
+// panic 染色：/ 可能停，箭头是弯的；孪生 Int.div 是直的 ->
 half: (x: Int) ~> Int = x / 2
-safe_half: (x: Int) -> Result Int IntErr = Int.div(x, 2)      // IntErr 见 errors.eko
+safe_half: (x: Int) -> Result<Int, IntErr> = Int.div(x, 2)      // IntErr 见 errors.eko
 
-// 会中止且有孪生的 stdlib 函数：Int /、Int %、[]、s[i]、head；孪生表见 core.eko
+// 会 panic 且有孪生的 stdlib 函数：Int /、Int %、[]、s[i]、head；孪生表见 core.eko
 rem: (a: Int, b: Int) ~> Int = a % b
 at: (xs: [Int], i: Int) ~> Int = xs[i]
 
-// abort: (msg: String) ~> a，a 任意，不返回；assert 即由它定义
-// ~> 是 panic 通道，不是错误通道：给前置条件被违反——/ 0、越界、assert、用户自己的 assert 性质检查。预期失败一律 -> Result（json.eko）
+// abort: (msg: Str) ~> a，a 任意，不返回；assert 即由它定义
+// ~> 是 panic 通道，不是错误通道：给前置条件被违反——/ 0、越界、assert、用户自己的性质检查。预期失败一律 -> Result（json.eko）
 //   写 ~> 之前问一句"这是不是 bug"——不是就不是 ~>
-// 不可捕获：~> 是"到不到得了"的形状；唯一的吸收点是线程边界（join，见 thread.eko），要"捕获"同步代码就开线程
+// 普通函数边界不可捕获：~> 是"到不到得了"的形状；唯一的吸收点是结构化任务边界（join，见 thread.eko），要"捕获"同步代码就开作用域
 head: (xs: [Int]) ~> Int =
     if xs.length() == 0: abort("head of empty list") else: xs[0]
 
-// IO 经能力参数：没有 Out 就没有 println。运行时 extern 标 noabort，所以是直箭头
-greet: (o: Out, name: String) !-> () = o.println("hi {name}")
+// IO 经能力参数：没有 Out 就没有 println。运行时 extern 标 noabort，所以是直箭头（extern.eko）
+greet: (o: Out, name: Str) !-> () = o.println("hi {name}")
 
-// ---- ?：效应跟随回调
+// ---- ?：效应跟随回调（单 ?，不引入完整 effect row）
 
 // 回调纯则纯，回调不纯则不纯
-each: (xs: [a], f: (a) ?-> ()) ?-> () =
+each<a>: (xs: [a], f: (a) ?-> ()) ?-> () =
     Range.each(0..xs.length(), (i):
         case xs.get(i):
             Some x -> f(x)
             None   -> ())
 
 // pass 不调用 f，只是转手，所以是 ->：持有不染色，调用才染色
-pass: (f: () ?-> Int) -> () ?-> Int = f
+pass<a>: (f: () ?-> a) -> () ?-> a = f
 
 // 创建调 f 的闭包是纯的，调用才是 ?
-compose: (f: () ?-> Int) -> () ?-> Int = (): f()
+compose<a>: (f: () ?-> a) -> () ?-> a = (): f()
 
 twice: (f: () ?-> Int) ?-> Int = f() + f()
 // 同一签名里的 ? 共享，但多个实参不要求箭头完全相等：实例化取各实参效应的并集
@@ -59,25 +60,29 @@ both: (f: () ?-> Int, g: () ?-> Int) ?-> Int = f() + g()
 apply: (g: (() ?-> Int) ?-> Int, f: () ?-> Int) ?-> Int = g(f)
 // apply(twice, 纯) → ? 为空，纯；实参不纯 → ? := 实参的效应
 
-// ? ∪ 世界：用 !?-> 写准。f 纯或 !-> 时调用为 !->，~> 或 !~> 时调用为 !~>；不再凭空增加 abort
-each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
+// ? ∪ 世界：用 !?-> 写准。f 纯或 !-> 时调用为 !->，~> 或 !~> 时调用为 !~>；? 可以带进 panic，不再凭空增加
+each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
     each(xs, f)
     o.println("done")
 
 // 嵌套 HOF：each 的 ? := fmt 的 ? ∪ 世界；? 的实参可以是效应表达式，不限四种具体箭头
-print_table: (o: Out, rows: [a], fmt: (a) ?-> String) !?-> () =
+print_table<a>: (o: Out, rows: [a], fmt: (a) ?-> Str) !?-> () =
     rows.each((row): o.println(fmt(row)))
 
 // fmt 纯，调用点 ? := 空，print_table 是 !->；noabort 的调用方不必跟着升级
 print_numbers: (o: Out) !-> () = print_table(o, [1, 2], (n): "{n}")
 
-// ? ∪ 中止：用 ?~> 写准
+// ? ∪ panic：用 ?~> 写准
 map_div: (xs: [Int], f: (Int) ?-> Int) ?~> [Int] = xs.map((n): f(n) / xs.length())
 
 // ---- 闭包与 var
 // var 声明可变绑定，只活在函数里；注解、推断两可（var nums: [Int] = [] / var nums := [1, 2, 3]），类型钉在声明，协变见 types.eko
+// cell 规则与 README 2.5 一致：捕获 cell 的 reader 创建纯、调用一律 !->；writer 创建与调用都 !->
+//   reader 捕获的是 cell 不是创建时的值：即使文本上没有闭包写它，外层之后的写也会改变后续调用结果
+//   不做创建点后的冻结分析：分支 / 循环 / 逃逸会让函数值的类型依赖后续控制流
+//   要纯 reader 必须显式复制不可变快照；不做隐式快照，避免读 / 写闭包两套捕获语义
 
-// 改自己的 var：纯
+// 改自己的 var：纯。外层函数直接读写自己的局部 var 保持纯
 local_state: () -> ([Int], Int) =
     var nums: [Int] = []
     nums = nums ++ [1]
@@ -89,23 +94,19 @@ local_state: () -> ([Int], Int) =
 // 只捕获不可变值：创建纯，调用才碰世界
 make_printer: (o: Out) -> () !-> () = (): o.println("hi")
 
-// 只读外层 var：创建读闭包可以是 ->，调用读闭包一律 !->
-//   捕获的是 cell，不是创建时的值；即使文本上没有闭包写它，外层之后的写也会改变后续调用结果
-//   不做创建点后的冻结分析：分支 / 循环 / 逃逸会让函数值的类型依赖后续控制流
-// 要纯读闭包就显式复制到不可变快照；不做隐式快照，避免读 / 写闭包有两套捕获语义
-// 外层函数直接读写自己的局部 var 仍可纯；写闭包的创建和调用规则不变
+// 只读外层 var 的 reader：创建是 ->，调用是 !->
 frozen_total: (xs: [Int]) -> () -> Int =
     var total: Int = 0
     total = xs.sum()
     result: Int = total
     (): result
 
-// 读 cell 的闭包是 !->；创建它不调用，所以外层仍可纯
+// reader 的创建不调用，所以外层仍可纯
 make_reader: () -> () !-> Int =
     var i: Int = 0
     (): i
 
-// 写外层 var：创建和调用都分配状态 → bang；不中止 → 直箭头
+// writer：创建和调用都分配状态 → bang；不 panic → 直箭头
 make_counter: () !-> () !-> Int =
     var i: Int = 0
     ():
@@ -122,21 +123,21 @@ sum_each: (xs: [Int]) !-> Int =
 sum_fold: (xs: [Int]) -> Int = xs.fold(0, (acc, x): acc + x)
 
 // ---- <-：Result 与 Option 通吃
-// 只做 early-return，Err 可以直接做块最后一行
+// 只做 early-return，Err 可以直接做块最后一行；对任何箭头一视同仁
 // 跨错误类型（只平铺：F <: E）见 errors.eko
 
-Person: type = {name: String, age: Int}
+Person: type = {name: Str, age: Int}
 people: [Person] = [Person {name: "Alice", age: 30}, Person {name: "Bob", age: 15}]
-nicks: #{String: String} = #{"Alice": "Al"}
+nicks: #{Str: Str} = #{"Alice": "Al"}
 
 // None 则外层返回 None；可链式
-adult_nick: (xs: [Person]) -> Option String =
+adult_nick: (xs: [Person]) -> Option<Str> =
     p <- xs.find((p): p.age >= 18)
     n <- nicks.get(p.name)
     Some "{n} ({p.age})"
 
 // 混用要显式转：Option 进 Result 用 ok_or
-age_of: (xs: [Person], name: String) -> Result Int MsgErr =
+age_of: (xs: [Person], name: Str) -> Result<Int, MsgErr> =
     p <- xs.find((p): p.name == name).ok_or(Msg "no such person: {name}")     // MsgErr 见 errors.eko
     Ok p.age
 
@@ -147,55 +148,64 @@ div_fallback: (a: Int, b: Int, fallback: Int) -> Int = Int.div(a, b).or(fallback
 
 Event: type =
     | Tick
-    | Message {from: String, text: String, urgent: Bool}
+    | Message {from: Str, text: Str, urgent: Bool}
 
 // {..} 收尾：只能一次、放最后
-Event.sender: (e: Event) -> Option String =
+Event.sender: (e: Event) -> Option<Str> =
     case e:
         Tick               -> None
         Message {from, ..} -> Some from
 
-// ---- 资源：callback 形式，Ok / Err 两条路都关
-//   Fs.open / File.read / File.write 的签名见 extern.eko；IO 是 bang，<- 对任何箭头一视同仁
-//   File.with:  (f: File, body: (File) !-> Result a e) !-> Result a e       只管关，close 失败不暴露
-// with_open = open + with：HOF 自己会错（open 的 FsErr）、回调也会错（e）
-//   Fs.with_open: (fs: Fs, path: String, mode: String, body: (f: File) !-> Result a e) !-> Result a e =
-//       f <- fs.open(path, mode)        // 类型变量 e 在检查位遇到具体类型 FsErr：记 FsErr <: e
-//       f.with(body)                    // e 的下界是推断的，签名不写；调用点 e := ParseErr 则 FsErr <: ParseErr 不成立，报错
-// body 是 !-> 不含中止：严格版下资源作用域里不许用 / []，用孪生
+// ---- 资源：callback 形式
+// File.with 是运行时资源原语，Fs.with_open 是 open + with 的 stdlib 包装；二者与 File / Fs 同模块声明（extern.eko）
+// 这里规定它们共享的 callback / 关闭语义；IO 是 bang，<- 对任何箭头一视同仁
+// 回调是 ?->：纯、!->、~>、!~> 都收——资源作用域里允许 / []，? 实例化出 panic 时整个 with_open 是 !~>
+// 关闭语义（README 2.5）：with 等价于 finally，正常、Err、panic、任务取消（thread.eko）四条路径都先 close 再走
+//   body Ok、close / flush 失败 → 返回 Err：FsErr 经 <- 平铺进 E（FsErr <: E 与 open 同一条约束）
+//   body Err、close 也失败 → 返回 body 的 Err；close 失败进运行时诊断报告，不覆盖原错误、不静默
+//   body panic → 关闭照跑后重抛原 panic；关闭期间的二次失败并入 panic 报告
+//   任务取消 → 作用域回收路径上 close 照跑（thread.eko 的取消是协作回收，给 finally 让路）
+// close / flush 的错误处处可观察：要么成为返回值里的 Err，要么进诊断 / panic 报告，没有"悄悄丢"
+// File.with 是唯一的关闭路径；close 不单独导出，避免双重关闭。flush 与公开签名见 extern.eko
 
-file_demo: (fs: Fs) !-> Result String FsErr =
+file_demo: (fs: Fs) !-> Result<Str, FsErr> =
     _ <- fs.with_open("demo.txt", "w", (f): f.write("hello\n"))
     fs.with_open("demo.txt", "r", (f):
         s <- f.read()
         Ok s.strip())
 
+// body 带 /：? := ! ∪ ~，调用点整个是 !~>；panic 路径 close 照跑
+read_half_len: (fs: Fs, path: Str) !~> Result<Int, FsErr> =
+    fs.with_open(path, "r", (f):
+        s <- f.read()
+        Ok s.length() / 2)
+
 // ---- 检查器会说（把声明改成下面这样再编译）
 // half: (x: Int) -> Int = x / 2
-//   错误：声明 ->，但 / 可能中止。用 Int.div，或声明 ~>
+//   错误：声明 ->，但 / 可能 panic。用 Int.div，或声明 ~>
 // half: (x: Int) !-> Int = x / 2
-//   错误：声明 !->（不中止），但 / 可能中止。用 ~>
+//   错误：声明 !->（不 panic），但 / 可能 panic。用 ~>
 // half: (x: Int) !~> Int = x / 2
-//   警告：可以是 ~>（成因只有中止，没碰世界）
-// greet: (o: Out, name: String) ~> () = o.println("hi {name}")
+//   警告：可以是 ~>（成因只有 panic，没碰世界）
+// greet: (o: Out, name: Str) ~> () = o.println("hi {name}")
 //   错误：声明 ~>（不碰世界），但调用了 !-> 的 Out.println。用 !->
 // pass: (f: () ?-> Int) ?-> () ?-> Int = f
 //   警告：可以是 ->（体没有调用 f）
-// each_then_print: (xs: [a], f: (a) ?-> (), o: Out) ?-> () = ...
+// each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) ?-> () = ...
 //   错误：体的效应是 ? ∪ 世界（o.println），?-> 装不下。用 !?->
-// each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !-> () = ...
-//   错误：调用 each 时 f 可能中止，? 含中止；!-> 声明了不中止。用 !?->
-// each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !~> () = ...
-//   警告：可以是 !?->（固定效应只有世界，中止只来自 ?）
+// each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !-> () = ...
+//   错误：调用 each 时 f 可能 panic，? 含 panic；!-> 声明了不 panic。用 !?->
+// each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !~> () = ...
+//   警告：可以是 !?->（固定效应只有世界，panic 只来自 ?）
 // f: (g: () ?-> ()) !?~> () = ...
-//   错误：!?~> ≡ !~>，规范写法只收 !~>；若体没有固定中止，改用 !?->
+//   错误：!?~> ≡ !~>，规范写法只收 !~>；若体没有固定 panic，改用 !?->
 // demo: () -> Int =
 //     var i := 0
 //     f: () -> Int = (): i
 //     a: Int = f()
 //     i = 1
 //     f() - a
-//   错误：f 声明 ->，但读取外层 var cell；读闭包一律 !->。f 改为 !-> 后，demo 调用它，也必须声明 !->
+//   错误：f 声明 ->，但读取外层 var cell；reader 调用一律 !->。f 改为 !-> 后，demo 调用它，也必须声明 !->
 // make_counter: () -> () !-> Int = ...
 //   错误：创建了写外层 var i 的闭包，分配状态。用 !->
 // sum_each: (xs: [Int]) -> Int = ...
@@ -204,7 +214,6 @@ file_demo: (fs: Fs) !-> Result String FsErr =
 //     var i: Int = 0
 //     reader: () -> Int = (): i
 //     writer: () !-> () = (): i += 1
-//     (reader, writer)
 //   错误：reader 声明 ->，但读取外层 var cell；不管有没有 writer，reader 都是 !->。要 -> 先快照：v: Int = i；(): v
 // var count: Int = 0
 //   错误：顶层不允许 var。可变状态只能活在函数里，-> 的透明性靠这一点
@@ -213,7 +222,7 @@ file_demo: (fs: Fs) !-> Result String FsErr =
 // Callback: type = {f: () ?-> Int}
 //   错误：type 声明里不能有 ?。存进数据的函数效应必须确定：-> ~> !-> !~>
 // map_div: (xs: [Int], f: (Int) ?-> Int) ?-> [Int] = ...
-//   错误：体的效应是 ? ∪ 中止（/），?-> 装不下中止。用 ?~>
+//   错误：体的效应是 ? ∪ panic（/），?-> 装不下 panic。用 ?~>
 // leak_q: () -> () ?-> Int = ...
 //   错误：? 未绑定：签名里没有 ? 参数。? 只能出现在有 ? 参数的签名里
 // read_p: () -> Int = pass((): 7)()
@@ -221,7 +230,7 @@ file_demo: (fs: Fs) !-> Result String FsErr =
 // read_q: () -> Int = pass(make_counter())()
 //   错误：make_counter() 是 !->，read_q 声明 ->。与 pass 无关，pass 是纯的
 // fs.with_open("demo.txt", "r", (f): age_of(people, f.read().or("")))
-//   错误：with_open 的 e 要含 FsErr（fs.open 会失败），这里 e := MsgErr 不含。换含 FsErr 的错误类型，或 map_err
+//   错误：with_open 的 E 要含 FsErr（fs.open 与 close / flush 都会失败），这里 E := MsgErr 不含。换含 FsErr 的错误类型，或 map_err
 // sum_fold: (xs: [Int]) !-> Int = xs.fold(0, (acc, x): acc + x)
 //   警告：可以是 ->（推断效应为空）
 
@@ -236,6 +245,7 @@ main: (o: Out, fs: Fs) !-> () =
         Err e -> o.println("error: {e}")
 
 // ---- 测试
+// test 允许世界效应与 panic，能力从 t 拿（Test，见 thread.eko）
 
 test_sigils: test =
     assert(inc(1) == 2)
@@ -252,11 +262,11 @@ test_pass: test =
     assert(c() == 2)
 
 test_nested_q: test =
-    assert(twice((): 1) == 2)                 // e := 空
-    assert(apply(twice, (): 2) == 4)          // e := 空
-    assert(both((): 1, (): 2) == 3)           // 两个纯实参，e := 空
+    assert(twice((): 1) == 2)                 // ? := 空
+    assert(apply(twice, (): 2) == 4)          // ? := 空
+    assert(both((): 1, (): 2) == 3)           // 两个纯实参，? := 空
     c := make_counter()
-    assert(twice(c) == 3)                     // e := !->；1 + 2
+    assert(twice(c) == 3)                     // ? := !->；1 + 2
     assert(both((): 4, c) == 7)               // 纯 ∪ 世界 = 世界；c() 得 3
     assert(map_div([2, 4], (n): n) == [1, 2])
     assert(map_div([2, 4], (n): n * 2) == [2, 4])
@@ -292,3 +302,8 @@ test_rest: test =
     m: Event = Message {from: "eko", text: "hi", urgent: False}
     assert(m.sender() == Some "eko")
     assert(Tick.sender() == None)
+
+test_file: test =
+    case file_demo(t.fs):          // Test.fs：内存实现（thread.eko）
+        Ok s  -> assert(s == "hello")
+        Err _ -> abort("should be Ok")

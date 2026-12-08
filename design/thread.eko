@@ -1,92 +1,123 @@
-// thread.eko — 并发与测试能力：两层并行、结构化线程、Test
-// 第一层零语法；第二层靠能力隔离；abort 唯一的吸收点在这里；test 的能力也从这里来。extern 规则与能力见 extern.eko
-// 结构：第一层 -> 第二层 -> 检查器会说 -> 测试能力 -> 入口 -> 测试
+// thread.eko — 并发与测试能力：纯并行、结构化作用域、Share、幂等 Join、Test
+// 本文件是新设计示例，不表示当前编译器已支持；真实状态见 spec/support.md，实施见 PLAN.md M14
+// 结构：纯并行 -> 能力与结构化作用域 -> Share -> 作用域语义 -> 检查器会说 -> Test -> 入口 -> 测试
 
-// ---- 第一层：纯并行求值，零语法
-// -> 表达式可按任意顺序、在任意核上求值，结果相同
-//   xs.par_map(f) == xs.map(f) 永远成立，所以 par_map 是 ->
-//   只收固定 -> 的回调：pure extern 可以收固定 -> 的回调，回调不逃逸、效应固定
-//   ! 回调并行 = 共享 cell = 竞争，走第二层
-par_map: (xs: [a], f: (a) -> b) -> [b] = extern "eko_par_map" pure
+// ---- 第一层：纯并行求值
+// -> 表达式可重排；只有可证明 reentrant 的纯求值才并行，否则运行时退化为串行，xs.par_map(f) == xs.map(f) 始终成立
+// par_map 不引入世界效应。回调必须固定为 ->：不能 panic、不能捕获 cell、不能调用能力
+// hold / return 不纯闭包不等于调用它；pure 不自动等于 reentrant，非 reentrant extern 的串行 fallback 见 extern.eko
+pub par_map<a, b>: (xs: [a], f: (a) -> b) -> [b] = extern "eko_par_map" pure noabort reentrant
 
-// ---- 第二层：结构化线程 + 能力隔离
-Spawn: type = extern          // 能力：没它开不了线程
-Join: type a = extern         // a 幻影，不变（types.eko 协变）：要混装不同牌子的 Join，先 join 再装
+// ---- 第二层：根 Spawn → 不可逃逸 Scope → Join
+// Spawn 是根能力，只由运行时交给 main 或 Test；没有 Spawn 的库不能自行开结构化任务
+pub Spawn: type = extern
+// Scope 由 Spawn.scope 派生，只在 body 的词法作用域有效；不是根能力
+pub Scope: type = extern
+// Join 是已归属结构化作用域的任务句柄；不透明、不变，不满足 Share，不能交给其他任务
+pub Join<a>: type = extern
 
-// 运行时给每个线程新鲜的 Out；body 返回 a，join 取
-// body 是 !~>：允许崩，崩在边界被吸收——abort 唯一的吸收点（effects.eko abort 处），主线程 abort 仍杀程序
-// 线程的 Out 缓冲，join 时按 join 顺序吐出：main 的输出与调度无关；未 join 的在退出时按 spawn 序吐
-// 每线程能力只有 Out，不给 Fs：IO 留主线程，线程算完经 Join 回值
-// spawn / join 是运行时原语，不是用户可声明的 extern；这里只列签名
-ThreadErr: type =
-    | Aborted {msg: String}   // 线程里 abort，join 得到
+pub ThreadErr: type =
+    | Aborted {msg: Str}          // 子任务 panic，由 join 吸收
+    | Cancelled                      // 作用域取消；只会在可观察的取消路径出现
+    | ResourceLimit {what: Str}   // 深度等资源限制，与业务 Err 和内部错误区分
 
-spawn: (sp: Spawn, body: (Out) !~> a) !-> Join a
-join:  (j: Join a) !-> Result a ThreadErr
+// 运行时原语，不是用户可声明的 extern：
+// scope 从根 Spawn 派生新鲜 Scope；固定 !~>：除 body 效应外，未 join 子任务 panic 也会在边界重抛
+// 即使 body 是纯回调，也不能把 scope 窄化为 !->；join 只把已观察子任务的 panic 变成 Result
+pub Spawn.scope<a>: (sp: Spawn, body: (scope: Scope) ?-> a) !~> a
+// spawn 的子任务拿自己的新鲜 Out，不给 Fs；返回 a 与 body 的捕获环境都必须满足 Share
+pub spawn<a>: (scope: Scope, body: (o: Out) !~> a) !-> Join<a> where a: Share
+// join 幂等并缓存 Result：重复 join 不重跑任务、不重复提交输出
+pub join<a>: (j: Join<a>) !-> Result<a, ThreadErr>
 
-// 四条规则，都是静态检查：
-//   1. body 不捕获不透明类型的值（能力、Join——封闭集合）
-//   2. body 不捕获 !-> / !~> 类型的值（潜在共享 cell）；~> 可以——没共享状态，只是可能崩
-//   3. body 不捕获任何外层 var cell，读 / 写都一样；body 内自建 var 可以，携带计算前状态用不可变快照
-//      这条看捕获来源，不看捕获值的类型：直接捕获 Int cell 也拒绝，在 lowering 擦掉 cell 来源前检查
-//   4. 通信只走 Join（Ch 不要：共享 cell + 非确定性，等用例，NOTES.md 推迟清单）
-// 结果：线程间只能共享不可变数据，零拷贝；内存竞争为零
-// 调度不确定性不漏进 ->：并行只跑 ->，join 按序；任何"谁先完成谁赢"的原语必然带 bang
-// 先全 spawn 再 join：spawn 后立刻 join 会退化成串行
-// 要"捕获"一段同步代码就开线程：spawn(sp, (_): risky()).join() 得 Result，诚实地是 !->；函数边界不捕获
+// Scope 不可逃逸：不能出现在 scope 返回值（含嵌套数据）中，不能写入外层 var，也不能被返回闭包捕获。
+// 检查必须看捕获来源和外层 cell 写入，不只看返回类型表面。Scope 失效后再使用不是可依赖的运行时行为。
+// Join 可以离开 scope：正常退出已等待并回收全部任务，之后 join 仍只读缓存结果。
 
-parallel_sum: (sp: Spawn, a: [Int], b: [Int]) !-> Result Int ThreadErr =
-    ja: Join Int = spawn(sp, (_): a.sum())
-    jb: Join Int = spawn(sp, (_): b.sum())
-    x: Int <- join(ja)
-    y: Int <- join(jb)
-    Ok (x + y)
+// ---- Share：深层约束
+// 满足：不可变数据，以及捕获集递归满足 Share 的 -> / ~> 闭包。
+// 默认不满足：Out / In / Fs / Spawn / Scope / Test 等能力、Join、外层 var cell 来源、!-> / !~> 闭包。
+// 检查递归穿过 list / dict / set / tuple / record / newtype / sum / 泛型实例；不能只看值的最外层类型。
+// spawn body 内可以自建局部 var；携带计算前状态必须先复制为不可变快照。通信只走 Join，不提供 Ch。
 
-// i 仍可由外层修改，但 body 只捕获不可变快照 v，结果与调度无关
-snapshot_before_spawn: (sp: Spawn) !-> Result Int ThreadErr =
+// ---- 作用域语义
+// 正常退出：等待并回收全部子任务。已 panic 且从未 join 的任务，其 panic 在 scope 边界按 spawn 序重抛第一个。
+// 每个 panic 要么被 join 吸收成 Err，要么穿出 scope，不能静默消失。
+// body panic：先协作式取消所有子任务、执行资源清理并回收，再传播原 panic；不可抢占的 extern 长调用必须登记取消边界。
+// 输出：每个子任务的 Out 独立缓冲，运行时按 spawn 序维护提交游标；join 与 scope 退出都只能通过该游标提交。
+// 因而即使先 join 后 spawn 的任务，也不会暴露调度顺序；重复 join 不重复输出，被取消任务的缓冲丢弃。
+// 要吸收同步代码的 panic：Spawn.scope(sp, (scope): join(spawn(scope, (_): risky())))；普通函数边界仍不可捕获，scope 本身保守为 !~>
+
+parallel_sum: (sp: Spawn, xs: [Int], ys: [Int]) !~> Result<Int, ThreadErr> =
+    Spawn.scope(sp, (scope):
+        jx: Join<Int> = spawn(scope, (_): xs.sum())
+        jy: Join<Int> = spawn(scope, (_): ys.sum())
+        x <- join(jx)
+        y <- join(jy)
+        Ok (x + y))
+
+snapshot_before_spawn: (sp: Spawn) !~> Result<Int, ThreadErr> =
     var i: Int = 0
-    v: Int = i
-    j: Join Int = spawn(sp, (_): v)
-    i = 1
-    join(j)
+    v: Int = i                       // 不可变快照
+    Spawn.scope(sp, (scope):
+        j: Join<Int> = spawn(scope, (_): v)
+        i = 1                        // scope body 在当前任务运行，可以是 writer；子任务只捕获 v
+        join(j))
 
 // ---- 检查器会说
-// spawn(sp, (_): o.println(...))
-//   错误：spawn 的闭包捕获了能力 Out。每线程拿自己的 Out
+// spawn(scope, (_): o.println(...))
+//   错误：body 捕获能力 Out；能力不满足 Share。每个子任务使用自己的参数 Out
 // c: () !-> Int = ...
-// spawn(sp, (_): c())
-//   错误：spawn 的闭包捕获了 !-> 值 c（可能是共享状态）
-// race: (sp: Spawn) !-> Result Int ThreadErr =
+// spawn(scope, (_): c())
+//   错误：body 捕获 !-> 闭包 c；不纯闭包不满足 Share
+// {box} / [callback] / 泛型 a 内部含能力、cell 或不纯闭包
+//   错误：Share 递归检查字段、元素、闭包环境和泛型实例，外层写成 record / list / a 不能绕过
+// race: (sp: Spawn) !~> Result<Int, ThreadErr> =
 //     var i := 0
-//     j := spawn(sp, (_): i)
-//     i = 1
-//     join(j)
-//   错误：spawn body 直接捕获外层 var cell i；i 的表面类型是 Int 也不能绕过。先写 v := i，再捕获 v
+//     Spawn.scope(sp, (scope):
+//         j := spawn(scope, (_): i)
+//         i = 1
+//         join(j))
+//   错误：子任务直接捕获外层 cell i；先写 v := i，再捕获 v
+// escape: (sp: Spawn) !~> Scope = Spawn.scope(sp, (scope): scope)
+//   错误：Scope 不能离开作用域；写入外层 var 或返回捕获 Scope 的闭包也同样拒绝
+// forward: (scope: Scope) !-> Join<Join<Int>> = spawn(scope, (_): spawn(scope, (_): 1))
+//   错误：子任务捕获 Scope，且 Join 不是 Share；Scope / Join 都不能跨任务传递
 
-// ---- 测试能力：Test
-// test_x: test = body ≡ test_x: (t: Test) !~> () = body。Test 是运行时的不透明能力，满足 extern.eko 三条规则
-Test: type = extern
-Test.out:   (t: Test) !-> Out   = extern "eko_test_out" noabort      // 捕获输出
-Test.fs:    (t: Test) !-> Fs    = extern "eko_test_fs" noabort       // 内存实现
-Test.spawn: (t: Test) !-> Spawn = extern "eko_test_spawn" noabort    // 串行调度器
-// fake 是同一类型的另一个能力实例（另一张 vtable），Fs.open 的 extern 不变；没有 Ch 就没有可观察的非确定性
-// 不用 t 的测试一字不改。运行时把每个 test 放进线程边界：一个 assert 失败只杀那个测试
+// ---- 测试能力
+// test_x: test = body ≡ 以 Test 能力运行、允许世界效应和 panic 的测试
+pub Test: type = extern
+pub Test.out: (t: Test) !-> Out = extern "eko_test_out" noabort
+pub Test.fs: (t: Test) !-> Fs = extern "eko_test_fs" noabort
+pub Test.spawn: (t: Test) !-> Spawn = extern "eko_test_spawn" noabort
+// fake 是同一能力类型的另一实例（另一张 vtable），普通代码不修改即可替换。
+// 每个测试在独立任务边界运行：assert / panic / ResourceLimit 只使当前测试失败，其余测试继续，最后统一报告。
+// 测试里的并发仍走 Spawn.scope；确定性由结构化回收和输出提交游标保证，不依赖真实调度运气。
 
 // ---- 入口
-// 这里要 Out 和 Spawn
-main: (o: Out, sp: Spawn) !-> () =
+main: (o: Out, sp: Spawn) !~> () =
     case parallel_sum(sp, [1, 2, 3], [4, 5]):
         Ok n  -> o.println("{n}")
         Err e -> o.println("{e}")
 
 // ---- 测试
-test_par_map: test = assert([1, 2, 3].par_map((x): x * 2) == [2, 4, 6])   // 结果与调度无关
+
+test_par_map: test = assert([1, 2, 3].par_map((x): x * 2) == [2, 4, 6])
 
 test_spawn: test =
-    sp: Spawn = t.spawn()                       // 串行调度器
+    sp: Spawn = t.spawn()
     case parallel_sum(sp, [1, 2, 3], [4, 5]):
         Ok n  -> assert(n == 15)
         Err _ -> abort("should be Ok")
+
+test_join_idempotent: test =
+    sp: Spawn = t.spawn()
+    r := Spawn.scope(sp, (scope):
+        j: Join<Int> = spawn(scope, (_): 21 * 2)
+        a <- join(j)
+        b <- join(j)                 // 同一缓存结果，不重跑、不重复输出
+        Ok (a + b))
+    assert(r == Ok 84)
 
 test_spawn_snapshot: test =
     sp: Spawn = t.spawn()

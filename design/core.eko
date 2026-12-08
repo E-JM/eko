@@ -1,9 +1,10 @@
-// core.eko — 语言保证与 stdlib 孪生
-// 结构：TCO -> Int -> 持久化 list -> String -> 内存 -> traverse -> 孪生 -> dict 序 -> 入口 -> 测试
-// 错误与 <- 见 errors.eko；上行图、UFCS 见 types.eko；String 语义见 tour.eko
+// core.eko — 语言保证：求值、数值、持久化数据、dict / set、语义边界
+// 本文件是新设计文档：语法按 design/README.md 总纲书写，不要求被当前编译器接受；真实支持状态以 spec/support.md 为准
+// 结构：TCO -> Int -> Float -> 幂与负指数 -> 持久化数据 -> Str -> traverse -> 孪生 -> dict / set -> 运行时边界 -> 检查器会说 -> 入口 -> 测试
+// 错误与 <- 见 errors.eko；上行图、UFCS、内建约束（Eq / Hash / Show / Share）见 types.eko；Str 语义见 tour.eko
 
 // ---- 尾递归保证
-// 没有 while；累加器当参数，递归调用在尾位置
+// 没有 while；累加器当参数，递归调用在尾位置。-> 不保证终止（README 2.5）：TCO 保证的是尾递归不吃栈，不是总会停
 
 count_down: (n: Int, acc: Int) -> Int =
     if n == 0: acc else: count_down(n - 1, acc + 1)
@@ -12,67 +13,105 @@ sum_to_from: (i: Int, n: Int, acc: Int) -> Int =
     if i > n: acc else: sum_to_from(i + 1, n, acc + i)
 sum_to: (n: Int) -> Int = sum_to_from(1, n, 0)
 
-// ---- Int 任意精度
-// 不溢出；+ - * 仍是纯的
+// ---- Int：任意精度、向零截断
+// 不溢出；+ - * 与合法指数的 ^ 仍是纯的
+// / 与 % 向零截断（不是向下取整），余数符号跟被除数；恒等式 a == b * q + r（q = Int.div(a, b)，r = Int.rem(a, b)，b ≠ 0）
+//   Int.div(7, 2)    = Ok 3      Int.rem(7, 2)    = Ok 1
+//   Int.div(0-7, 2)  = Ok (0-3)  Int.rem(0-7, 2)  = Ok (0-1)   // 向零：商不是 0-4，余数不是 1
+//   Int.div(7, 0-2)  = Ok (0-3)  Int.rem(7, 0-2)  = Ok 1       // 余数符号只看被除数
+// 除零：/ 与 % 中止（~>）；孪生给 Err DivByZero / RemByZero（IntErr 见 errors.eko）
 
 big: Int = 9223372036854775807                       // i64 最大值，在这里只是个普通数
 factorial: (n: Int) -> Int = if n <= 1: 1 else: n * factorial(n - 1)
 
-// ---- 持久化 list
-// [a] 是 RRB 式树（节点缓存子树大小），不是链表：xs[i] / xs.get(i) O(log n)，xs ++ [x] 均摊 O(1)，xs[a:b] O(log n)；从 n 往下 append，结果是降序
+// ---- Float：IEEE-754 binary64
+// Float 的 / 是 IEEE 除法：不中止，不染 ~>，也没有孪生（没有可恢复的失败）
+//   1.0 / 0.0 是 +inf，0.0 / 0.0 是 NaN；NaN 静默传播，显式转换处才拦截（Float.round 给 None）
+// == 是 IEEE 相等：NaN != NaN（x == x 可为 False），-0.0 == 0.0；Eq 不承诺数学等价关系律（types.eko 约束节）
+// Float 不满足 Hash：不能当 dict / set 键（types.eko 约束节）
+// Int 与 Float 之间没有隐式边：混合运算与比较都要显式 Float.from_int
+half_f: (x: Float) -> Float = x / 2.0               // 纯：Float 的 / 不中止
+
+// ---- 幂与负指数
+// x ^ n：右结合、比 * 紧；指数是 Int（次数是计数）；x ^ 0 == 1
+// 非负静态 Int 字面量指数：不中止，不用孪生；静态负字面量对 Int 底在检查期直接拒绝
+// 变量指数分底数：
+//   Int 底：负指数结果不是整数 → 中止（~>）；孪生 Int.pow: (Int, Int) -> Result<Int, IntErr>，负指数给 Err (NegativeExponent k)
+//   Float 底：负指数按 IEEE 取倒数，x ^ (0 - n) == 1.0 / (x ^ n)，不中止（pow_f 声明 -> 合法）
+pow_int: (x: Int, k: Int) -> Result<Int, IntErr> = Int.pow(x, k)
+pow_f: (x: Float, k: Int) -> Float = x ^ k
+
+// ---- 持久化数据
+// 语言保证只有两条：数据不可变；所有"修改"（++ with remove 切片）返回新值，旧值不变
+// 表示与复杂度（RRB 式树、节点缓存子树大小、均摊 O(1) 追加等）是运行时实现文档的目标，不是语言语义；程序不能依赖表示细节
+// 从 n 往下 append，结果是降序
 build: (n: Int, acc: [Int]) -> [Int] =
     if n == 0: acc else: build(n - 1, acc ++ [n])
 
-// ---- String
-// 语义在 tour.eko（标量值序列、按码点索引、== 按码点）；这里定表示与复杂度，与 [a] 同族
-// RRB 式树，叶是 UTF-8 字节；节点缓存字节数与码点数（[a] 只缓存元素数，多出一个字段）
-// 为什么是树：平铺下非 ASCII 的 get(i) 要从头扫，快慢看访问模式（实现可从平铺起步，NOTES.md「String 表示」）；u32 叶费内存、边界上要转码
-// 光标就是 (String, Int)，不另给光标类型：s[i] / s.get(i) 按码点数下行 O(log n)，叶内再扫常数个字节；json.eko 全程如此
-// s ++ t 复制一条脊 O(log n)；s ++ "{c}" 同 xs ++ [x] 均摊 O(1)；s.length() O(1)；s[a:b] O(log n)，是新串不是视图
-// == 先比根上两个数，再按字节锁步比（不逐叶 memcmp：多叶串的叶边界随构造史变）；UTF-8 字节相等 ⟺ 码点相等，< 按码点序白送
-// 短串（≤ 一个叶）就是头部 + 平铺 UTF-8：字面量、dict 键、REPL 的词全在这一档——零间接，hash / memcmp 走字节，过 FFI 就是给指针（extern.eko）
-// 实现注记：字面量驻留，== 先比指针，哈希编译期算好存常量池；dict / set 插入时算一次存键旁
-
-// ---- 内存
-// 引用计数，不移动：指针稳定，extern 借用期（extern.eko）内不失效；计数原子还是每线程缓冲是实现细节
-// 计数为 1 就地（take）不是承诺：复杂度只按持久化结构的上界算，不依赖调用方看不见的持有情况（String 节的 ++ 不靠它）
-// 初版没有 cycle collector，并容忍引用环泄漏：不宣称所有不可达对象都会及时回收
-//   闭包捕获 var cell，再存进同一个 cell 就能成环：var f: () !-> () = (): ()；f = (): f()
-//   读 cell 的闭包标 !-> 只保证纯性，不会消环；spawn 禁捕获 cell 也不阻止单线程成环，三个规则各管一件事
-//   不额外禁止闭包存进 var；若未来要求无环泄漏，再单独决定保守静态禁令或 cycle collector
+// ---- Str
+// 语义（tour.eko）：Unicode 标量值序列，按码点索引，== 按码点；没有字素簇索引
+// 表示与复杂度（UTF-8 叶、缓存字节数与码点数、短串平铺、字面量驻留）同样是运行时实现文档，不是语义
+// 光标就是 (Str, Int)，不另给光标类型；s.get(i) -> Option<Char> 判 EOF（json.eko 全程如此）
 
 // ---- traverse
-// 一个失败整体 Err；效应跟随回调；错误类型就是回调的 e，透传靠协变（types.eko 上行节）
-traverse_from: (xs: [a], i: Int, acc: [b], f: (a) ?-> Result b e) ?-> Result [b] e =
+// 一个失败整体 Err；效应跟随回调；错误类型就是回调的 e，透传靠协变（types.eko 检查位上行节）
+traverse_from<a, b, e>: (xs: [a], i: Int, acc: [b], f: (a) ?-> Result<b, e>) ?-> Result<[b], e> =
     case xs.get(i):
         None   -> Ok acc
         Some x ->
             y <- f(x)
             traverse_from(xs, i + 1, acc ++ [y], f)
 
-traverse: (xs: [a], f: (a) ?-> Result b e) ?-> Result [b] e = traverse_from(xs, 0, [], f)
+traverse<a, b, e>: (xs: [a], f: (a) ?-> Result<b, e>) ?-> Result<[b], e> = traverse_from(xs, 0, [], f)
 
-parse_all: (ss: [String]) -> Result [Int] IntErr = ss.traverse((s): Int.parse(s))    // IntErr 见 errors.eko
+parse_all: (ss: [Str]) -> Result<[Int], IntErr> = ss.traverse((s): Int.from_str(s))    // IntErr 见 errors.eko
 
 // ---- 孪生
 // 规则：每个会中止的 stdlib 函数都有 total 孪生。abort 不在函数边界捕获（effects.eko），恢复只能走孪生
-//   /     ↔ Int.div     -> Result Int IntErr
-//   %     ↔ Int.rem     -> Result Int IntErr
-//   xs[i] ↔ xs.get(i)   -> Option a
-//   s[i]  ↔ s.get(i)    -> Option Char
-//   head  ↔ first       -> Option a
-// 切片不在表里：xs[a:b] / s[a:b] 两端 clamp，不中止；xs[a:b] 给所有 [a]，不是 String 专属
+//   Int /        ↔ Int.div     -> Result<Int, IntErr>
+//   Int %        ↔ Int.rem     -> Result<Int, IntErr>
+//   Int ^ 负指数 ↔ Int.pow     -> Result<Int, IntErr>
+//   xs[i]        ↔ xs.get(i)   -> Option<a>
+//   s[i]         ↔ s.get(i)    -> Option<Char>
+//   head         ↔ first       -> Option<a>
+// 不在表里的：切片 xs[a:b] / s[a:b] 两端 clamp，不中止，给所有 [a]；Float 的 / 与 Float 底的 ^ 是 IEEE，不中止
+// tuple 索引只收经元数验证的静态非负字面量，合法 t[0] 是纯的，越界 / 动态索引在编译期拒绝，也不需要 Option 孪生
 // 负下标与 [] 一致：s.get(-1) 是倒数第一个（空串 None），xs.get(-1) 同；None 只落在 [] 会中止的地方
 
-string_twins: (s: String) -> String =
+string_twins: (s: Str) -> Str =
     "{s[0:100]}, {s.get(0)}, {s.get(100)}, {s[-3:100]}"     // 全部 ->，可在纯函数里用
 
-// ---- dict 迭代序：插入序，保证
-scores: #{String: Int} = #{"b": 2, "a": 1, "c": 3}
+// ---- dict / set：顺序与相等
+// 键 / 元素必须满足 Hash（types.eko 约束节）
+// 迭代、keys / values 保插入序——这是保证；相等与顺序无关：#{"a": 1, "b": 2} == #{"b": 2, "a": 1}
+// 更新已有键保留首次位置；删除后重新插入移到末尾
+// 字面量重复键：后者取值、保留首次位置；set 重复元素保留首次位置
+scores: #{Str: Int} = #{"b": 2, "a": 1, "c": 3}
+
+// ---- 运行时边界
+// 语言语义不规定 RC、RRB、移动 / 不移动 GC、是否允许引用环泄漏（README 2.11）：这些属于运行时实现文档
+// 语义层面只有：不可变与持久化（上节）、-> 的透明性（effects.eko）、结构化并发下无数据竞争（thread.eko）
+// 旧版写在这里的"引用计数、不移动、初版容忍闭包 + var 引用环泄漏"全部降为实现现状描述，不再是语言承诺；
+// 未来提供无环泄漏保证或改 GC，都不算改语言
+
+// ---- 检查器会说
+// at: (xs: [Int], i: Int) -> Int = xs[i]
+//   错误（效应，xs[i] 处）：[] 可能中止。用 xs.get(i)，或声明 ~>
+// pow_bad: (x: Int, k: Int) -> Int = x ^ k
+//   错误（效应，^ 处）：Int 变量指数可能为负，会中止。用 Int.pow，或声明 ~>
+// x: Int = 2 ^ -1
+//   错误（静态指数，-1 处）：Int 没有负整数指数结果；这里不是运行时 panic。要 total 转换写 Float.from_int，或显式处理 Int.pow
+// table: #{Float: Str} = #{}
+//   错误（约束，键类型处）：Float 不满足 Hash，不能当 dict 键（types.eko 约束节）
+// sum2: (a: Int, b: Float) -> Float = a + b
+//   错误（类型，+ 处）：Int 与 Float 之间没有隐式转换；写 Float.from_int(a) + b
+// assert(x == x)，x: Float
+//   警告（IEEE，== 处）：Float 的 == 是 IEEE 相等，NaN 不等于自己；这不是恒真式
 
 // ---- 入口
 main: (o: Out) !-> () =
     o.println("{count_down(1000000, 0)}, {sum_to(100000)}, {factorial(25)}")
+    o.println("{Int.div(0 - 7, 2)}, {Int.rem(0 - 7, 2)}, {pow_int(2, 0 - 1)}, {pow_f(2.0, 0 - 1)}")
     scores.each((k, v): o.println("{k}: {v}"))
 
 // ---- 测试
@@ -84,6 +123,32 @@ test_tco: test =
 test_bignum: test =
     assert(big + 1 == 9223372036854775808)
     assert(factorial(25) == 15511210043330985984000000)
+
+// 向零截断与余数符号
+test_div_rem_trunc: test =
+    assert(Int.div(7, 2) == Ok 3)
+    assert(Int.rem(7, 2) == Ok 1)
+    assert(Int.div(0 - 7, 2) == Ok (0 - 3))      // 向零：不是 0 - 4
+    assert(Int.rem(0 - 7, 2) == Ok (0 - 1))      // 余数符号跟被除数
+    assert(Int.div(7, 0 - 2) == Ok (0 - 3))
+    assert(Int.rem(7, 0 - 2) == Ok 1)
+    assert(0 - 7 == 2 * (0 - 3) + (0 - 1))       // 恒等式 a == b*q + r
+
+// IEEE：除法不中止、NaN、-0.0、负指数取倒数
+test_float_ieee: test =
+    nan: Float = 0.0 / 0.0
+    assert((nan == nan).not())                   // IEEE 相等：NaN 不等于自己
+    assert(1.0 / 0.0 == 2.0 / 0.0)               // +inf == +inf
+    assert(0.0 * (0.0 - 1.0) == 0.0)             // -0.0 == 0.0
+    assert(half_f(5.0) == 2.5)
+    assert(pow_f(2.0, 0 - 2) == 0.25)            // Float 底负指数：1.0 / (2.0 ^ 2)
+
+test_pow: test =
+    assert(pow_int(2, 10) == Ok 1024)
+    case pow_int(2, 0 - 1):
+        Ok _                    -> abort("负指数应给 Err")
+        Err (NegativeExponent k) -> assert(k == 0 - 1)
+        Err _                   -> abort("错误类别应是 NegativeExponent")
 
 test_list: test =
     assert(build(100000, []).length() == 100000)
@@ -108,7 +173,16 @@ test_twins: test =
     assert([1, 2].get(-1) == Some 2)
     assert("".get(-1) == None)
 
+// 插入序是迭代序的保证；相等与顺序无关
 test_dict_order: test =
-    var ks: [String] = []
+    var ks: [Str] = []
     scores.each((k, _): ks = ks ++ [k])            // 闭包写外层 var → !；test 允许
     assert(ks == ["b", "a", "c"])
+
+test_dict_set_semantics: test =
+    assert(#{"a": 1, "b": 2} == #{"b": 2, "a": 1})                     // 相等与顺序无关
+    assert(#{1, 2} == #{2, 1})
+    assert(scores.with(#{"a": 99}).keys() == ["b", "a", "c"])          // 更新保留首次位置
+    assert(scores.remove("b").with(#{"b": 4}).keys() == ["a", "c", "b"])  // 删后重插移到末尾
+    assert(#{"a": 1, "a": 2} == #{"a": 2})                             // 重复键：后者取值、保留首次位置
+    assert(#{3, 1, 2, 1} == #{3, 1, 2})                                // set 重复元素保留首次位置

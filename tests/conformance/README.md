@@ -1,57 +1,120 @@
-# 一致性测试来源登记
+# 一致性测试来源与迁移登记
 
-PLAN 8.2：现有 `.eko` 文件里每条“检查器会说”至少对应一个测试，每个 `test_*` 是语言一致性用例。
-MVP 子集还跑不了这些文件（见 `spec/support.md`），先把来源登记在这里，随里程碑逐条转成测试：
+本目录登记 `design/` 中的规范示例如何转成自动化测试。
 
-| 来源 | 内容 | 转化到 |
+## 1. 三类材料不能混淆
+
+- **设计来源**：`design/` 根目录下的核心文件。已采用普通静态类型参数、模块封装和结构化并发；自定义泛型不变，不开放 `in` / `out`。
+- **推迟提案**：`design/proposals/`。量纲等方案不是当前一致性目标，没有活跃实施里程碑。
+- **当前实现验收**：`examples/`、`tests/*.rs` 和 `spec/`。当前仍是 M0–M7 的旧表面语法子集，其中的旧式用户类型方差推断不是新版承诺。
+
+因此：
+
+- 当前 `examples/m*.eko` 通过，不代表新版 `design/*.eko` 已通过。
+- 新版设计文件被旧 parser 拒绝，不能用修改设计回旧语法的方式“修复”。
+- 每个里程碑按 `PLAN.md` 迁移实现、`spec/` 和测试；`spec/support.md` 只登记真实可运行能力。
+
+## 2. 设计来源与目标里程碑
+
+| 来源 | 一致性内容 | 主要转化阶段 |
 |---|---|---|
-| `design/tour.eko` 各节 + `test_*` | 绑定、类型、函数、容器、运算与索引、Char 与 String、控制流 | M1–M3：`src/parser.rs`、`src/check.rs`、`src/vm.rs` 的单元测试 |
-| `design/tour.eko` 模块节、`design/todo.eko` `import json` | 文件模块、裸名 / 限定名、使用点歧义、导入环、入口与测试归属、构造器和方法归属 | M7a：`tests/m7a.rs`、`src/module.rs` 与 `src/driver.rs` 的收集测试；链接名检查随 M9 extern 接入 |
-| `design/core.eko` `test_tco` `test_bignum` | 尾递归保证、任意精度 | M2：`ints_are_arbitrary_precision`；M3a：`tail_calls_reuse_the_frame` |
-| `design/core.eko` `test_build`、持久化 list 节 | `++` 不修改原 list、数据值跨尾调用传递 | M3b：`list_concat_is_persistent`、`data_flows_through_closures_and_tail_calls`、`tco_with_data_beyond_depth_limit_and_data_thunk_caches_once` |
-| `design/core.eko` 孪生节 | `/` `%` `[]` 的 total 孪生 | M4 |
-| `design/types.eko` “检查器会说”与声明顺序节 | `==` 两边互不上行、参数类型不符、裸 lambda 不是 newtype、`var` 装不回、混合字面量、后声明类型 / 值的不同规则 | M6：`tests/m6.rs`；M7c：`assignment_is_invariant_but_initializer_can_upcast`；另覆盖 `test_newtype` / `test_upcast` / `test_ufcs` 的可运行核心 |
-| `design/effects.eko` “检查器会说” | 固定效应 / `?` / `var` / 资源诊断与警告 | M4；M7b：`tests/m7b.rs` 覆盖固定箭头、过宽警告、Out / In / Fs、FsErr 平铺、Result 丢弃与资源关闭；M7c / M7d 覆盖 cell 捕获与全部规范 `?` 用例 |
-| `design/errors.eko` | 和类型、只平铺、按组匹配 | M4；M6：`flattened_errors_*`、`typed_group_patterns_*`、`ordinary_constructors_*` 与 UFCS 组合子测试 |
-| `design/extern.eko` | 三条信任边界 | M9 |
-| `design/thread.eko` | 结构化并发、测试能力 | M9 |
-| `design/units.eko`、`design/trip.eko` | 量纲 | M8 |
-| `design/json.eko`、`design/todo.eko` | 综合程序 | 最终验收 |
+| `design/tour.eko` | 新静态参数、绑定、数据、容器、控制流、显式插值、尾随逗号 | M8–M10 |
+| `design/core.eko` | TCO、Int / Float、持久化数据、String、dict / set、数值边界 | M9–M10；性能部分 M15 |
+| `design/types.eko` | 静态参数、alias / opaque、上行、多上界、内建方差、自定义泛型不变、公开约束、UFCS | M8–M9 |
+| `design/effects.eko` | 固定箭头、?、var cell、`<-`、资源所有退出路径 | M8–M9；完整资源 M13 |
+| `design/errors.eko` | 错误 ADT、平铺、分组匹配、跨模块错误 | M9 |
+| `design/proposals/` | 量纲等推迟提案 | 不进入当前一致性套件；重启提案时另立阶段 |
+| `design/extern.eko` | pure / noabort / borrow / retain / reentrant、能力和 ABI | M13 |
+| `design/thread.eko` | Share、结构化作用域、幂等 join、取消、确定性输出 | M14 |
+| `design/json.eko` | 严格 JSON number、Unicode、深度限制、序列化 | M9–M10 |
+| `design/todo.eko` | JSON 持久化、纯命令层、IO 壳和 REPL | M10、M13–M14 |
+| `design/core.eko` 表示目标 | list / String / dict 性能和表示替换 | M15，使用基准与差分测试 |
 
-规则（PLAN 8.2）：错误示例必须因**指定原因**失败（断言错误码与位置，不是“任意错误”）；
-警告示例产生警告但继续编译；“通过”示例必须编译并执行；不能只断言“编译器返回了错误”。
+## 3. 转化规则
 
-## 现在就能跑的子集
+每条设计示例必须按以下方式转化：
 
-`examples/mvp.eko` 与 `examples/bignum.eko` 是从设计里抽出来的最小片段：
-`double(21) == 42`（`design/types.eko` `test_arrow_omit`）、`big + 1 == 9223372036854775808`（`design/core.eko` `test_bignum`）。
-`examples/functions.eko` 覆盖 M3a：`apply((n): n * 2, 21) == 42` 与 `apply_to`（`design/types.eko` 参数位）、
-函数类型值绑定、闭包捕获与 `count_down(1000000, 0)` 的真尾调用（`design/core.eko` 尾递归保证）。
-`examples/data.eko` 覆盖 M3b：tuple / list / record、Char 码点比较、字符串插值、String / list `++`、
-结构相等，以及数据值经过闭包、记录字段与尾调用；对应 CLI 端到端测试与各层单元测试。
+1. **正例**：检查通过；可执行示例还要验证运行结果或输出。
+2. **负例**：在 codegen 前拒绝，断言指定错误类别、主 Span、相关约束来源和关键原因。
+3. **警告**：验证严重级别、位置和建议，同时确认仍可按设计继续编译。
+4. **运行时 panic**：与静态错误、业务 Err、资源限制和编译器内部错误区分。
+5. **并发例**：至少用串行与另一个合法调度验证确定性，不能依赖 sleeps 或调度运气。
+6. **FFI / 资源例**：覆盖 Ok、Err、panic、取消和关闭失败，不只验证 happy path。
+7. **性能目标**：使用可重复基准，不能用“最终返回了正确值”冒充复杂度验证。
 
-`examples/m6.eko` 与 `tests/m6.rs` 覆盖 M6：`Meters` / `Feet` / `Op`、泛型 newtype、
-表示边和裸变体边、用户方差与函数参数安全、随 scheme 传播的约束、`<-` 错误平铺、
-类型分组及穷尽性、UFCS 候选与警告、`abs` 保牌子、list 高阶组合子和保牌子 `with`。
-原 `design/types.eko` / `design/errors.eko` 文件仍含 `Out`、`test`、dict 等后续特性，因此这里验收的是
-逐条提取的语义用例，不宣称两个完整设计文件已经通过。
+不得只写：
 
-`examples/m7a/` 与 `tests/m7a.rs` 覆盖 M7a：直接 import、裸名和限定名、使用点歧义、不再导出、
-导入环与钻石依赖、跨模块泛型 / newtype / 错误平铺 / UFCS、同名类型身份、方法归属、根模块入口、
-可达 `test_*` 收集，以及静态诊断和运行时 panic 的跨文件定位。`test` 糖与 `eko test` 仍待后续能力。
+```text
+assert compiler exited with any error
+```
 
-`examples/m7b/` 与 `tests/m7b.rs` 覆盖 M7b：四种固定箭头、过宽声明警告、入口根能力按类型注入、
-`Out.println`、`In.readline` 的 EOF / 空行 / 坏 UTF-8 行为、`Fs.open`、`File.read` / `write`、
-`FsErr` 构造器与平铺、`File.with` / `Fs.with_open` 的 Ok / Err 关闭语义，以及不透明能力的负例。
-另回归 `<-` 的成功类型独立规则（`design/effects.eko` 资源包装依赖它）。`?` 效应多态与局部 `var` 见下两节。
+必须证明它是因为设计指定的那条规则而失败。
 
-`examples/m7c.eko` 与 `tests/m7c.rs` 覆盖 M7c：`local_state`、局部读写保持纯、持久化快照、
-`=` / `+=`、var 不泛化与赋值不变性、尾调用、不可变 / 未定义目标、顶层 var 拒绝，以及 NOTES 的
-`demo`、reader / writer 纯性反例、嵌套 writer、HOF 写回调、不可变快照和 RC 自环正例。捕获外层 var
-已开放：reader 创建纯、调用为 `!->`，writer 创建与调用都为 `!->`。spawn 的 `race` 专项仍归 M9，
-resolver 已保留直接 cell 捕获来源；初版 RC 按设计容忍环泄漏。
+## 4. 必须优先落地的最小回归
 
-`examples/m7d.eko` 与 `tests/m7d.rs` 覆盖 M7d：签名内 `?` 绑定、scheme 新鲜实例化、SCC 递归 `each`、
-`pass` / `compose` / `twice` / `both` / `apply`、多个回调效应并集（含 pure 在前）、局部别名独立实例化、
-`each_then_print` / `print_table` 的嵌套效应表达式、`map_div` 的中止并集，以及未绑定 `?`、type 声明
-禁用 `?`、非规范 `!?~>` 和过宽箭头警告。效应在 codegen 前擦除，运行时结果与固定箭头参考一致。
+### 类型与公开 API
+
+- 两个上界 `Left` / `Right` 互不上行，但 `IntErr` 同时是二者子类型时，`a = IntErr` 必须可行。
+- 自定义泛型 phantom 参数同样不变，不能由旧式方差推断变成双变。
+- pub 函数体修改不能无声改变公开静态参数、效应或约束。
+- opaque 表示不能在定义模块外构造、匹配或上行。
+- `var` / cell 不允许借协变写回较宽类型。
+
+### 数值与表面语法
+
+- `->` 示例中的 `%` / list / String 动态索引必须使用 total 孪生或改标 `~>`；tuple 只开放经元数验证的静态索引。
+- Int 负数除法 / 余数、负指数和 Float NaN / inf / ±0 使用固定真值表。
+- `"{ name }"` 是插值，`"\{name}"` 是字面文本。
+- 多行尾随逗号不改变元素或字段顺序。
+
+### 内建协变与自定义泛型
+
+- `Pair<Meters>` 不能上行到 `Pair<Int>`，即使 Pair 的字段都是只读的。
+- 内建 `[Meters]` 仍可按上行图用作 `[Int]`，协变不会穿过自定义 Pair。
+- `var` / cell 不允许借协变写回较宽类型。
+- 类型声明体变化不能自动给公开自定义泛型增加上行关系。
+
+### JSON 与容器
+
+- `1+2`、残缺指数、前导零等无效 JSON number 在解析期拒绝。
+- 超深输入给规定的 Syntax 错误，不依赖 VM 栈上限。
+- dict / set 相等忽略顺序；迭代保插入序；重复键后者取值并保留首次位置。
+
+### Share、任务与资源
+
+- `{out: Out}`、`[() !-> ()]`、泛型实例化为能力和闭包捕获 cell 都不能绕过 Share。
+- 第二次 join 返回缓存结果，不重新执行任务、不重复提交输出。
+- 正常 scope 退出等待任务；父 panic 先取消并回收；已 panic 任务按规范在边界传播。
+- File 回调 Ok、Err、panic、取消路径全部关闭；close / flush 失败不可静默变成 Ok。
+
+## 5. 当前仍可运行的实现验收
+
+在新版迁移开始前，以下旧语法示例属于当前编译器回归基线：
+
+```text
+examples/mvp.eko
+examples/bignum.eko
+examples/functions.eko
+examples/data.eko
+examples/m4.eko
+examples/m5.eko
+examples/m6.eko
+examples/m7a/
+examples/m7b/
+examples/m7c.eko
+examples/m7d.eko
+```
+
+M8 起逐步把它们迁移为 `<...>` 静态参数和新的表面语法。迁移后应保留同样的运行时验收，不允许只留下 parser 测试。
+
+## 6. 每阶段登记要求
+
+完成一个设计切片后，同时更新：
+
+- 对应自动化测试；
+- `spec/grammar.md`（若表面语法变化）；
+- `spec/mvp.md` 的实际行为与限制；
+- `spec/support.md` 的状态和设计文件通过情况；
+- 本文件中的剩余来源与特殊限制。
+
+如果设计尚未实现，状态保持“未支持”或“部分支持”，不得因为规范已经写完就标成“已支持”。

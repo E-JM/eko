@@ -1,0 +1,273 @@
+// units.eko — 推迟提案：以 Dim kind 为静态索引的单位 / 量纲标签代数
+// 状态：非核心提案，没有活跃实施里程碑，不属于当前语言规范或第一版完成定义。
+// 当前语言使用普通 Int / Float 和 newtype / opaque type；只有真实用例证明需要后才重新评估本文件。
+// 规则一句话：量纲式归一化后是底量纲的整数指数向量，全部规则是等式——没有子类型、没有白名单；量纲编译期擦掉，运行时是裸数
+// 模型边界：这是单位 / 量纲标签代数——Meter 与 Foot 是不同的底标签，Meter / Foot 不自动归一为 1；
+//   它不区分"物理量纲"和"单位比例"，换算永远是显式数值计算
+// 结构：kind 与声明 -> 字面量 -> 源与 raw -> 运算 -> 幂 ^ -> 换算 -> 泛型与求解 -> mixed kind -> extern -> Int 族 -> 叠牌子 -> 擦除与显示 -> 检查器会说 -> 入口 -> 测试
+// types.eko 的 Meters 是 Int 上的牌子，这里的 Meter 是底量纲；文件 = 模块，重名无妨。核心类型规则见 ../types.eko
+
+// ---- kind 与声明
+// 两种 kind：Type 和 Dim。静态参数统一写 <>（README §2.2），kind 在声明处标注，不由大小写或用法推断
+//   Meter: dim                 新底量纲：dim 是 kind 记号，Meter 从此只能进 <>，不是值的类型
+//   Speed: dim = 量纲式         透明同义，处处展开成指数向量；必须透明——v * t 要得 Float<Meter>，
+//                              Speed * Second 得展开成 (Meter / Second) * Second；是牌子就接不上
+//   Balance: type = Int<Cent>  newtype 牌子，见 types.eko 和下面"叠牌子"
+// 所有同义定义无环（dim 同义和 type alias 一样）：A: dim = B / Second 配 B: dim = A * Second 在收集声明时拒绝
+// 量纲式只含底量纲、量纲变量、1、*、/ 和有符号静态整数指数 ^ n
+Meter: dim
+Second: dim
+Foot: dim
+Kg: dim
+Speed: dim = Meter / Second
+Accel: dim = Meter / Second ^ 2
+Hz: dim = 1 / Second
+Joule: dim = Kg * Meter ^ 2 / Second ^ 2
+// 同维不同义的两个概念就声明两个底量纲（USD / EUR、Hz / Baud），代价是不再和别的量纲连算
+// 指数向量：* 相加，/ 相减，^ 乘系数，空向量是 1；Float ≡ Float<1>，Int ≡ Int<1>
+
+// ---- 字面量
+// 裸字面量（不带源、不带注解的数字）的量纲由所在位置唯一决定，一张表，没有第二种读法：
+//   位置                                                  取得的量纲
+//   1 一般检查位：注解绑定、函数实参、声明返回的体、         期望类型 Float<u> / Int<u> 的 u
+//     构造器实参、with 字段值、case 分支
+//   2 +、-、==、!=、<、>、<=、>= 的操作数                  另一边的量纲：外层期望或另一边已有的量纲传过来；
+//                                                         两边都没有来源（纯推断位）⇒ 1
+//   3 *、/ 的操作数                                        恒为 1：不跟另一边，也不接外层期望（1 * u = u，结果不受影响）
+//   4 := 的右边本身是裸字面量                               恒为 1——推断位没有期望可传；右边是运算时按行 2 / 行 3
+// 推论的四个例子：
+//   m: Float<Meter> = 3.0        行 1：3.0 取 Meter
+//   x := 3.0                     行 4：x 是 Float；要量纲就写源 x := Meter 3.0，或加注解
+//   x: Float<Meter> = 3.0 + 4.0  行 1 的期望经行 2 传进 + 的两边，和是 Float<Meter>
+//   e: Float<Joule> = 0.5 * mass * v   行 3：0.5 恒为 1，积是 Kg * Meter / Second，少乘一个 v 就报（F# 的洞堵在这里）
+m: Float<Meter> = 3.0
+t: Float<Second> = 2.0
+mass: Float<Kg> = 1.5
+v: Float<Speed> = 10.0
+
+// ---- 源与 raw
+// 源：量纲名放构造器位（Meter 3.0 或 Meter(raw)），恒等注入，只收无量纲数，载体跟参数走——给 extern / parse 出来的裸数用；
+//   注解过的字面量也是源（m: Float<Meter> = 3.0）；应用吃一个原子，带运算才括（types.eko newtype 节同款）
+far: Float<Meter> = Meter 1000000000.0
+whole: Int<Meter> = 7                            // 载体写出来：还是 Meter
+count: Int<Meter> = Meter 7                      // 注入的载体跟参数：7 是 Int
+// raw：Float.raw / Int.raw 是直接把 Float<u> / Int<u> 变回裸数的显式出口——唯一不经算术的出口
+strip<u: dim>: (x: Float<u>) -> Float = Float.raw(x)
+// 但别说"算术绝对去不掉量纲"：标签代数自己就会产生 Float<1>——x / x、(a - b) / (a - b)、配平的 v * t / s，
+//   那是等式的正常解，不是洞；raw 的意义是不要求你先凑一个等于 1 的量纲式
+// Float<u> 与 Float 之间没有边：注解、实参、声明返回、== 另一边都不互相收（见检查器会说）；插值 "{m}" 不是出口，只读数值
+
+// ---- 运算
+// 签名即规则（Int 族同形）：
+//   + -: (Float<u>, Float<u>) -> Float<u>
+//   *: (Float<u>, Float<v>) -> Float<u * v>      /: (Float<u>, Float<v>) -> Float<u / v>
+//   < > <= >= == !=: (Float<u>, Float<u>) -> Bool
+//   abs: (a) -> a：一元保牌子（types.eko UFCS 节），(p - q).abs() 还是 Float<Meter>
+//   Int<u> 与 Float<u> 之间没有边，== 也一样：odo == plan（Int<Km>、Float<Km>）错，同 Int == Float；
+//     换载体只有显式函数（trip.eko 检查器会说）
+//   min / max: (Float<u>, Float<u>) -> Float<u>；[Float<u>] 求和用 fold（Float 版 sum 在推迟清单）
+//   sqrt: (Float<u ^ 2>) -> Float<u>：收到的量纲按维解 2x = e，奇指数无解
+//   其余具体签名的 Float.* 是 (Float) -> Float：自然只收无量纲数
+//   孪生同形：Int.div<u: dim, v: dim>: (Int<u>, Int<v>) -> Result<Int<u / v>, IntErr>，和 / 一样
+//   换载体是显式函数，量纲原样进出：Float.from_int<u: dim>: (Int<u>) -> Float<u>
+//   Float.round / ceil / floor<u: dim>: (Float<u>) -> Option<Int<u>>：NaN / ±inf 给 None，不 abort——
+//     NaN 从上游 Float 运算静默传来，这里是自然拦截点；round 是 half-away-from-zero：2.5 → 3、-2.5 → -3
+m_total: (ms: [Float<Meter>]) -> Float<Meter> = ms.fold(0.0, (acc, m): acc + m)     // 0.0 在检查位取 u
+dist: (v: Float<Speed>, t: Float<Second>, a: Float<Accel>) -> Float<Meter> =
+    v * t + 0.5 * a * t ^ 2          // 行 3：0.5 恒为 1；Accel * Second ^ 2 = Meter
+brake: (v: Float<Speed>, decel: Float<Accel>) -> Float<Second> = v / decel
+ratio: (x: Float<Meter>, y: Float<Meter>) -> Float = x / y        // Meter / Meter = 1：标签代数合法地去标签
+gap: (p: Float<Meter>, q: Float<Meter>) -> Float<Meter> = (p - q).abs()       // abs 是 (a) -> a：出来还是 Float<Meter>
+avg<u: dim>: (xs: [Float<u>]) -> Float<u> = xs.fold(0.0, (acc, x): acc + x) / Float.from_int(xs.length())    // length 是 Int，显式换载体
+to_whole<u: dim>: (x: Float<u>) -> Int<u> = x.round().or(0)                                                 // 0 在检查位取 u
+
+// ---- 幂 ^
+// 类型位和值位同一个符号，同一个意思：重复的 *
+//   类型位 u ^ n：n 是有符号静态 Int 字面量；u ^ 0 ≡ 1（空积），u ^ -2 与 1 / u ^ 2 归一化后相同
+//   值位桥：x: Float<u>、n 静态字面量 ⇒ x ^ n: Float<u ^ n>
+//     n 为负只许 Float 底数（取倒数，除零给 ±inf，不中止）；Int 底数只许 n ≥ 0——负指数是除法，Int 不走这条
+//     n 是变量就展开不了 ⇒ 底数必须无量纲；变量指数为负的运行时中止与 Int.pow 孪生见 tour.eko
+//   x ^ 0 把量纲一起归零：m ^ 0 是 Float<1>，不是 Float<Meter>
+//   底数可以是 Float：唯一的跨族运算符，Haskell 的 ^ 同样
+ke: Float<Joule> = 0.5 * mass * v ^ 2                                    // v ^ 2: Float<Speed ^ 2>
+sq: (r: Float<Meter>) -> Float<Meter ^ 2> = r ^ 2
+inv: (t: Float<Second>) -> Float<Hz> = 1 / t
+freq: (t: Float<Second>) -> Float<Second ^ -1> = t ^ -1                  // 有符号静态指数；Second ^ -1 ≡ Hz
+pow_k: (x: Float, k: Int) -> Float = x ^ k                        // k 变量：x 无单位
+
+// ---- 换算
+// 标签代数：Meter / Foot 不自动归一为 1，换算只能显式乘常数；常数本身带量纲，裸常数换不了单位
+m_per_ft: Float<Meter / Foot> = Meter 0.3048 / Foot 1.0
+to_meters: (ft: Float<Foot>) -> Float<Meter> = ft * m_per_ft
+// 换算不做边：Float<Foot> 不因此 <: Float<Meter>——量纲没有子类型；带因子的边会让 [Float<Foot>] 混进 [Float<Meter>]
+
+// ---- 泛型与求解
+// 泛型函数在名字后显式列静态参数；u: dim 标 kind，未标的参数默认 Type（README §2.2）
+add<u: dim>: (x: Float<u>, y: Float<u>) -> Float<u> = x + y
+lerp<u: dim>: (x: Float<u>, y: Float<u>, t: Float) -> Float<u> = x + t * (y - x)
+scale<u: dim>: (xs: [Float<u>], k: Float) -> [Float<u>] = xs.map((x): x * k)
+id<a>: (x: a) -> a = x                            // a 是 Type 参数：收 Float<Meter> 整个类型
+// 一个 scheme，两套求解：
+//   u 和 a 住在同一个泛型 scheme 里：let 泛化规则相同，同一个实例化点一起新鲜化
+//   但约束不进同一个求解器。类型变量走 HM 合一（types.eko）；量纲变量走独立的等式求解——
+//   量纲式归一化成底量纲与量纲变量的整数指数向量，等式两边按维比较、按维解。
+//   这不是"HM 直接推"：合一遇到 Float<u * Second> 对 Float<Meter> 只能失败，等式求解给出 u := Meter / Second；
+//   u ^ 2 对 Meter 按维是 2x = 1，无整数解，报"指数要是偶数"（sqrt），合一给不出这个诊断
+// 量纲只有相等：Vec2<Meter> 与 Vec2<Foot> 互不上行；Type 槽的协变不延伸到 Dim 槽（README §2.3）
+// 推断不能给仍自由的量纲变量默认赋 1：若所有输入都是可取任意量纲的字面量，结果类型无法确定，必须加注解。
+// 例如写 `scaled: [Float] = scale([1.0, 2.0], 3.0)`；裸写 `scaled := ...` 报量纲欠定，而不是猜成无量纲。
+Vec2<u: dim>: type = {x: Float<u>, y: Float<u>}
+Vec2.length: (p: Vec2<u>) -> Float<u> = (p.x ^ 2 + p.y ^ 2).sqrt()
+
+// ---- mixed kind
+// 同一个 <> 列表可以混两种 kind，逐槽标注、逐槽检查；kind 不匹配在使用点报，不进求解器
+Reading<u: dim, a>: type = {value: Float<u>, source: a}
+gauge: Reading<Meter, Str> = Reading {value: 3.0, source: "激光测距"}     // 行 1：3.0 取 Meter
+
+// ---- extern（实现阶段 M13；具体量纲 M11、量纲泛型 M12）
+// 本节是 M12 与 M13 都落地后的目标形态，不假定 extern 已可用（PLAN.md）
+// 签名带量纲，C 那边拿到裸 double：量纲编译期擦掉，eko 侧类型不变；量纲变量不是不透明类型，pure 收（extern.eko 规则 2）
+c_max<u: dim>: (a: Float<u>, b: Float<u>) -> Float<u> = extern "fmax" pure noabort reentrant
+
+// ---- Int 族：货币
+// 计数用 Int，规则同形。Price 是透明量纲同义，载体无关；p * qty 归一成 Cent；/ 会截断，量纲对不等于数值对
+Cent: dim
+Share: dim
+Price: dim = Cent / Share
+
+c: Int<Cent> = 1500
+price: Int<Price> = Int.div(Cent 1500, Share 100).or(Price 0)       // 15：顶层值保持纯，Int.div 显式处理除零；Price 0 是同义量纲源
+cost: (p: Int<Price>, qty: Int<Share>) -> Int<Cent> = p * qty
+
+// ---- 叠牌子
+// RHS 是类型就是 newtype 牌子（types.eko），表示边指向 RHS 原样：Balance → Int<Cent>，不是 → Int
+// 两层各管一事：量纲管代数，牌子管身份。叠了比不叠多的保证：b + x（x: Int）报错；b.abs() 得 Balance（一元保牌子），
+//   b + 5 得 Int<Cent>（二元回表示）
+Balance: type = Int<Cent>
+Tax: type = Int<Cent>
+net: (b: Balance, t: Tax) -> Balance = Balance (b - t)       // 算在 Cent 上，出位打回牌子
+// b == t                错：互不上行。b == c（c: Int<Cent>）、b == 5 过：5 跟另一边上行后的 Int<Cent>
+// Float.raw(b)          错：Int<Cent> 不是 Float<u>，raw 换不了族；Int.raw(b) 过
+// b: Balance = 500      错：字面量不过牌子，要 Balance 500——牌子的纪律，量纲不动它
+// Balance 5 + Tax 3     过，得 Int<Cent>：+ 回表示不分兄弟牌子，这是 newtype 本来的洞（types.eko），要别混就声明两个底量纲
+
+// ---- 擦除与单位显示
+// 量纲没有运行时字典：类型检查完量纲全部擦掉，运行时是裸数，extern 拿到裸 double
+// 插值 "{m}" 只显示数值——运行时不知道 u。具体类型的静态格式化函数可以直接附加固定单位文本：
+show_m: (x: Float<Meter>) -> Str = "{x} m"
+
+// ---- 检查器会说
+// Meter (v * t)
+//   错误：Meter (...) 给无量纲数注入量纲，源只收 Int / Float；v * t 已是 Meter，直接用
+// x: Meter = 3.0
+//   错误：Meter 是量纲，不是值的类型；写 Float<Meter>
+// case x:
+//     Meter raw -> raw + 1.0                         x: Float<Meter>
+//   错误：Meter 是量纲名，不是模式；量纲只在源的位置当构造器，直接去标签用 Float.raw(x)
+// px: Float<Pt> = 1.0                                Pt: type = {x: Int, y: Int}（types.eko）
+//   错误：<> 这一槽是 Dim，Pt 是 Type
+// x: Float<dim> = 1.0
+//   错误：dim 是 kind 记号，不是量纲，不能进 <>
+// bad: Reading<Str, Meter> = Reading {value: 1.0, source: "s"}
+//   错误：Reading 第一槽是 Dim、第二槽是 Type：Str 是 Type，Meter 是 Dim，两个槽都放错了
+// Loop: dim = Loop / Second
+//   错误：同义定义必须无环
+// x: Float<Meter ^ k> = m                              k: Int
+//   错误：类型位指数是静态 Int 字面量，不是值
+// m + t
+//   错误：+ 两边单位不同：Meter、Second
+// m + x                                          x: Float
+//   错误：+ 两边单位不同：Meter、无单位。字面量才跟另一边，变量不跟
+// x := 3.0
+// dist(x, t, 0.5)
+//   错误：x 是 Float，推自 3.0（字面量表行 4）；dist 要 Float<Speed>。写 x := Speed 3.0，或 x: Float<Speed> = 3.0
+// e: Float<Joule> = 0.5 * mass * v
+//   错误：声明 Joule，得到 Kg * Meter / Second。少了因子 v
+// w: Float<Meter> = 0.3048 * ft                        ft: Float<Foot>
+//   错误：声明 Meter，得到 Foot。裸常数换不了单位，换算常数要带量纲（m_per_ft）
+// conv: Float<Meter> = ft                              ft: Float<Foot>
+//   错误：Foot 与 Meter 是不同底标签，Meter / Foot 不归一为 1；换算写显式常数（to_meters）
+// m ^ k                                          k: Int
+//   错误：指数是变量，量纲展开不了；写字面量 m ^ 2，或 1 / m
+// price: Int<Price> = Cent 1500 / Share 100
+//   错误：顶层值必须是 ->；Int / 可能 panic。用 Int.div(...).or(Price 0)，或把计算放进 ~> 函数
+// whole ^ -1
+//   错误：Int 底数的指数不能为负；负指数是除法，先 Float.from_int(whole)
+// 2 ^ 10.0
+//   错误：指数要是 Int
+// scaled := scale([1.0, 2.0], 3.0)
+//   错误：量纲 u 欠定；裸字面量可取任意 u，但没有任何具体量纲来源。写 `scaled: [Float] = ...` 或给元素加量纲源
+// r: Float = m
+//   错误：Float<Meter> 与 Float 不同，中间没有边；直接去标签写 Float.raw(m)
+// Float.sin(m)
+//   错误：Float.sin 要 Float，得 Float<Meter>；要 Float.sin(Float.raw(m))
+// m.sqrt()
+//   错误：sqrt 按维解 u ^ 2 = Meter，指数 1 是奇数，无解
+// hz + baud                                      hz: Float<Hz>, baud: Float<Baud>，两个底量纲
+//   错误：+ 两边单位不同：Hz、Baud
+
+// ---- 入口
+main: (o: Out) !-> () =
+    o.println("{m}, {v}, {ke}, {price}, {c}")           // 只有数，没有单位：运行时没有量纲字典
+    o.println(show_m(m))                                 // 单位文本来自具体静态函数中的固定字符串
+
+// ---- 测试
+test_units: test =
+    assert(m_total([3.0, 4.0]) == 7.0)                  // 检查位定单位：字面量进 [Float<Meter>]
+    assert(dist(50.0, t, 0.5) == 101.0)
+    assert(brake(50.0, 0.5) == 100.0)
+    assert(ratio(6.0, 3.0) == 2.0)
+    assert(gap(10.0, m) == 7.0)
+    assert(add(m, 4.0) == 7.0)                          // u := Meter 由 m 定，4.0 在检查位跟 u
+
+test_lit: test =
+    assert(m == 3.0)                                    // 字面量跟 == 另一边（行 2）
+    assert(c == 1500)                                   // 1500 是 Int，跟左边
+    assert(whole == 7)                                  // Int<Meter>：换载体，还是 Meter
+    assert(count == 7)                                  // 注入跟参数
+    assert(cost(price, Share 3) == 45)
+    assert(inv(t) == 0.5)
+    assert(freq(t) == 0.5)                              // Second ^ -1 ≡ Hz
+
+test_pow: test =
+    assert(ke == 75.0)                                  // 0.5 * 1.5 * 100
+    assert(sq(3.0) == 9.0)
+    assert(pow_k(2.0, 10) == 1024.0)
+
+test_num: test =
+    unitless: Float = Float.from_int(7)                 // 期望类型定 u := 1
+    assert(unitless == 7.0)
+    average: Float = avg([1.0, 2.0])                    // 期望类型定 u := 1
+    assert(average == 1.5)
+    assert(avg([m, 10.0]) == 6.5)                       // u := Meter；from_int 保 u
+    rounded: Option<Int> = Float.round(2.5)
+    assert(rounded == Some 3)                           // half-away-from-zero
+    neg: Float = 0 - 2.5
+    assert(neg.round() == Some (0 - 3))
+    floored: Option<Int> = Float.floor(2.4)
+    ceiled: Option<Int> = Float.ceil(2.1)
+    assert(floored == Some 2)
+    assert(ceiled == Some 3)
+    whole_value: Int = to_whole(3.0)                    // 期望 Int<1> 定 u := 1
+    assert(whole_value == 3)
+    assert(m.round() == Some 3)                         // Float<Meter> → Int<Meter>
+
+test_generic: test =
+    assert(lerp(m, 10.0, 0.5) == 6.5)                   // u := Meter 由 m 定，10.0 在检查位跟 u
+    scaled: [Float] = scale([1.0, 2.0], 3.0)            // 返回注解定 u := 1
+    assert(scaled == [3.0, 6.0])
+    assert(id(m) == 3.0)                                // id<a> 保留整个 Float<Meter>；字面量在 == 检查位取 Meter
+    origin: Vec2<Meter> = Vec2 {x: 3.0, y: 4.0}
+    assert(Vec2.length(origin) == 5.0)
+    assert(Vec2.length(Vec2 {x: v, y: 0.0}) == 10.0)    // u := Speed，sqrt 让 Speed ^ 2 回到 Speed
+
+test_convert: test =
+    assert(to_meters(2.0) == 0.6096)
+    assert(c_max(m, 1.0) == 3.0)                        // extern 例：M13 落地前此断言不可运行
+
+test_brand: test =
+    assert(net(Balance 500, Tax 100) == 400)            // 400 跟左边上行到 Int<Cent>
+    assert(net(Balance 500, Tax 100) == Balance 400)
+    short: Balance = net(Balance 0, Tax 500).abs()      // 一元保牌子：abs 是 (a) -> a，注解 Balance 接得住；不是 Int<Cent>
+    assert(short == 500)
+    assert(Int.raw(short) == 500)                       // Balance 先上行到 Int<Cent>，raw 再直接去掉 Cent

@@ -1,50 +1,54 @@
 // todo.eko — todolist：JSON 持久化 + 交互 REPL
 // 一门"完整小程序"怎么写：错误平铺（errors.eko）、<- 装配文件 I/O（effects.eko）、TCO 驱动 REPL（core.eko）；
-//   JSON 的解析与序列化在 json.eko，本模块 import 它（README 约定的唯一例外：todo -> json）
-// 独立模块：除 json 外不 import；JsonErr 来自 json.eko，IntErr / FsErr 是 stdlib 类型（errors.eko）
-// 结构：错误 -> Todo -> 存取 -> 命令 -> 入口 -> 测试
+//   JSON 的解析与序列化在 json.eko，本模块 import 它（README §3 约定的唯一例外：todo -> json）
+// 新设计（README 总纲）：Option<T> / Result<T, E> / 静态参数 <...>、pub 才导出、选择性 import、多行构造允许尾随逗号；
+//   本目录是设计规范，不要求当前编译器接受本文件语法（README §4），真实支持状态以 spec/support.md 为准
+// 分层：命令层（apply 一族）是纯状态机，([Todo], 消息) 进出；IO 只在存取（load / save）与 REPL 壳（loop / main）
+// 资源新语义（README 2.5）：Fs.with_open 回调允许 !~>；正常 / Err / panic / 取消路径都关资源，
+//   flush / close 失败折成 Err(FsErr) 可观察，不再静默
+// 结构：错误 -> Todo -> 存取 -> 命令 -> 入口 -> 检查器会说 -> 测试
 
-import json
+import json {Json, JsonErr, parse_json, join}     // Json 是 opaque：跨模块用 Json.from_* / Json.num 构造，用提取器读取
 
 // ---- 错误：平铺。<- 遇 Err 原样上行（运行时恒等），load / json_to_todo 一行 map_err 都不用写
-TodoErr: type =
+pub TodoErr: type =
     | JsonErr                                // 平铺：解析与提取（json.eko）
-    | FsErr                                  // 平铺：open / read / write
-    | FieldErr {key: String}                 // 缺字段
+    | FsErr                                  // 平铺：open / read / write / flush / close
+    | FieldErr {key: Str}                 // 缺字段
 
 // ---- Todo
-Todo: type = {id: Int, title: String, done: Bool, priority: Int}
+pub Todo: type = {id: Int, title: Str, done: Bool, priority: Int}
 
-todo_to_json: (t: Todo) -> Json =
-    JObj #{
-        "id": t.id.num(),
-        "title": JStr t.title,
-        "done": JBool t.done,
-        "priority": t.priority.num()
-    }
+pub todo_to_json: (t: Todo) -> Json =
+    Json.from_object(#{
+        "id": Json.num(t.id),
+        "title": Json.from_str(t.title),
+        "done": Json.from_bool(t.done),
+        "priority": Json.num(t.priority),
+    })
 
 // 缺字段给 FieldErr；形状不对经 JsonErr 平铺上行，全走 <-
-field: (o: #{String: Json}, key: String) -> Result Json TodoErr =
+field: (o: #{Str: Json}, key: Str) -> Result<Json, TodoErr> =
     case o.get(key):
         Some j -> Ok j
         None   -> Err (FieldErr {key: key})
 
-field_int: (o: #{String: Json}, key: String) -> Result Int TodoErr =
+field_int: (o: #{Str: Json}, key: Str) -> Result<Int, TodoErr> =
     j <- field(o, key)
     n <- j.int()
     Ok n
 
-field_str: (o: #{String: Json}, key: String) -> Result String TodoErr =
+field_str: (o: #{Str: Json}, key: Str) -> Result<Str, TodoErr> =
     j <- field(o, key)
     s <- j.str()
     Ok s
 
-field_bool: (o: #{String: Json}, key: String) -> Result Bool TodoErr =
+field_bool: (o: #{Str: Json}, key: Str) -> Result<Bool, TodoErr> =
     j <- field(o, key)
     b <- j.bool()
     Ok b
 
-json_to_todo: (j: Json) -> Result Todo TodoErr =
+pub json_to_todo: (j: Json) -> Result<Todo, TodoErr> =
     o <- j.obj()
     id <- field_int(o, "id")
     title <- field_str(o, "title")
@@ -52,76 +56,77 @@ json_to_todo: (j: Json) -> Result Todo TodoErr =
     priority <- field_int(o, "priority")
     Ok Todo {id: id, title: title, done: done, priority: priority}
 
-todos_to_json: (ts: [Todo]) -> Json = JArr (ts.map((t): todo_to_json(t)))
+pub todos_to_json: (ts: [Todo]) -> Json = Json.from_array(ts.map((t): todo_to_json(t)))
 
 // traverse：一个坏元素整体 Err，错误透传（core.eko）
-todos_from_json: (j: Json) -> Result [Todo] TodoErr =
+pub todos_from_json: (j: Json) -> Result<[Todo], TodoErr> =
     xs <- j.arr()
     xs.traverse((x): json_to_todo(x))
 
 // ---- 存取
 // FsErr / JsonErr 平铺上行，load 一行错误处理都不用写（errors.eko load_age 同款）
-store_path: String = "todos.json"
+// with_open 新语义（README 2.5）：回调 !~> 也接；任何退出路径都关资源，close / flush 失败折成 Err 在这里可观察
+pub store_path: Str = "todos.json"
 
-load: (fs: Fs, path: String) !-> Result [Todo] TodoErr =
+pub load: (fs: Fs, path: Str) !-> Result<[Todo], TodoErr> =
     s <- fs.with_open(path, "r", (f): f.read())
     j <- parse_json(s)
     todos_from_json(j)
 
-save: (fs: Fs, path: String, ts: [Todo]) !-> Result () TodoErr =
-    text: String = todos_to_json(ts).dump_pretty()
+pub save: (fs: Fs, path: Str, ts: [Todo]) !-> Result<(), TodoErr> =
+    text: Str = todos_to_json(ts).dump_pretty()
     fs.with_open(path, "w", (f): f.write(text ++ "\n"))
 
 // ---- 命令：纯状态机，([Todo], 消息) 进出；IO 只在 REPL 壳里
-next_id: (ts: [Todo]) -> Int = ts.fold(0, (acc, t): if t.id > acc: t.id else: acc) + 1
+pub next_id: (ts: [Todo]) -> Int = ts.fold(0, (acc, t): if t.id > acc: t.id else: acc) + 1
 
-add_todo: (ts: [Todo], title: String) -> [Todo] =
+pub add_todo: (ts: [Todo], title: Str) -> [Todo] =
     ts ++ [Todo {id: next_id(ts), title: title, done: False, priority: 1}]
 
-set_done: (ts: [Todo], id: Int, done: Bool) -> [Todo] =
+pub set_done: (ts: [Todo], id: Int, done: Bool) -> [Todo] =
     ts.map((t): if t.id == id: t.with(done: done) else: t)
 
-set_prio: (ts: [Todo], id: Int, p: Int) -> [Todo] =
+pub set_prio: (ts: [Todo], id: Int, p: Int) -> [Todo] =
     ts.map((t): if t.id == id: t.with(priority: p) else: t)
 
-remove_id: (ts: [Todo], id: Int) -> [Todo] = ts.filter((t): t.id != id)
+pub remove_id: (ts: [Todo], id: Int) -> [Todo] = ts.filter((t): t.id != id)
 
-find_id: (ts: [Todo], id: Int) -> Option Todo = ts.find((t): t.id == id)
+pub find_id: (ts: [Todo], id: Int) -> Option<Todo> = ts.find((t): t.id == id)
 
-render: (t: Todo) -> String =
-    mark: String = if t.done: "x" else: " "
+pub render: (t: Todo) -> Str =
+    mark: Str = if t.done: "x" else: " "
     "[{mark}] #{t.id} ({t.priority}) {t.title}"
 
-render_all: (ts: [Todo]) -> String =
+pub render_all: (ts: [Todo]) -> Str =
     if ts.length() == 0: "（空）" else: join(ts.map((t): render(t)), "\n")
 
-help_text: String =
+pub help_text: Str =
     "list                列出全部\nadd <标题>         新增（标题取行内剩余）\ndone <编号>        完成\nundo <编号>        重开\nrm <编号>          删除\nprio <编号> <级>   优先级（小 = 靠前）\nquit                存盘退出（空行同 quit）"
 
 // 参数小工具
-space_at: (s: String, i: Int) -> Option Int =
+space_at: (s: Str, i: Int) -> Option<Int> =
     case s.get(i):
         None     -> None
         Some ' ' -> Some i
         Some _   -> space_at(s, i + 1)
 
-cut: (s: String, at: Int) -> (String, String) =
-    (s[0:at].strip(), s[at + 1:s.length()].strip())
+cut: (s: Str, at: Int) -> (Str, Str) =
+    (s[0:at].strip(), s[at + 1:s.length()].strip())      // 切片两端 clamp 不中止，-> 成立
 
-opt_int: (o: Option String) -> Result Int IntErr =
+opt_int: (o: Option<Str>) -> Result<Int, IntErr> =
     s <- o.ok_or(NotInt "")
-    Int.parse(s.strip())
+    Int.from_str(s.strip())
 
-two_ints: (s: String) -> Result (Int, Int) IntErr =
+two_ints: (s: Str) -> Result<(Int, Int), IntErr> =
     case space_at(s, 0):
         None    -> Err (NotInt s)
         Some at ->
             id_s, p_s := cut(s, at)
-            n <- Int.parse(id_s)
-            p <- Int.parse(p_s)
+            n <- Int.from_str(id_s)
+            p <- Int.from_str(p_s)
             Ok (n, p)
 
-do_done: (ts: [Todo], rest: Option String, done: Bool) -> ([Todo], String) =
+do_done: (ts: [Todo], rest: Option<Str>, done: Bool) -> ([Todo], Str) =
     case opt_int(rest):
         Err _ -> (ts, "用法：done/undo <编号>")
         Ok n  ->
@@ -130,7 +135,7 @@ do_done: (ts: [Todo], rest: Option String, done: Bool) -> ([Todo], String) =
                 Some t -> (set_done(ts, n, done), if done: "完成：{t.title}" else: "重开：{t.title}")
 
 // 一条命令一变一报；未知命令不动状态
-apply_cmd: (ts: [Todo], cmd: String, rest: Option String) -> ([Todo], String) =
+apply_cmd: (ts: [Todo], cmd: Str, rest: Option<Str>) -> ([Todo], Str) =
     case cmd:
         "list" -> (ts, render_all(ts))
         "help" -> (ts, help_text)
@@ -161,7 +166,7 @@ apply_cmd: (ts: [Todo], cmd: String, rest: Option String) -> ([Todo], String) =
                         Some _ -> (set_prio(ts, n, p), "#{n} 优先级 → {p}")
         _ -> (ts, "未知命令：{cmd}（help 查看用法）")
 
-apply: (ts: [Todo], line: String) -> ([Todo], String) =
+pub apply: (ts: [Todo], line: Str) -> ([Todo], Str) =
     case space_at(line, 0):
         None   -> apply_cmd(ts, line, None)
         Some at ->
@@ -169,10 +174,11 @@ apply: (ts: [Todo], line: String) -> ([Todo], String) =
             apply_cmd(ts, cmd, Some rest)
 
 // ---- 入口：REPL。IO 只在这里；命令层是纯的，测试全覆盖
-loop: (o: Out, i: In, fs: Fs, path: String, ts: [Todo]) !-> () =
+// Out.print 无换行、Out.println 带换行，同为 !-> 能力调用；In.readline 的 EOF 是 None（extern.eko），当空行：空行即 quit
+loop: (o: Out, i: In, fs: Fs, path: Str, ts: [Todo]) !-> () =
     o.println("共 {ts.length()} 项 | list / add <标题> / done <编号> / undo <编号> / rm <编号> / prio <编号> <级> / help / quit")
     o.print("> ")
-    line: String = i.readline().or("").strip()     // EOF 是 None（extern.eko），当空行：空行即 quit
+    line: Str = i.readline().or("").strip()
     if line == "quit" || line == "":
         case save(fs, path, ts):
             Ok _  -> o.println("已存 {path}，再见。")
@@ -180,7 +186,7 @@ loop: (o: Out, i: In, fs: Fs, path: String, ts: [Todo]) !-> () =
     else:
         ts2, msg := apply(ts, line)
         o.println(msg)
-        case save(fs, path, ts2):                    // 变更即存盘
+        case save(fs, path, ts2):                    // 变更即存盘；close / flush 失败也在这里报出来
             Ok _  -> ()
             Err e -> o.println("存盘失败：{e}")
         loop(o, i, fs, path, ts2)                    // 尾递归：REPL 转多少圈都不长栈
@@ -193,11 +199,19 @@ main: (o: Out, i: In, fs: Fs) !-> () =
             []
     loop(o, i, fs, store_path, ts)
 
+// ---- 检查器会说（新设计的目标诊断，README §4；当前编译器不检查本目录，spec/support.md 为准）
+// apply: (ts: [Todo], line: Str) !-> ([Todo], Str) = ...
+//   警告：可以是 ->（命令层不碰世界，推断效应为空；纯命令层 / IO 壳的分层就靠这条守住）
+// loop 里把 case save(fs, path, ts2): ... 改成裸 save(fs, path, ts2)
+//   错误：丢弃了 Result。用 case / <- 接，或 _ <-
+// cut: (s: Str, at: Int) -> (Str, Str) 里把 s[0:at] 换成 s[at] 之类
+//   错误：声明 ->，但 [] 可能中止；切片两端 clamp 才是 ->（core.eko 孪生节）
+
 // ---- 测试
 test_todo_round: test =
     ts: [Todo] = [
         Todo {id: 1, title: "写解析器", done: True, priority: 0},
-        Todo {id: 2, title: "引号\"和反斜杠\\和😀", done: False, priority: 1}
+        Todo {id: 2, title: "引号\"和反斜杠\\和😀", done: False, priority: 1},
     ]
     case parse_json(todos_to_json(ts).dump()):
         Ok j ->
@@ -205,37 +219,42 @@ test_todo_round: test =
                 Ok back -> assert(back == ts)
                 Err e   -> abort("todo round trip: {e}")
         Err e -> abort("json round trip: {e}")
+
 test_json_to_todo: test =
-    case json_to_todo(JObj #{"id": JNum "1"}):                   // 缺字段
+    case json_to_todo(Json.from_object(#{"id": Json.num(1)})):       // 缺字段
         Err (FieldErr {key}) -> assert(key == "title")
         _                    -> abort("should be FieldErr")
-    case json_to_todo(JObj #{"id": JStr "x", "title": JStr "t", "done": JBool True, "priority": JNum "0"}):
+    bad := Json.from_object(#{"id": Json.from_str("x"), "title": Json.from_str("t"), "done": Json.from_bool(True), "priority": Json.num(0)})
+    case json_to_todo(bad):
         Err (NotInt _) -> assert(True)                           // IntErr 经 JsonErr 平铺进 TodoErr
         _              -> abort("should be NotInt")
     good: Json = todo_to_json(Todo {id: 1, title: "a", done: False, priority: 1})
-    case todos_from_json(JArr [good, JObj #{"id": JNum "9"}]):   // traverse：一个坏整体 Err
+    missing := Json.from_object(#{"id": Json.num(9)})
+    case todos_from_json(Json.from_array([good, missing])):             // traverse：一个坏整体 Err
         Err (FieldErr _) -> assert(True)
         _                -> abort("should be FieldErr")
+
 test_domain: test =
     ts: [Todo] = add_todo(add_todo([], "第一个"), "第二个")
     assert(ts == [
         Todo {id: 1, title: "第一个", done: False, priority: 1},
-        Todo {id: 2, title: "第二个", done: False, priority: 1}
+        Todo {id: 2, title: "第二个", done: False, priority: 1},
     ])
     assert(next_id(ts) == 3)
     assert(find_id(set_done(ts, 1, True), 1) == Some (Todo {id: 1, title: "第一个", done: True, priority: 1}))
     assert(find_id(set_done(ts, 9, True), 1) == Some (Todo {id: 1, title: "第一个", done: False, priority: 1}))   // 不存在的编号：无人受伤
     assert(remove_id(ts, 1) == [Todo {id: 2, title: "第二个", done: False, priority: 1}])
     slim: [Todo] = set_prio(ts, 2, 0)
-    assert(slim[1] == Todo {id: 2, title: "第二个", done: False, priority: 0})
+    assert(slim[1] == Todo {id: 2, title: "第二个", done: False, priority: 0})     // test 允许 panic（README §4）
     assert(render(Todo {id: 3, title: "买菜", done: False, priority: 2}) == "[ ] #3 (2) 买菜")
     assert(render(Todo {id: 3, title: "买菜", done: True, priority: 2}) == "[x] #3 (2) 买菜")
     assert(render_all([]) == "（空）")
     assert(join(["a", "b", "c"], ", ") == "a, b, c")
     assert(join([], ", ") == "")
+
 test_apply: test =
     ts, msg := apply([], "add 买菜")
-    assert(msg == "已添加 1：买菜")
+    assert(msg == "已添加 #1：买菜")
     assert(ts.length() == 1)
     ts2, msg2 := apply(ts, "done 1")
     assert(msg2 == "完成：买菜")
@@ -255,13 +274,14 @@ test_apply: test =
     _, listed := apply(ts, "list")
     assert(listed == render_all(ts))
     ts6, msg6 := apply(ts, "prio 1 0")
-    assert(msg6 == "1 优先级 → 0")
+    assert(msg6 == "#1 优先级 → 0")
     assert(find_id(ts6, 1) == Some (Todo {id: 1, title: "买菜", done: False, priority: 0}))
+
 test_args: test =
     assert(opt_int(Some " 7 ") == Ok 7)
     assert(opt_int(None) == Err (NotInt ""))
     assert(two_ints("3 0") == Ok (3, 0))
     assert(two_ints("3") == Err (NotInt "3"))
     case two_ints("a b"):
-        Err (NotInt _) -> assert(True)               // Int.parse 的消息只断言形状（tour 同款）
+        Err (NotInt _) -> assert(True)               // Int.from_str 的消息只断言形状（tour 同款）
         _              -> abort("should be NotInt")
