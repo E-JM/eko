@@ -78,7 +78,7 @@ fn m7c_example_checks_and_runs() {
 fn reassignment_keeps_persistent_snapshots_and_plus_eq_works() {
     assert_runs(
         "persistent-var",
-        r#"main: () -> String =
+        r#"main: () -> Str =
     var xs := [1]
     snapshot := xs
     xs = xs ++ [2]
@@ -116,7 +116,7 @@ fn lambda_can_mutate_its_own_var_without_world_effect_or_sharing() {
         var i := 0
         i += 1
         i
-main: () -> String =
+main: () -> Str =
     f := make()
     "{f()}, {f()}"
 "#,
@@ -128,15 +128,15 @@ main: () -> String =
 fn inferred_var_is_monomorphic() {
     assert_error(
         "var-no-generalization",
-        r#"bad: () -> String =
+        r#"bad: () -> Str =
     var id := (x): x
     a := id(1)
     id("s")
-main: () -> String = bad()
+main: () -> Str = bad()
 "#,
         "E3001",
         4,
-        &["Int", "String"],
+        &["Int", "Str"],
     );
 }
 
@@ -190,7 +190,7 @@ main: () -> [Int] = good()
 fn plus_eq_checks_target_and_rhs() {
     assert_error(
         "plus-eq-string",
-        "bad: () -> String =\n    var s := \"x\"\n    s += 1\n    s\nmain: () -> String = bad()\n",
+        "bad: () -> Str =\n    var s := \"x\"\n    s += 1\n    s\nmain: () -> Str = bad()\n",
         "E3001",
         3,
         &["+=", "Int"],
@@ -260,7 +260,7 @@ demo: () !-> Int =
     a := f()
     i = 1
     f() - a
-main: () !-> String =
+main: () !-> Str =
     r := make_reader()
     c := make_counter()
     "{r()}, {c()}, {c()}, {demo()}"
@@ -286,7 +286,7 @@ sum_each: (xs: [Int]) !-> Int =
         ()
     apply_world(writer)
     s
-main: () !-> String =
+main: () !-> Str =
     outer := make()
     counter := outer()
     "{counter()}, {counter()}, {sum_each([1, 2, 3])}"

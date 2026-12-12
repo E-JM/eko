@@ -151,16 +151,16 @@ Shape.sides: (s: Shape) -> Int =
     case s:
         Circle _ -> 0
         Square _ -> 4
-Box: type a = {value: a}
-map_box: (bx: Box a, f: (a) -> b) -> Box b = Box {value: f(bx.value)}
+Box<a>: type = {value: a}
+map_box<a, b>: (bx: Box<a>, f: (a) -> b) -> Box<b> = Box {value: f(bx.value)}
 "#,
             ),
             (
                 "main.eko",
                 r#"import shapes
-main: () -> String =
+main: () -> Str =
     s: shapes.Shape = Circle 3
-    b: shapes.Box Int = map_box(Box {value: 21}, (x): x * 2)
+    b: shapes.Box<Int> = map_box(Box {value: 21}, (x): x * 2)
     n: Int = case s:
         shapes.Circle r -> r
         shapes.Square a -> a
@@ -484,11 +484,11 @@ fn newtypes_and_error_flattening_cross_module_boundaries() {
 length: () -> units.Meters =
     m: units.Meters = units.Meters (0 - 3)
     m.abs()
-base: () -> Result Int BaseErr = Err Bad
-parsed: () -> Result Int ParseErr =
+base: () -> Result<Int, BaseErr> = Err Bad
+parsed: () -> Result<Int, ParseErr> =
     x <- base()
     Ok x
-main: () -> String = "{length()}, {parsed()}"
+main: () -> Str = "{length()}, {parsed()}"
 "#,
             ),
         ],
@@ -526,7 +526,7 @@ fn qualified_prelude_names_require_no_fake_module_owner() {
             ("math.eko", "answer: Int = 42\n"),
             (
                 "main.eko",
-                "import math\nmain: () -> Option Int = math.None\n",
+                "import math\nmain: () -> Option<Int> = math.None\n",
             ),
         ],
     );

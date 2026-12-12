@@ -6,7 +6,7 @@
 
 - **设计来源**：`design/` 根目录下的核心文件。已采用普通静态类型参数、模块封装和结构化并发；自定义泛型不变，不开放 `in` / `out`。
 - **推迟提案**：`design/proposals/`。量纲等方案不是当前一致性目标，没有活跃实施里程碑。
-- **当前实现验收**：`examples/`、`tests/*.rs` 和 `spec/`。当前仍是 M0–M7 的旧表面语法子集，其中的旧式用户类型方差推断不是新版承诺。
+- **当前实现验收**：`examples/`、`tests/*.rs` 和 `spec/`。示例与集成测试已迁移到 M8 表面语法（`Str`、`Type<A, B>`、`Name<A>: type`、`fn<A>: ...`、字面 `{` 写 `\{`）；实际语义支持范围仍以 `spec/support.md` 为准。
 
 因此：
 
@@ -19,7 +19,7 @@
 | 来源 | 一致性内容 | 主要转化阶段 |
 |---|---|---|
 | `design/tour.eko` | 新静态参数、绑定、数据、容器、控制流、显式插值、尾随逗号 | M8–M10 |
-| `design/core.eko` | TCO、Int / Float、持久化数据、String、dict / set、数值边界 | M9–M10；性能部分 M15 |
+| `design/core.eko` | TCO、Int / Float、持久化数据、Str、dict / set、数值边界 | M9–M10；性能部分 M15 |
 | `design/types.eko` | 静态参数、alias / opaque、上行、多上界、内建方差、自定义泛型不变、公开约束、UFCS | M8–M9 |
 | `design/effects.eko` | 固定箭头、?、var cell、`<-`、资源所有退出路径 | M8–M9；完整资源 M13 |
 | `design/errors.eko` | 错误 ADT、平铺、分组匹配、跨模块错误 | M9 |
@@ -28,7 +28,7 @@
 | `design/thread.eko` | Share、结构化作用域、幂等 join、取消、确定性输出 | M14 |
 | `design/json.eko` | 严格 JSON number、Unicode、深度限制、序列化 | M9–M10 |
 | `design/todo.eko` | JSON 持久化、纯命令层、IO 壳和 REPL | M10、M13–M14 |
-| `design/core.eko` 表示目标 | list / String / dict 性能和表示替换 | M15，使用基准与差分测试 |
+| `design/core.eko` 表示目标 | list / Str / dict 性能和表示替换 | M15，使用基准与差分测试 |
 
 ## 3. 转化规则
 
@@ -62,7 +62,7 @@ assert compiler exited with any error
 
 ### 数值与表面语法
 
-- `->` 示例中的 `%` / list / String 动态索引必须使用 total 孪生或改标 `~>`；tuple 只开放经元数验证的静态索引。
+- `->` 示例中的 `%` / list / Str 动态索引必须使用 total 孪生或改标 `~>`；tuple 只开放经元数验证的静态索引。
 - Int 负数除法 / 余数、负指数和 Float NaN / inf / ±0 使用固定真值表。
 - `"{ name }"` 是插值，`"\{name}"` 是字面文本。
 - 多行尾随逗号不改变元素或字段顺序。
@@ -89,7 +89,7 @@ assert compiler exited with any error
 
 ## 5. 当前仍可运行的实现验收
 
-在新版迁移开始前，以下旧语法示例属于当前编译器回归基线：
+以下示例已迁移为 M8 新表面语法，属于当前编译器回归基线：
 
 ```text
 examples/mvp.eko
@@ -105,7 +105,7 @@ examples/m7c.eko
 examples/m7d.eko
 ```
 
-M8 起逐步把它们迁移为 `<...>` 静态参数和新的表面语法。迁移后应保留同样的运行时验收，不允许只留下 parser 测试。
+迁移后保留同样的运行时验收，不允许只留下 parser 测试。
 
 ## 6. 每阶段登记要求
 

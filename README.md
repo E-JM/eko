@@ -5,7 +5,7 @@ eko 是一门严格求值、不可变优先、静态类型的语言，以及它�
 仓库同时维护几类必须区分开的内容：
 
 - **语言设计**：`design/`。这是当前设计规范，目标是直观、易学、好用的通用语言，采用统一静态参数、模块封装和结构化并发等新版规则。
-- **编译器现状**：`spec/`、`src/`、`examples/` 和 `tests/`。当前实现仍是 M0–M7 的旧表面语法子集，尚未实现新版语法、Float、extern 和结构化并发。
+- **编译器现状**：`spec/`、`src/`、`examples/` 和 `tests/`。当前实现已完成 M8 新版表面语法迁移与检查器拆分；Float、alias / opaque 语义、模块可见性过滤、extern 和结构化并发仍未实现。
 - **推迟提案**：`design/proposals/`。量纲等非核心方案只作未来评估材料，不属于当前语言承诺或活跃实施路线。
 
 设计文件不能通过今天的 `eko check` 不代表可以静默按旧语义解释；实现迁移顺序见 [PLAN.md](PLAN.md)，真实能力以 [spec/support.md](spec/support.md) 为准。
@@ -91,13 +91,14 @@ design/                 当前语言设计与综合示例
   proposals/            非核心推迟提案（当前包含量纲）
 
 spec/                   编译器当前实现子集，不是新版设计规范
-  grammar.md            当前 parser 接受的旧表面文法
-  mvp.md                M0–M7 实现行为与限制
+  grammar.md            当前 parser 接受的 M8 文法与迁移期双读规则
+  mvp.md                M0–M8 实现行为与限制
   support.md            当前真实能力矩阵
 
 src/                    Rust 编译器与 VM
-examples/               当前编译器可运行的旧语法示例
+examples/               当前编译器可运行的 M8 语法示例
 tests/                  单元测试、CLI 验收和一致性测试来源
+M8_PROGRESS.md          M8 实施进度与验收记录
 PLAN.md                 从当前实现迁移到当前设计的路线图
 NOTES.md                尚未决定或明确推迟的事项
 ```
@@ -113,7 +114,7 @@ NOTES.md                尚未决定或明确推迟的事项
 7. [design/proposals/](design/proposals/)：推迟提案，仅供讨论，不属于当前规范阅读路径。
 8. [NOTES.md](NOTES.md)：推迟项；[PLAN.md](PLAN.md)：实施顺序。
 
-## 4. 当前编译器（M0–M7，旧表面语法）
+## 4. 当前编译器（M0–M8）
 
 当前 `src/` 已打通源码 → 字节码 → VM，包含：
 
@@ -122,9 +123,11 @@ NOTES.md                尚未决定或明确推迟的事项
 - HM 类型变量、let 泛化、用户泛型和返回类型推断；
 - 泛型 newtype、表示上行、旧式方差推断、错误平铺、UFCS 和 `with`；
 - 文件模块、固定效应、`Out` / `In` / `Fs` / `File` 能力；
-- 局部 `var`、共享 cell 闭包和单 `?` 效应多态。
+- 局部 `var`、共享 cell 闭包和单 `?` 效应多态；
+- 统一 `<...>` 静态参数、`Str`、`where`、尾随逗号和新插值规则；
+- 按推断、上行、约束、效应、UFCS 和模式检查拆分的检查器。
 
-这些实现使用 `Tree a`、`Option Int` 等旧语法，不代表已经接受 `Tree<a>`、`Option<Int>`。旧实现中的用户类型方差推断也只属于历史子集；新版核心将自定义泛型定为不变。`design/` 的新版声明、Float、extern、结构化任务、`eko test` 完整测试能力仍待实施；量纲没有活跃实施阶段。
+当前规范写法是 `Tree<a>`、`Option<Int>`。旧式 `Tree: type a`、`Option Int`、隐式泛型签名和 `String` 仅在 M8 迁移期双读并产生 `warning[E1010]`，M9 删除。`pub` 目前只进入 AST，`alias` / `opaque type` 只完成解析并明确报未实现；旧实现中的用户类型方差推断仍暂时保留，改为新版自定义泛型不变属于 M9。Float、extern、结构化任务和完整 `eko test` 能力仍待实施；量纲没有活跃实施阶段。
 
 ## 5. 构建与测试
 

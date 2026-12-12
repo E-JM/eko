@@ -483,6 +483,14 @@ fn rebase_program(program: &mut Program, base: usize) {
                 if let Some(owner) = &mut func.owner {
                     rebase_ident(owner, base);
                 }
+                for param in &mut func.static_params {
+                    rebase_ident(param, base);
+                }
+                for bound in &mut func.bounds {
+                    rebase_ident(&mut bound.var, base);
+                    rebase_type(&mut bound.upper, base);
+                    rebase_span(&mut bound.span, base);
+                }
                 for param in &mut func.params {
                     rebase_ident(&mut param.name, base);
                     rebase_type(&mut param.ty, base);
@@ -494,12 +502,20 @@ fn rebase_program(program: &mut Program, base: usize) {
                 rebase_block(&mut func.body, base);
             }
             DeclKind::Binding(binding) => {
+                for param in &mut binding.static_params {
+                    rebase_ident(param, base);
+                }
+                for bound in &mut binding.bounds {
+                    rebase_ident(&mut bound.var, base);
+                    rebase_type(&mut bound.upper, base);
+                    rebase_span(&mut bound.span, base);
+                }
                 if let Some(ty) = &mut binding.ty {
                     rebase_type(ty, base);
                 }
                 rebase_block(&mut binding.init, base);
             }
-            DeclKind::Type(ty) => {
+            DeclKind::Type(ty) | DeclKind::Opaque(ty) => {
                 for param in &mut ty.params {
                     rebase_ident(param, base);
                 }
@@ -515,6 +531,12 @@ fn rebase_program(program: &mut Program, base: usize) {
                 if let Some(repr) = &mut ty.representation {
                     rebase_type(repr, base);
                 }
+            }
+            DeclKind::Alias(alias) => {
+                for param in &mut alias.params {
+                    rebase_ident(param, base);
+                }
+                rebase_type(&mut alias.target, base);
             }
             DeclKind::Error => {}
         }

@@ -6,7 +6,7 @@ both: (f: () ?-> Int, g: () ?-> Int) ?-> Int = f() + g()
 apply: (g: (() ?-> Int) ?-> Int, f: () ?-> Int) ?-> Int = g(f)
 
 // 持久化切片实现 each；Range 语法留给后续 stdlib 阶段。
-each: (xs: [a], f: (a) ?-> ()) ?-> () =
+each<a>: (xs: [a], f: (a) ?-> ()) ?-> () =
     case first(xs):
         None -> ()
         Some x ->
@@ -14,12 +14,12 @@ each: (xs: [a], f: (a) ?-> ()) ?-> () =
             each(xs[1:], f)
 
 // 固定世界效应与回调的 ? 求并；不凭空增加中止。
-each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
+each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
     each(xs, f)
     o.println("done")
 
 // 内层 each 的 ? := 外层 ? ∪ 世界。
-print_table: (o: Out, rows: [a], fmt: (a) ?-> String) !?-> () =
+print_table<a>: (o: Out, rows: [a], fmt: (a) ?-> Str) !?-> () =
     each(rows, (row): o.println(fmt(row)))
 
 // fmt 纯，因此这个调用只需要 !->。

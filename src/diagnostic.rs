@@ -21,6 +21,8 @@ pub mod codes {
     pub const SYNTAX: &str = "E1007";
     pub const BLOCK_END: &str = "E1008";
     pub const NESTING: &str = "E1009";
+    /// M8 迁移期旧表面语法的弃用警告；M9 删除双读后不再产生。
+    pub const DEPRECATED: &str = "E1010";
     // 名称解析
     pub const DUPLICATE_DEF: &str = "E2001";
     pub const UNDEFINED_NAME: &str = "E2002";

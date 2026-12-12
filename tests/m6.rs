@@ -85,7 +85,7 @@ fn representation_edges_are_transitive_but_not_reversible() {
 B: type = A
 C: type = B
 use_int: (x: Int) -> Int = x + 1
-main: () -> String =
+main: () -> Str =
     c: C = C (B (A 41))
     a: A = c
     "{use_int(c)}, {c == 41}, {a == C (B (A 41))}"
@@ -115,7 +115,7 @@ main: () -> String =
         "wrong-representation",
         "Meters: type = Int\nm: Meters = Meters \"three\"\nmain: () -> Int = 0\n",
         2,
-        &["Int", "String"],
+        &["Int", "Str"],
     );
 }
 
@@ -159,10 +159,10 @@ main: () -> Int = add(20, 1) + apply(add, 20, 1)
 fn generic_newtypes_substitute_their_representation() {
     assert_runs(
         "generic-newtype",
-        r#"Box: type a = {value: a}
-unbox: (b: Box a) -> a = b.value
-main: () -> String =
-    ints: Box [Int] = Box {value: [1, 2]}
+        r#"Box<a>: type = {value: a}
+unbox<a>: (b: Box<a>) -> a = b.value
+main: () -> Str =
+    ints: Box<[Int]> = Box {value: [1, 2]}
     "{unbox(Box {value: 42})}, {unbox(Box {value: "ok"})}, {ints.value}"
 "#,
         "42, ok, [1, 2]",
@@ -175,14 +175,14 @@ fn builtin_ufcs_and_brand_preserving_abs_work() {
         "builtin-ufcs",
         r#"Meters: type = Int
 m_total: (ms: [Meters]) -> Meters = ms.fold(Meters 0, (acc, m): Meters (acc + m))
-positives: (xs: [a]) -> [a] = xs.filter((x): Int.abs(x) == x)
-main: () -> String =
+positives<a>: (xs: [a]) -> [a] = xs.filter((x): Int.abs(x) == x)
+main: () -> Str =
     m: Meters = Meters (0 - 3)
     abs_m: Meters = m.abs()
-    mv: Option Meters = Some (Meters 3)
+    mv: Option<Meters> = Some (Meters 3)
     from_or: Int = mv.or(0)
-    mapped: Result Int String = (Err DivByZero).map_err((e): "{e}")
-    present: Result Int String = (Some 4).ok_or("missing")
+    mapped: Result<Int, Str> = (Err DivByZero).map_err((e): "{e}")
+    present: Result<Int, Str> = (Some 4).ok_or("missing")
     "{m_total([Meters 1, Meters 2])}, {abs_m}, {positives([-1, 2, -3])}, {positives([Meters (0 - 2), Meters 5])}, {[1, 2].map((x): x * 2)}, {from_or}, {False.not()}, {not(True)}, {mapped}, {present}"
 "#,
         "3, 3, [2], [5], [2, 4], 3, True, False, Err DivByZero, Ok 4",
@@ -192,7 +192,7 @@ main: () -> String =
         "or-inference-does-not-upcast",
         r#"Meters: type = Int
 main: () -> Int =
-    mv: Option Meters = Some (Meters 3)
+    mv: Option<Meters> = Some (Meters 3)
     bad := mv.or(0)
     0
 "#,
@@ -234,17 +234,17 @@ fn expected_builtin_results_stay_related_to_receiver_payloads() {
     let cases = [
         (
             "or-payload",
-            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    o: Option Int = Some 5\n    p: Pt = o.or(Pt {x: 0, y: 0})\n    p.x\n",
+            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    o: Option<Int> = Some 5\n    p: Pt = o.or(Pt {x: 0, y: 0})\n    p.x\n",
             4,
         ),
         (
             "ok-or-payload",
-            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    o: Option Int = Some 5\n    r: Result Pt String = o.ok_or(\"e\")\n    0\n",
+            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    o: Option<Int> = Some 5\n    r: Result<Pt, Str> = o.ok_or(\"e\")\n    0\n",
             4,
         ),
         (
             "map-err-payload",
-            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    r: Result Int String = Ok 5\n    m: Result Pt String = r.map_err((e): e)\n    0\n",
+            "Pt: type = {x: Int, y: Int}\nmain: () -> Int =\n    r: Result<Int, Str> = Ok 5\n    m: Result<Pt, Str> = r.map_err((e): e)\n    0\n",
             4,
         ),
         (
@@ -262,11 +262,11 @@ fn expected_builtin_results_stay_related_to_receiver_payloads() {
 fn early_return_pins_nested_error_variables() {
     assert_runs(
         "early-return-nested-error",
-        r#"f: (x: a) -> Result Int a = Err x
-g: () -> Result Int [Int] =
+        r#"f<a>: (x: a) -> Result<Int, a> = Err x
+g: () -> Result<Int, [Int]> =
     q <- f([])
     Ok q
-main: () -> String = "{g()}"
+main: () -> Str = "{g()}"
 "#,
         "Err []",
     );
@@ -280,7 +280,7 @@ fn ufcs_methods_use_depth_then_explicit_free_fallback() {
 Meters.twice: (m: Meters) -> Int = m * 2
 Int.twice: (x: Int) -> Int = x * 10
 double: (x: Int) -> Int = x * 2
-main: () -> String =
+main: () -> Str =
     m: Meters = Meters 3
     "{m.twice()}, {Int.twice(m)}, {m.double()}"
 "#,
@@ -295,7 +295,7 @@ fn with_preserves_newtype_and_original_value() {
         r#"Meters: type = Int
 Pt: type = {x: Int, y: Int}
 shift: (p: Pt, dx: Int) -> Pt = p.with(x: p.x + dx)
-main: () -> String =
+main: () -> Str =
     p: Pt = Pt {x: 1, y: 2}
     q: Pt = shift(p, 10).with(y: 9)
     r: {x: Int} = {x: 1}.with(x: Meters 7)
@@ -329,9 +329,9 @@ main: () -> Int =
 fn ufcs_receiver_type_is_checked_without_re_inference() {
     assert_type_error(
         "wrong-method-self",
-        "Int.f: (x: String) -> Int = 0\nmain: () -> Int = 1.f()\n",
+        "Int.f: (x: Str) -> Int = 0\nmain: () -> Int = 1.f()\n",
         2,
-        &["Int", "String"],
+        &["Int", "Str"],
     );
 }
 
@@ -420,22 +420,22 @@ fn covariance_and_function_contravariance_are_checked() {
     assert_runs(
         "variance",
         r#"Meters: type = Int
-Box: type a = {value: a}
-Cb: type a = {f: (a) -> Int}
+Box<a>: type = {value: a}
+Cb<a>: type = {f: (a) -> Int}
 apply: (f: (Int) -> Int) -> Int = f(3)
 make: (x: Int) -> Meters = Meters x
-use_cb: (c: Cb Meters) -> Int = c.f(Meters 3)
+use_cb: (c: Cb<Meters>) -> Int = c.f(Meters 3)
 xs := [Meters 1]
 ys: [Int] = xs
 zs: [Int] = xs ++ [2]
-boxed: Box Int = Box {value: Meters 9}
-callback: Cb Int = Cb {f: (x): x}
-main: () -> String = "{ys}, {zs}, {[Meters 3] == [3]}, {apply(make)}, {boxed.value}, {use_cb(callback)}"
+boxed: Box<Int> = Box {value: Meters 9}
+callback: Cb<Int> = Cb {f: (x): x}
+main: () -> Str = "{ys}, {zs}, {[Meters 3] == [3]}, {apply(make)}, {boxed.value}, {use_cb(callback)}"
 "#,
         "[1], [1, 2], True, 3, 9, 3",
     );
 
-    // Cb a 的参数在函数字段参数位，因此逆变；反方向不安全。
+    // Cb<a> 的参数在函数字段参数位，因此逆变；反方向不安全。
     assert_type_error(
         "m-total-rejects-feet",
         r#"Meters: type = Int
@@ -449,13 +449,13 @@ main: () -> Meters = m_total([Feet 1])
     assert_type_error(
         "contravariance-reverse",
         r#"Meters: type = Int
-Cb: type a = {f: (a) -> Int}
-callback: Cb Meters = Cb {f: (x): 1}
-bad: Cb Int = callback
+Cb<a>: type = {f: (a) -> Int}
+callback: Cb<Meters> = Cb {f: (x): 1}
+bad: Cb<Int> = callback
 main: () -> Int = 0
 "#,
         4,
-        &["Cb Int", "Cb Meters"],
+        &["Cb<Int>", "Cb<Meters>"],
     );
 }
 
@@ -469,15 +469,15 @@ fn flattened_errors_upcast_without_rewrapping() {
 AppErr: type =
     | ParseErr
     | Timeout
-parse: (bad: Bool) -> Result Int ParseErr =
+parse: (bad: Bool) -> Result<Int, ParseErr> =
     n <- if bad: Err DivByZero else: Ok 1
     Ok n
-load: (bad: Bool) -> Result Int AppErr =
+load: (bad: Bool) -> Result<Int, AppErr> =
     n <- parse(bad)
     Ok n
-main: () -> String =
-    direct: Result Int AppErr = Err (NotInt "x")
-    matched: String = case load(True):
+main: () -> Str =
+    direct: Result<Int, AppErr> = Err (NotInt "x")
+    matched: Str = case load(True):
         Ok n -> "ok {n}"
         Err DivByZero -> "div"
         Err _ -> "other"
@@ -500,12 +500,12 @@ AppErr: type =
     | ParseErr
     | LocalFsErr
     | Timeout
-group: (e: AppErr) -> String =
+group: (e: AppErr) -> Str =
     case e:
         fe: LocalFsErr -> "fs"
         pe: ParseErr -> "parse"
         Timeout -> "timeout"
-main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(MissingFile)}, {group(Timeout)}"
+main: () -> Str = "{group(DivByZero)}, {group(Negative 1)}, {group(MissingFile)}, {group(Timeout)}"
 "#,
         "parse, parse, fs, timeout",
     );
@@ -517,7 +517,7 @@ main: () -> String = "{group(DivByZero)}, {group(Negative 1)}, {group(MissingFil
 AppErr: type =
     | ParseErr
     | Timeout
-bad: (e: AppErr) -> String =
+bad: (e: AppErr) -> Str =
     case e:
         pe: ParseErr -> "parse"
 main: () -> Int = 0
@@ -532,7 +532,7 @@ main: () -> Int = 0
 AppErr: type =
     | ParseErr
     | Timeout
-bad: (e: AppErr) -> String =
+bad: (e: AppErr) -> Str =
     case e:
         pe: ParseErr -> "parse"
         ie: IntErr -> "int"
@@ -550,7 +550,7 @@ fn ordinary_constructors_do_not_flatten_errors() {
         "ordinary-error-constructor",
         r#"Wrap: type =
     | Wrapped IntErr
-f: () -> Result Int Wrap =
+f: () -> Result<Int, Wrap> =
     x <- Int.div(1, 1)
     Ok x
 main: () -> Int = 0
@@ -564,33 +564,33 @@ main: () -> Int = 0
 fn type_variable_bounds_survive_generalization() {
     assert_runs(
         "bounded-generic",
-        "Meters: type = Int\nplus_one: (x: a) -> Int = x + 1\nmain: () -> Int = plus_one(Meters 41)\n",
+        "Meters: type = Int\nplus_one<a>: (x: a) -> Int = x + 1\nmain: () -> Int = plus_one(Meters 41)\n",
         "42",
     );
     assert_type_error(
         "bound-violation",
-        "plus_one: (x: a) -> Int = x + 1\nmain: () -> Int = plus_one(\"x\")\n",
+        "plus_one<a>: (x: a) -> Int = x + 1\nmain: () -> Int = plus_one(\"x\")\n",
         2,
-        &["实例化", "约束", "String", "Int"],
+        &["实例化", "约束", "Str", "Int"],
     );
     assert_type_error(
         "mutual-recursion-preserves-bound",
-        r#"f: (x: a) -> Int = g(x)
-g: (x: a) -> Int = x + 1
+        r#"f<a>: (x: a) -> Int = g(x)
+g<a>: (x: a) -> Int = x + 1
 main: () -> Int = f("x")
 "#,
         3,
-        &["约束", "String", "Int"],
+        &["约束", "Str", "Int"],
     );
     assert_type_error(
         "contradictory-upper-bounds",
         r#"to_int: (x: Int) -> Int = x
-to_string: (x: String) -> String = x
-bad: (x: a) -> (Int, String) = (to_int(x), to_string(x))
+to_string: (x: Str) -> Str = x
+bad<a>: (x: a) -> (Int, Str) = (to_int(x), to_string(x))
 main: () -> Int = 0
 "#,
         3,
-        &["上界约束矛盾", "Int", "String"],
+        &["上界约束矛盾", "Int", "Str"],
     );
 }
 
@@ -601,7 +601,7 @@ fn fixed_signature_covariance_and_instantiation_order_work() {
         r#"Pt: type = {x: Int, y: Int}
 x_sum: (ps: [{x: Int, y: Int}]) -> Int = ps.fold(0, (acc, p): acc + p.x)
 norm: (p: Pt) -> Int = p.x + p.y
-main: () -> String =
+main: () -> Str =
     ps: [Pt] = [Pt {x: 1, y: 2}, Pt {x: 3, y: 4}]
     mapped: [Int] = ps.map(norm)
     "{x_sum(ps)}, {mapped}"
@@ -614,7 +614,7 @@ main: () -> String =
 fn unstable_negative_recursive_variance_is_rejected() {
     assert_type_error(
         "negative-recursive-variance",
-        "Bad: type a =\n    | Bad ((Bad a) -> Int)\nmain: () -> Int = 0\n",
+        "Bad<a>: type =\n    | Bad ((Bad<a>) -> Int)\nmain: () -> Int = 0\n",
         1,
         &["方差", "逆变递归"],
     );

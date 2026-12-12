@@ -261,7 +261,7 @@ fn shared_effect_is_the_union_not_the_first_callback() {
     assert_runs(
         "pure-then-world",
         &format!(
-            "{CORE}main: () !-> String =\n    c := make_counter()\n    a := twice(c)\n    b := both((): 4, c)\n    d := apply(twice, c)\n    \"{{a}}, {{b}}, {{d}}\"\n"
+            "{CORE}main: () !-> Str =\n    c := make_counter()\n    a := twice(c)\n    b := both((): 4, c)\n    d := apply(twice, c)\n    \"{{a}}, {{b}}, {{d}}\"\n"
         ),
         "3, 7, 9",
     );
@@ -299,16 +299,16 @@ fn worldly_pass_through_returned_closure_marks_only_the_caller() {
     );
 }
 
-const EACH: &str = r#"each: (xs: [a], f: (a) ?-> ()) ?-> () =
+const EACH: &str = r#"each<a>: (xs: [a], f: (a) ?-> ()) ?-> () =
     case first(xs):
         None -> ()
         Some x ->
             f(x)
             each(xs[1:], f)
-each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
+each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
     each(xs, f)
     o.println("done")
-print_table: (o: Out, rows: [a], fmt: (a) ?-> String) !?-> () =
+print_table<a>: (o: Out, rows: [a], fmt: (a) ?-> Str) !?-> () =
     each(rows, (row): o.println(fmt(row)))
 print_numbers: (o: Out) !-> () = print_table(o, [1, 2], (n): "{n}")
 map_div: (xs: [Int], f: (Int) ?-> Int) ?~> [Int] = [f(xs[0]) / length(xs)]
@@ -346,8 +346,8 @@ fn cell_writers_are_worldly_effect_arguments() {
 #[test]
 fn effect_declarations_report_missing_bits_and_wide_arrows() {
     let wrong_world = EACH.replace(
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) ?-> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) ?-> ()",
     );
     assert_error(
         "q-cannot-hold-world",
@@ -358,8 +358,8 @@ fn effect_declarations_report_missing_bits_and_wide_arrows() {
     );
 
     let fixed_world = EACH.replace(
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !-> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !-> ()",
     );
     assert_error(
         "fixed-world-cannot-hide-callback-abort",
@@ -370,8 +370,8 @@ fn effect_declarations_report_missing_bits_and_wide_arrows() {
     );
 
     let wide = EACH.replace(
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
-        "each_then_print: (xs: [a], f: (a) ?-> (), o: Out) !~> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> ()",
+        "each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !~> ()",
     );
     assert_warns("wide-fixed-top", &wide, &["!~>", "!?->"]);
 

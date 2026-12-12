@@ -229,7 +229,7 @@ fn unsupported_features_are_reported_not_reinterpreted() {
     // 函数值插值：显示语义设计未定，明确拒绝而不是打印指针或捕获
     let path = write_temp(
         "interp",
-        b"main: () -> String =\n    f: (Int) -> Int = (x): x\n    \"{f}\"\n",
+        b"main: () -> Str =\n    f: (Int) -> Int = (x): x\n    \"{f}\"\n",
     );
     let out = eko(&["check", path.as_str()]);
     assert_eq!(out.status.code(), Some(1));
@@ -323,7 +323,7 @@ fn excessive_source_nesting_is_rejected_without_process_abort() {
     for _ in 0..20 {
         nested = format!("\"{{f({nested}, {})}}\"", vec!["1"; 150].join(" + "));
     }
-    let deep_interpolation = format!("main: () -> String = {nested}\n");
+    let deep_interpolation = format!("main: () -> Str = {nested}\n");
 
     for (name, source) in [
         ("deep-unary", deep_unary),

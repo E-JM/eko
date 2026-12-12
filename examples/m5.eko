@@ -1,11 +1,11 @@
 // examples/m5.eko — M5：HM 推断与用户泛型
 // 签名里的裸小写名字是类型变量：定义体内固定（rigid），每个调用点各自实例化；返回类型可省略，
-// `:=` 免注解；局部不可变 `let` 泛化；用户泛型（Tree a / Pair a b）与内建 Option / Result 走同一套
+// `:=` 免注解；局部不可变 `let` 泛化；用户泛型（Tree<a> / Pair<a, b>）与内建 Option / Result 走同一套
 // 和类型参数替换，运行时擦除。仍是显式效应、没有隐式上行（M6）、没有 var / !-> / ?（M7）。
-// eko run examples/m5.eko → main 返回一行可断言的 String（tests/m5.rs）。
+// eko run examples/m5.eko → main 返回一行可断言的 Str（tests/m5.rs）。
 
 // ---- 恒等函数：同一个 id 在同一表达式里取不同类型
-id: (x: a) -> a = x
+id<a>: (x: a) -> a = x
 
 // ---- 返回类型推断；`:=` 顶层绑定（纯值，不前向引用）
 double: (x: Int) = x * 2
@@ -18,12 +18,12 @@ even: (n: Int) = if n == 0: True else: odd(n - 1)
 odd: (n: Int) = if n == 0: False else: even(n - 1)
 
 // ---- 高阶：map / fold 风格用用户函数写（不新增内建）；参数类型变量由实参定下
-map: (xs: [a], f: (a) -> b) =
+map<a, b>: (xs: [a], f: (a) -> b) =
     case get(xs, 0):
         None     -> []
         Some head -> [f(head)] ++ map(xs[1:], f)
 
-fold: (xs: [a], init: b, f: (b, a) -> b) =
+fold<a, b>: (xs: [a], init: b, f: (b, a) -> b) =
     case get(xs, 0):
         None     -> init
         Some head -> fold(xs[1:], f(init, head), f)
@@ -31,23 +31,23 @@ fold: (xs: [a], init: b, f: (b, a) -> b) =
 sum: (xs: [Int]) -> Int = fold(xs, 0, (acc, n): acc + n)
 
 // ---- 用户泛型：构造、模式匹配、递归遍历；类型参数在载荷里按应用点替换
-Pair: type a b =
+Pair<a, b>: type =
     | Pair {first: a, second: b}
 
-Tree: type a =
+Tree<a>: type =
     | Leaf
-    | Node {left: Tree a, value: a, right: Tree a}
+    | Node {left: Tree<a>, value: a, right: Tree<a>}
 
-swap: (p: Pair a b) -> Pair b a =
+swap<a, b>: (p: Pair<a, b>) -> Pair<b, a> =
     case p:
         Pair {first, second} -> Pair {first: second, second: first}
 
-size: (t: Tree a) -> Int =
+size<a>: (t: Tree<a>) -> Int =
     case t:
         Leaf                  -> 0
         Node {left, _, right} -> 1 + size(left) + size(right)
 
-insert: (t: Tree Int, v: Int) -> Tree Int =
+insert: (t: Tree<Int>, v: Int) -> Tree<Int> =
     case t:
         Leaf -> Node {left: Leaf, value: v, right: Leaf}
         Node {left, value, right} ->
@@ -56,24 +56,24 @@ insert: (t: Tree Int, v: Int) -> Tree Int =
             else:
                 Node {left: left, value: value, right: insert(right, v)}
 
-in_order: (t: Tree a) -> [a] =
+in_order<a>: (t: Tree<a>) -> [a] =
     case t:
         Leaf                   -> []
         Node {left, value, right} -> in_order(left) ++ [value] ++ in_order(right)
 
 // ---- 内建泛型嵌套：Option 里装 Result；<- 让省略的返回类型定成 Result
-safe_half: (n: Int) -> Result Int IntErr =
+safe_half: (n: Int) -> Result<Int, IntErr> =
     half <- Int.div(n, 2)
     if half * 2 == n: Ok half else: Err RemByZero
 
 // ---- 综合入口：多态实例化、局部泛化、高阶函数、递归泛型与内建泛型嵌套
-main: () -> String =
+main: () -> Str =
     a := id(1)
     b := id("two")
     inc := (x): x + 1
     twice := (f): (x): f(f(x))
-    t: Tree Int = insert(insert(insert(Leaf, 2), 1), 3)
+    t: Tree<Int> = insert(insert(insert(Leaf, 2), 1), 3)
     p := swap(Pair {first: 1, second: "one"})
-    nested: Option (Result Int IntErr) = Some (safe_half(8))
-    missing: Option (Result Int IntErr) = None
+    nested: Option<Result<Int, IntErr>> = Some (safe_half(8))
+    missing: Option<Result<Int, IntErr>> = None
     "{a} {b} {inc(41)} {twice(double)(1)} {answer} {fact(5)} {even(10)} {odd(7)}, {map([1, 2, 3], inc)}, {sum([1, 2, 3, 4])}, {size(t)}, {in_order(t)}, {p}, {nested}, {safe_half(7)}, {missing}, {get(["a", "b"], 1)}"

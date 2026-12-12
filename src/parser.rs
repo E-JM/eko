@@ -155,6 +155,7 @@ fn error_decl(name: Ident, span: Span) -> Decl {
     Decl {
         name,
         span,
+        visibility: Visibility::Private,
         kind: DeclKind::Error,
     }
 }
@@ -241,6 +242,11 @@ impl Parser {
             span,
             format!("{}：尚未支持（见 spec/mvp.md）", feature.as_ref()),
         );
+    }
+
+    fn deprecated(&mut self, span: Span, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::warning(codes::DEPRECATED, span, message));
     }
 
     fn expect(&mut self, kind: &TokenKind, what: &str) -> Option<Token> {
@@ -468,6 +474,12 @@ impl Parser {
     /// 参数全部命名的纯函数可以连箭头带返回类型一起省略（`double: (x: Int) = x * 2`）。
     fn parse_decl(&mut self) -> Option<Decl> {
         let start = self.peek_span();
+        let visibility = if self.at_ident("pub") {
+            self.bump();
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             let found = self.peek().describe();
             self.error(
@@ -498,17 +510,28 @@ impl Parser {
             return Some(error_decl(name, name_tok.span));
         }
         if self.at(&TokenKind::Dot) {
-            return Some(self.parse_method_decl(name, name_tok.span));
+            return Some(self.parse_method_decl(name, start, visibility));
         }
+        let static_params = if self.at(&TokenKind::Lt) {
+            self.parse_static_params()
+        } else {
+            Vec::new()
+        };
         if self.at(&TokenKind::ColonEq) {
             // `名字 := 值`：类型由右边推断（M5）。
+            if !static_params.is_empty() {
+                self.unsupported(static_params[0].span, "推断顶层值绑定上的显式静态参数");
+            }
             self.bump();
             let body = self.parse_body();
-            let span = name_tok.span.to(body.span);
+            let span = start.to(body.span);
             return Some(Decl {
                 name,
                 span,
+                visibility,
                 kind: DeclKind::Binding(Binding {
+                    static_params: Vec::new(),
+                    bounds: Vec::new(),
                     ty: None,
                     init: body,
                 }),
@@ -521,7 +544,43 @@ impl Parser {
         match self.peek() {
             TokenKind::Type => {
                 let type_tok = self.bump();
-                return Some(self.parse_type_decl(name, name_tok.span, type_tok.span));
+                return Some(self.parse_type_decl(
+                    name,
+                    start,
+                    type_tok.span,
+                    static_params,
+                    visibility,
+                    false,
+                ));
+            }
+            TokenKind::Ident(s) if s == "alias" => {
+                self.bump();
+                return Some(self.parse_alias_decl(name, start, static_params, visibility));
+            }
+            TokenKind::Ident(s) if s == "opaque" => {
+                let opaque = self.bump();
+                if self
+                    .expect(&TokenKind::Type, "`opaque` 后面的 `type`")
+                    .is_none()
+                {
+                    self.skip_decl_rest();
+                    return Some(error_decl(name, start.to(opaque.span)));
+                }
+                let mut decl =
+                    self.parse_type_decl(name, start, opaque.span, static_params, visibility, true);
+                if let DeclKind::Type(ty) = decl.kind {
+                    decl.kind = DeclKind::Opaque(ty);
+                }
+                return Some(decl);
+            }
+            TokenKind::Ident(s) if s == "dim" => {
+                let span = self.bump().span;
+                self.unsupported(
+                    span,
+                    "`dim` 量纲声明（量纲仅是 design/proposals 中的推迟提案）",
+                );
+                self.skip_decl_rest();
+                return Some(error_decl(name, start.to(span)));
             }
             TokenKind::Test => {
                 let span = self.peek_span();
@@ -533,7 +592,13 @@ impl Parser {
             _ => {}
         }
         let ty = self.parse_type();
-        let decl_span = name_tok.span.to(ty.span);
+        if static_params.is_empty()
+            && !matches!(&ty.kind, TypeKind::Fn { params, .. } if params.iter().any(|p| p.name.is_none()))
+        {
+            self.warn_legacy_implicit_params(&ty);
+        }
+        let bounds = self.parse_where_bounds();
+        let decl_span = start.to(bounds.last().map_or(ty.span, |b| b.span));
         if matches!(
             &ty.kind,
             TypeKind::Fn {
@@ -551,14 +616,19 @@ impl Parser {
             return Some(error_decl(name, decl_span));
         }
         let body = self.parse_body();
-        let span = name_tok.span.to(body.span);
-        let kind = self.decl_kind(ty, body);
-        Some(Decl { name, span, kind })
+        let span = start.to(body.span);
+        let kind = self.decl_kind(ty, body, static_params, bounds);
+        Some(Decl {
+            name,
+            span,
+            visibility,
+            kind,
+        })
     }
 
     /// `Type.name: (self: …, …) -> R = body`。方法不占自由函数名字；
     /// owner 保存在函数声明里，由 resolver 建方法表。
-    fn parse_method_decl(&mut self, owner: Ident, start: Span) -> Decl {
+    fn parse_method_decl(&mut self, owner: Ident, start: Span, visibility: Visibility) -> Decl {
         self.bump(); // `.`
         let method = match self.peek() {
             TokenKind::Ident(_) => {
@@ -582,18 +652,30 @@ impl Parser {
                 "方法声明写 `Type.name`，Type 大写开头、name 小写开头",
             );
         }
-        if self.expect(&TokenKind::Colon, "方法名后面的 `:`").is_none() {
+        let static_params = if self.at(&TokenKind::Lt) {
+            self.parse_static_params()
+        } else {
+            Vec::new()
+        };
+        if self
+            .expect(&TokenKind::Colon, "方法静态参数后面的 `:`")
+            .is_none()
+        {
             self.skip_decl_rest();
             return error_decl(method, start);
         }
         let ty = self.parse_type();
+        if static_params.is_empty() {
+            self.warn_legacy_implicit_params(&ty);
+        }
+        let bounds = self.parse_where_bounds();
         if self.expect(&TokenKind::Eq, "方法签名后面的 `=`").is_none() {
             self.skip_decl_rest();
             return error_decl(method, start.to(ty.span));
         }
         let body = self.parse_body();
         let span = start.to(body.span);
-        let kind = self.decl_kind(ty, body);
+        let kind = self.decl_kind(ty, body, static_params, bounds);
         let kind = match kind {
             DeclKind::Func(mut f) => {
                 f.owner = Some(owner);
@@ -607,6 +689,7 @@ impl Parser {
         Decl {
             name: method,
             span,
+            visibility,
             kind,
         }
     }
@@ -618,7 +701,13 @@ impl Parser {
     /// `FuncDecl { ret: None, arrow: PURE }`。`() = …` / `(Int) = …` 没有箭头时分别是 `()` /
     /// `Int` 类型的值绑定，不是函数；`f: (x: Int) ~> = …` 这类残缺形式已在 `parse_decl` 报过
     /// 并落成 `Error`，不会走到这里。
-    fn decl_kind(&mut self, ty: Type, body: Block) -> DeclKind {
+    fn decl_kind(
+        &mut self,
+        ty: Type,
+        body: Block,
+        static_params: Vec<Ident>,
+        bounds: Vec<WhereBound>,
+    ) -> DeclKind {
         let ty_span = ty.span;
         match &ty.kind {
             TypeKind::Fn {
@@ -631,13 +720,10 @@ impl Parser {
                 let arrow = *arrow;
                 if params.iter().all(|p| p.name.is_some()) {
                     // 参数全部命名（或无参）：函数声明。
-                    func_decl(ty, arrow, body)
+                    func_decl(ty, arrow, body, static_params, bounds)
                 } else if !params.is_empty() && params.iter().all(|p| p.name.is_none()) {
                     // 参数全部无名：`f: (Int) -> Int = (x): …` 是函数类型的值绑定。
-                    DeclKind::Binding(Binding {
-                        ty: Some(ty),
-                        init: body,
-                    })
+                    self.binding_decl(ty, body, static_params, bounds)
                 } else {
                     self.unsupported(
                         ty_span,
@@ -674,7 +760,7 @@ impl Parser {
             } => {
                 if !params.is_empty() && params.iter().all(|p| p.name.is_some()) {
                     // 纯函数省略箭头与返回类型（M5）：箭头按 `->` 算。
-                    func_decl(ty, ArrowKind::PURE, body)
+                    func_decl(ty, ArrowKind::PURE, body, static_params, bounds)
                 } else if !params.is_empty() {
                     self.unsupported(
                         ty_span,
@@ -687,17 +773,37 @@ impl Parser {
                 }
             }
             TypeKind::Error => DeclKind::Error,
-            _ => DeclKind::Binding(Binding {
-                ty: Some(ty),
-                init: body,
-            }),
+            _ => self.binding_decl(ty, body, static_params, bounds),
         }
+    }
+
+    fn binding_decl(
+        &mut self,
+        ty: Type,
+        body: Block,
+        static_params: Vec<Ident>,
+        bounds: Vec<WhereBound>,
+    ) -> DeclKind {
+        DeclKind::Binding(Binding {
+            static_params,
+            bounds,
+            ty: Some(ty),
+            init: body,
+        })
     }
 
     /// 已消费 `名字: type`。和类型声明：`[类型参数…] =` 换行缩进的 `| 构造器 [载荷]` 行；
     /// newtype `Name: type = T` 的表示类型存进 `TypeDecl.representation`（M6）。
     /// 类型参数（`Tree: type a = …`，M5）按声明顺序存进 `TypeDecl.params`。
-    fn parse_type_decl(&mut self, name: Ident, start: Span, type_kw: Span) -> Decl {
+    fn parse_type_decl(
+        &mut self,
+        name: Ident,
+        start: Span,
+        type_kw: Span,
+        static_params: Vec<Ident>,
+        visibility: Visibility,
+        opaque: bool,
+    ) -> Decl {
         if !name.is_upper() {
             self.error(
                 codes::SYNTAX,
@@ -705,7 +811,28 @@ impl Parser {
                 format!("类型名要大写开头：`{}`", name.name),
             );
         }
-        let params = self.parse_type_params();
+        let params = if static_params.is_empty() && !opaque {
+            let legacy = self.parse_type_params();
+            if let (Some(first), Some(last)) = (legacy.first(), legacy.last()) {
+                self.deprecated(
+                    first.span.to(last.span),
+                    "旧类型参数声明已弃用：把参数写到类型名后，例如 `Tree<a>: type`",
+                );
+            }
+            legacy
+        } else {
+            if matches!(self.peek(), TokenKind::Ident(_)) {
+                let span = self.peek_span();
+                self.error(
+                    codes::SYNTAX,
+                    span,
+                    "静态参数只能写在类型名后的 `<...>` 中，不能同时沿用 `type a`",
+                );
+                self.skip_decl_rest();
+                return error_decl(name, start.to(span));
+            }
+            static_params
+        };
         if self.at(&TokenKind::Comma) {
             let span = self.peek_span();
             self.error(
@@ -744,6 +871,7 @@ impl Parser {
             return Decl {
                 name,
                 span,
+                visibility,
                 kind: DeclKind::Type(TypeDecl {
                     params,
                     variants: Vec::new(),
@@ -805,11 +933,231 @@ impl Parser {
         Decl {
             name,
             span,
+            visibility,
             kind: DeclKind::Type(TypeDecl {
                 params,
                 variants,
                 representation: None,
             }),
+        }
+    }
+
+    fn parse_alias_decl(
+        &mut self,
+        name: Ident,
+        start: Span,
+        params: Vec<Ident>,
+        visibility: Visibility,
+    ) -> Decl {
+        if !name.is_upper() {
+            self.error(
+                codes::SYNTAX,
+                name.span,
+                format!("类型同义名要大写开头：`{}`", name.name),
+            );
+        }
+        if self.expect(&TokenKind::Eq, "alias 声明的 `=`").is_none() {
+            self.skip_decl_rest();
+            return error_decl(name, start);
+        }
+        let target = self.parse_type();
+        let span = start.to(target.span);
+        self.end_of_line();
+        Decl {
+            name,
+            span,
+            visibility,
+            kind: DeclKind::Alias(AliasDecl { params, target }),
+        }
+    }
+
+    /// 名字后的 `<a, b>`：当前所有静态参数都是普通类型参数。
+    fn parse_static_params(&mut self) -> Vec<Ident> {
+        let open = self.bump();
+        debug_assert_eq!(open.kind, TokenKind::Lt);
+        let mut params = Vec::new();
+        self.skip_angle_layout();
+        if self.at(&TokenKind::Gt) {
+            let span = open.span.to(self.bump().span);
+            self.error(codes::SYNTAX, span, "静态参数表 `<...>` 不能为空");
+            return params;
+        }
+        loop {
+            self.skip_angle_layout();
+            match self.peek() {
+                TokenKind::Ident(s) if s == "in" || s == "out" => {
+                    let span = self.bump().span;
+                    self.unsupported(
+                        span,
+                        "`in` / `out` 用户类型方差注解（新版自定义泛型参数一律不变）",
+                    );
+                    if matches!(self.peek(), TokenKind::Ident(_)) {
+                        self.bump();
+                    }
+                }
+                TokenKind::Ident(_) => {
+                    let t = self.bump();
+                    let TokenKind::Ident(s) = t.kind else {
+                        break;
+                    };
+                    let param = Ident {
+                        name: s,
+                        span: t.span,
+                    };
+                    self.push_static_param(&mut params, param);
+                    if self.at(&TokenKind::Colon) {
+                        let colon = self.bump();
+                        self.unsupported(
+                            colon.span,
+                            "静态参数的 kind 注解（当前静态参数全部是普通类型，不支持 `dim`）",
+                        );
+                        if !matches!(
+                            self.peek(),
+                            TokenKind::Comma | TokenKind::Gt | TokenKind::Eof
+                        ) {
+                            self.bump();
+                        }
+                    }
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("静态参数要是小写类型参数名，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::Lt, TokenKind::Gt);
+                    break;
+                }
+            }
+            self.skip_angle_layout();
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                    self.skip_angle_layout();
+                    if self.at(&TokenKind::Gt) {
+                        self.bump();
+                        break;
+                    }
+                }
+                TokenKind::Gt => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("静态参数之间要有 `,`，或以 `>` 结束，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::Lt, TokenKind::Gt);
+                    break;
+                }
+            }
+        }
+        params
+    }
+
+    fn push_static_param(&mut self, params: &mut Vec<Ident>, param: Ident) {
+        if !param.name.starts_with(|c: char| c.is_ascii_lowercase()) {
+            self.error(
+                codes::SYNTAX,
+                param.span,
+                format!(
+                    "类型参数要小写开头：`{}`（大写开头是类型名 / 构造器名）",
+                    param.name
+                ),
+            );
+        } else if let Some(first) = params.iter().find(|p| p.name == param.name) {
+            let diag = Diagnostic::error(
+                codes::SYNTAX,
+                param.span,
+                format!("类型参数 `{}` 重复", param.name),
+            )
+            .with_label(first.span, "第一次在这里声明");
+            self.diagnostics.push(diag);
+            return;
+        }
+        params.push(param);
+    }
+
+    fn parse_where_bounds(&mut self) -> Vec<WhereBound> {
+        let mut bounds = Vec::new();
+        if !self.at_ident("where") {
+            return bounds;
+        }
+        self.bump();
+        loop {
+            let start = self.peek_span();
+            let var = match self.peek() {
+                TokenKind::Ident(_) => {
+                    let t = self.bump();
+                    let TokenKind::Ident(name) = t.kind else {
+                        break;
+                    };
+                    Ident { name, span: t.span }
+                }
+                _ => {
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        start,
+                        format!("`where` 后要是类型变量上界约束，发现 {found}"),
+                    );
+                    self.skip_to_line_end();
+                    break;
+                }
+            };
+            if !var.name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                self.error(codes::SYNTAX, var.span, "where 约束左侧要是小写类型变量");
+            }
+            self.expect(&TokenKind::Lt, "where 约束的 `<:`");
+            self.expect(&TokenKind::Colon, "where 约束的 `<:`");
+            let upper = self.parse_type();
+            let span = var.span.to(upper.span);
+            bounds.push(WhereBound { var, upper, span });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+                if self.at(&TokenKind::Eq) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        bounds
+    }
+
+    fn warn_legacy_implicit_params(&mut self, ty: &Type) {
+        fn find(ty: &Type) -> Option<Ident> {
+            match &ty.kind {
+                TypeKind::Name(name) if name.name.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                    Some(name.clone())
+                }
+                TypeKind::Fn { params, ret, .. } => params
+                    .iter()
+                    .find_map(|p| find(&p.ty))
+                    .or_else(|| ret.as_deref().and_then(find)),
+                TypeKind::List(elem) => find(elem),
+                TypeKind::Tuple(elems) => elems.iter().find_map(find),
+                TypeKind::Record(fields) => fields.iter().find_map(|f| find(&f.ty)),
+                TypeKind::App { args, .. } | TypeKind::Qualified { args, .. } => {
+                    args.iter().find_map(find)
+                }
+                TypeKind::Name(_) | TypeKind::Unit | TypeKind::Error => None,
+            }
+        }
+        if let Some(param) = find(ty) {
+            self.deprecated(
+                param.span,
+                format!(
+                    "旧式隐式泛型参数已弃用：在声明名后显式写 `<{}>`",
+                    param.name
+                ),
+            );
         }
     }
 
@@ -1474,6 +1822,10 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RParen) {
+                        let close = self.bump();
+                        return (fields, close.span);
+                    }
                 }
                 TokenKind::RParen => {
                     let close = self.bump();
@@ -1686,6 +2038,10 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RParen) {
+                        let r = self.bump();
+                        return (args, r.span);
+                    }
                 }
                 TokenKind::RParen => {
                     let r = self.bump();
@@ -1736,6 +2092,9 @@ impl Parser {
                     name: s,
                     span: t.span,
                 };
+                if ident.name == "String" {
+                    self.deprecated(t.span, "文本类型命名空间 `String` 已改名为 `Str`");
+                }
                 if !ident.is_upper()
                     && self.at(&TokenKind::Dot)
                     && matches!(self.peek_at(1), TokenKind::Ident(s) if s.chars().next().is_some_and(char::is_uppercase))
@@ -1889,6 +2248,13 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RBracket) {
+                        let r = self.bump();
+                        return Expr {
+                            kind: ExprKind::List(elems),
+                            span: open.to(r.span),
+                        };
+                    }
                 }
                 TokenKind::RBracket => {
                     let r = self.bump();
@@ -1952,6 +2318,13 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RBrace) {
+                        let r = self.bump();
+                        return Expr {
+                            kind: ExprKind::Record(fields),
+                            span: open.to(r.span),
+                        };
+                    }
                 }
                 TokenKind::RBrace => {
                     let r = self.bump();
@@ -1999,6 +2372,17 @@ impl Parser {
             let mut elems = vec![inner];
             loop {
                 self.bump(); // `,`
+                if self.at(&TokenKind::RParen) {
+                    let r = self.bump();
+                    if elems.len() < 2 {
+                        self.error(codes::SYNTAX, open.to(r.span), "元组至少需要两个元素");
+                        return self.error_expr(open.to(r.span));
+                    }
+                    return Expr {
+                        kind: ExprKind::Tuple(elems),
+                        span: open.to(r.span),
+                    };
+                }
                 elems.push(self.parse_expr(0));
                 match self.peek() {
                     TokenKind::Comma => {}
@@ -2068,6 +2452,9 @@ impl Parser {
                 match self.peek() {
                     TokenKind::Comma => {
                         self.bump();
+                        if self.at(&TokenKind::RParen) {
+                            break;
+                        }
                     }
                     TokenKind::RParen => break,
                     _ => {
@@ -2651,6 +3038,24 @@ impl Parser {
             let mut elems = vec![first];
             loop {
                 self.bump(); // `,`
+                if self.at(&TokenKind::RParen) {
+                    let r = self.bump();
+                    if elems.len() < 2 {
+                        self.error(
+                            codes::SYNTAX,
+                            open.span.to(r.span),
+                            "元组模式至少需要两个元素",
+                        );
+                        return Pattern {
+                            kind: PatternKind::Error,
+                            span: open.span.to(r.span),
+                        };
+                    }
+                    return Pattern {
+                        kind: PatternKind::Tuple(elems),
+                        span: open.span.to(r.span),
+                    };
+                }
                 elems.push(self.parse_pattern());
                 match self.peek() {
                     TokenKind::Comma => {}
@@ -2760,6 +3165,10 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RBrace) {
+                        self.bump();
+                        return;
+                    }
                 }
                 TokenKind::RBrace => {
                     self.bump();
@@ -2799,32 +3208,79 @@ impl Parser {
         let head_span = head.span;
         match head.kind {
             TypeKind::Name(name) => {
+                let (mut args, used_angle, end) = if self.at(&TokenKind::Lt) {
+                    let (args, end) = self.parse_angle_type_args();
+                    (args, true, end)
+                } else {
+                    (Vec::new(), false, head_span)
+                };
                 if self.at_type_atom() {
-                    let mut args = Vec::new();
+                    let legacy_start = self.peek_span();
+                    if used_angle {
+                        self.error(
+                            codes::SYNTAX,
+                            legacy_start,
+                            "不能混用 `Type<A>` 与旧式空格类型实参；请统一使用 `<...>`",
+                        );
+                    }
                     while self.at_type_atom() {
                         args.push(self.parse_type_atom());
                     }
                     let end = args.last().map_or(head_span, |a| a.span);
+                    if !used_angle && Self::legacy_generic_head(&name.name) {
+                        self.deprecated(
+                            head_span.to(end),
+                            "旧式空格类型应用已弃用：改写为 `Type<A, B>`",
+                        );
+                    }
                     return Type {
                         kind: TypeKind::App { head: name, args },
                         span: head_span.to(end),
                     };
                 }
-                Type {
-                    kind: TypeKind::Name(name),
-                    span: head_span,
+                if args.is_empty() && !used_angle {
+                    Type {
+                        kind: TypeKind::Name(name),
+                        span: head_span,
+                    }
+                } else {
+                    Type {
+                        kind: TypeKind::App { head: name, args },
+                        span: head_span.to(end),
+                    }
                 }
             }
-            // `core.Box Int`：限定名与 `App` 同一口径地带类型实参（M7a）。
             TypeKind::Qualified {
                 module,
                 name,
                 mut args,
             } => {
-                while self.at_type_atom() {
-                    args.push(self.parse_type_atom());
+                let (used_angle, mut end) = if self.at(&TokenKind::Lt) {
+                    let (parsed, end) = self.parse_angle_type_args();
+                    args = parsed;
+                    (true, end)
+                } else {
+                    (false, head_span)
+                };
+                if self.at_type_atom() {
+                    if used_angle {
+                        self.error(
+                            codes::SYNTAX,
+                            self.peek_span(),
+                            "不能混用限定类型的 `<...>` 与旧式空格类型实参",
+                        );
+                    }
+                    while self.at_type_atom() {
+                        args.push(self.parse_type_atom());
+                    }
+                    end = args.last().map_or(head_span, |a| a.span);
+                    if !used_angle {
+                        self.deprecated(
+                            head_span.to(end),
+                            "旧式空格类型应用已弃用：改写为 `module.Type<A, B>`",
+                        );
+                    }
                 }
-                let end = args.last().map_or(head_span, |a| a.span);
                 Type {
                     kind: TypeKind::Qualified { module, name, args },
                     span: head_span.to(end),
@@ -2837,11 +3293,86 @@ impl Parser {
         }
     }
 
-    fn at_type_atom(&self) -> bool {
-        matches!(
+    fn parse_angle_type_args(&mut self) -> (Vec<Type>, Span) {
+        let open = self.bump();
+        debug_assert_eq!(open.kind, TokenKind::Lt);
+        let mut args = Vec::new();
+        let mut end;
+        self.skip_angle_layout();
+        if self.at(&TokenKind::Gt) {
+            end = self.bump().span;
+            self.error(
+                codes::SYNTAX,
+                open.span.to(end),
+                "类型实参表 `<...>` 不能为空",
+            );
+            return (args, open.span.to(end));
+        }
+        loop {
+            self.skip_angle_layout();
+            let arg = self.parse_type();
+            end = arg.span;
+            args.push(arg);
+            self.skip_angle_layout();
+            match self.peek() {
+                TokenKind::Comma => {
+                    self.bump();
+                    self.skip_angle_layout();
+                    if self.at(&TokenKind::Gt) {
+                        end = self.bump().span;
+                        break;
+                    }
+                }
+                TokenKind::Gt => {
+                    end = self.bump().span;
+                    break;
+                }
+                _ => {
+                    let span = self.peek_span();
+                    let found = self.peek().describe();
+                    self.error(
+                        codes::SYNTAX,
+                        span,
+                        format!("类型实参之间要有 `,`，或以 `>` 结束，发现 {found}"),
+                    );
+                    self.skip_balanced(TokenKind::Lt, TokenKind::Gt);
+                    break;
+                }
+            }
+        }
+        (args, open.span.to(end))
+    }
+
+    fn skip_angle_layout(&mut self) {
+        while matches!(
             self.peek(),
-            TokenKind::Ident(_) | TokenKind::LParen | TokenKind::LBracket
-        )
+            TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+        ) {
+            self.bump();
+        }
+    }
+
+    fn legacy_generic_head(name: &str) -> bool {
+        name.starts_with(|c: char| c.is_ascii_uppercase())
+            && !matches!(
+                name,
+                "Int"
+                    | "Bool"
+                    | "String"
+                    | "Str"
+                    | "Char"
+                    | "Out"
+                    | "In"
+                    | "Fs"
+                    | "File"
+                    | "IntErr"
+                    | "FsErr"
+            )
+    }
+
+    fn at_type_atom(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(s) if s != "where")
+            || matches!(self.peek(), TokenKind::LParen | TokenKind::LBracket)
     }
 
     fn parse_type_atom(&mut self) -> Type {
@@ -2856,6 +3387,9 @@ impl Parser {
                     name: s,
                     span: t.span,
                 };
+                if ident.name == "String" {
+                    self.deprecated(t.span, "文本类型 `String` 已改名为 `Str`");
+                }
                 if self.at(&TokenKind::Dot) {
                     return self.parse_qualified_type(ident);
                 }
@@ -3021,6 +3555,10 @@ impl Parser {
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RBrace) {
+                        let r = self.bump();
+                        return Some((fields, open.to(r.span)));
+                    }
                 }
                 TokenKind::RBrace => {
                     let r = self.bump();
@@ -3052,11 +3590,17 @@ impl Parser {
             };
         }
         let mut params = Vec::new();
+        let mut trailing_comma = false;
         loop {
             params.push(self.parse_type_param());
             match self.peek() {
                 TokenKind::Comma => {
                     self.bump();
+                    if self.at(&TokenKind::RParen) {
+                        self.bump();
+                        trailing_comma = true;
+                        break;
+                    }
                 }
                 TokenKind::RParen => {
                     self.bump();
@@ -3075,6 +3619,11 @@ impl Parser {
         }
         if params.iter().all(|p| p.name.is_none()) {
             if params.len() == 1 {
+                if trailing_comma {
+                    let span = open.span.to(params[0].span);
+                    self.error(codes::SYNTAX, span, "元组类型至少需要两个元素");
+                    return self.error_type(span);
+                }
                 return params.remove(0).ty;
             }
             let span = open.span.to(params.last().map_or(open.span, |p| p.span));
@@ -3150,10 +3699,11 @@ impl Parser {
 
     /// 当前 token 能否开始一个类型（`parse_type_atom` 接受的四种开头，含记录类型 `{`）。
     fn at_type_start(&self) -> bool {
-        matches!(
-            self.peek(),
-            TokenKind::Ident(_) | TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
-        )
+        matches!(self.peek(), TokenKind::Ident(s) if s != "where")
+            || matches!(
+                self.peek(),
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+            )
     }
 
     fn parse_type_param(&mut self) -> TypeParam {
@@ -3206,7 +3756,13 @@ enum Bracket {
 
 /// 参数全部命名的函数类型 → 函数声明；`ret` 原样保留（`None` 是省略的返回类型），
 /// `arrow` 是声明的箭头（省略时调用方传 `PURE`）。
-fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
+fn func_decl(
+    ty: Type,
+    arrow: ArrowKind,
+    body: Block,
+    static_params: Vec<Ident>,
+    bounds: Vec<WhereBound>,
+) -> DeclKind {
     let TypeKind::Fn { params, ret, .. } = ty.kind else {
         return DeclKind::Error;
     };
@@ -3224,6 +3780,8 @@ fn func_decl(ty: Type, arrow: ArrowKind, body: Block) -> DeclKind {
         .collect();
     DeclKind::Func(FuncDecl {
         owner: None,
+        static_params,
+        bounds,
         params,
         ret: ret.map(|r| *r),
         arrow,
@@ -3565,7 +4123,7 @@ mod tests {
 
     #[test]
     fn string_interpolation_becomes_expressions() {
-        let program = parse_ok("f: () -> String = \"a {x + 1} b\"\n");
+        let program = parse_ok("f: () -> Str = \"a {x + 1} b\"\n");
         let body = func_body(&program);
         let [BlockItem::Expr(e)] = &body.items[..] else {
             panic!()
@@ -3577,7 +4135,7 @@ mod tests {
         assert_eq!(parts[0], StrPart::Text("a ".to_string()));
         assert!(matches!(&parts[1], StrPart::Interp(inner) if shape(inner) == "Add(x, Int(1))"));
         assert_eq!(parts[2], StrPart::Text(" b".to_string()));
-        assert_eq!(e.span, Span::new(18, 31));
+        assert_eq!(e.span, Span::new(15, 28));
     }
 
     #[test]
@@ -3711,7 +4269,7 @@ mod tests {
         );
         // 元组 / list / 记录类型
         let program =
-            parse_ok("f: (p: (Int, String), xs: [Int], r: {x: Int}) -> (Int, Int) = (1, 2)\n");
+            parse_ok("f: (p: (Int, Str), xs: [Int], r: {x: Int}) -> (Int, Int) = (1, 2)\n");
         let DeclKind::Func(f) = &program.decls[0].kind else {
             panic!()
         };
@@ -3740,7 +4298,6 @@ mod tests {
             "f: () -> Int =\n    {1: 2}\n",
             "f: () -> Int =\n    (1,)\n",
             "f: () -> {x: Int y: Int} = 1\n",
-            "f: () -> Int =\n    [1,]\n",
         ] {
             let d = parse_diags(src);
             assert!(!d.is_empty(), "{src:?}");
@@ -3807,7 +4364,7 @@ mod tests {
             ("f: () -> Int =\n    #{1}\n", "dict"),
             ("f: (x: Int, Int) -> Int = x\n", "混合命名"),
             ("f: (x: Int, Int) = x\n", "混合命名"),
-            ("Join: type a = extern\n", "extern"),
+            ("Join<a>: type = extern\n", "extern"),
             ("test_x: test = 1\n", "test"),
             ("import core.{lex}\n", "选择性导入"),
             ("import core as c\n", "as"),
@@ -3915,8 +4472,8 @@ mod tests {
             matches!(&f.ret.as_ref().unwrap().kind, TypeKind::Qualified { module, name, args } if module.name == "core" && name.name == "Shape" && args.is_empty())
         );
 
-        // `core.Box Int`：限定名带类型实参，与 `App` 同一口径
-        let program = parse_ok("f: (b: core.Box Int) -> Int = 1\n");
+        // `core.Box<Int>`：限定名带类型实参，与 `App` 同一口径
+        let program = parse_ok("f: (b: core.Box<Int>) -> Int = 1\n");
         let DeclKind::Func(f) = &program.decls[0].kind else {
             panic!()
         };
@@ -3926,11 +4483,11 @@ mod tests {
         assert_eq!((module.name.as_str(), name.name.as_str()), ("core", "Box"));
         assert_eq!(args.len(), 1);
         assert!(matches!(&args[0].kind, TypeKind::Name(i) if i.name == "Int"));
-        assert_eq!(f.params[0].ty.span, Span::new(7, 19));
+        assert_eq!(f.params[0].ty.span, Span::new(7, 20));
 
         // 嵌套：实参里的限定名、限定名的实参是限定应用、list / 变体载荷
         let program = parse_ok(
-            "f: (xs: [core.Shape], o: Option core.Shape) -> core.Box (core.Pair Int String) = xs[0]\nT: type =\n    | Wrap core.Box Int\n",
+            "f: (xs: [core.Shape], o: Option<core.Shape>) -> core.Box<core.Pair<Int, Str>> = xs[0]\nT: type =\n    | Wrap core.Box<Int>\n",
         );
         let DeclKind::Func(f) = &program.decls[0].kind else {
             panic!()
@@ -4039,7 +4596,7 @@ mod tests {
 
         // 嵌套在其他构造器的实参里、类型分组模式里的限定类型
         let program = parse_ok(
-            "f: (r: Result Int Int) -> Int =\n    case r:\n        Err (core.NotFound n) -> n\n        e: core.ParseErr -> 1\n        _ -> 0\n",
+            "f: (r: Result<Int, Int>) -> Int =\n    case r:\n        Err (core.NotFound n) -> n\n        e: core.ParseErr -> 1\n        _ -> 0\n",
         );
         let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
             panic!()
@@ -4065,7 +4622,7 @@ mod tests {
 
         // 未限定的构造器模式不受影响：module 是 None
         let program = parse_ok(
-            "f: (o: Option Int) -> Int =\n    case o:\n        Some x -> x\n        None -> 0\n",
+            "f: (o: Option<Int>) -> Int =\n    case o:\n        Some x -> x\n        None -> 0\n",
         );
         let [BlockItem::Expr(e)] = &func_body(&program).items[..] else {
             panic!()
@@ -4243,7 +4800,7 @@ mod tests {
             TypeKind::Name(i) if i.name == "Int"
         ));
         let program = parse_ok(
-            "f: () -> Option Int =\n    x <- Some 1\n    y: Int <- Some 2\n    _ <- Some 3\n    Some y\n",
+            "f: () -> Option<Int> =\n    x <- Some 1\n    y: Int <- Some 2\n    _ <- Some 3\n    Some y\n",
         );
         let DeclKind::Func(f) = &program.decls[0].kind else {
             panic!()
@@ -4264,7 +4821,7 @@ mod tests {
     #[test]
     fn pure_functions_may_omit_arrow_and_return_type() {
         // types.eko：参数表含 : 且是 -> 才可省箭头和返回类型
-        let program = parse_ok("double: (x: Int) = x * 2\nid: (x: a) = x\n");
+        let program = parse_ok("double: (x: Int) = x * 2\nid<a>: (x: a) = x\n");
         assert_eq!(program.decls.len(), 2);
         let DeclKind::Func(double) = &program.decls[0].kind else {
             panic!("got {:?}", program.decls[0].kind)
@@ -4291,7 +4848,7 @@ mod tests {
         assert_eq!(a.name, "a");
         assert_eq!(
             (a.span, id.params[0].span),
-            (Span::new(33, 34), Span::new(30, 34))
+            (Span::new(36, 37), Span::new(33, 37))
         );
 
         // 多参数、块体、lambda 体都一样
@@ -4327,7 +4884,7 @@ mod tests {
     #[test]
     fn omitted_arrow_requires_named_nonempty_params() {
         // `()` 与 `(Int)` 没有箭头时是 `()` / `Int` 类型的值绑定，不是函数
-        let program = parse_ok("u: () = ()\nn: (Int) = 1\nt: (Int, String) = (1, \"a\")\n");
+        let program = parse_ok("u: () = ()\nn: (Int) = 1\nt: (Int, Str) = (1, \"a\")\n");
         for decl in &program.decls {
             let DeclKind::Binding(b) = &decl.kind else {
                 panic!("got {:?}", decl.kind)
@@ -4416,7 +4973,7 @@ mod tests {
 
     #[test]
     fn generic_type_declarations_keep_params_in_order() {
-        let src = "Tree: type a =\n    | Leaf\n    | Node {left: Tree a, value: a, right: Tree a}\nPair: type a b =\n    | Pair {first: a, second: b}\nShape: type =\n    | Circle Float\n";
+        let src = "Tree<a>: type =\n    | Leaf\n    | Node {left: Tree<a>, value: a, right: Tree<a>}\nPair<a, b>: type =\n    | Pair {first: a, second: b}\nShape: type =\n    | Circle Float\n";
         let program = parse_ok(src);
         assert_eq!(program.decls.len(), 3);
         let params = |i: usize| match &program.decls[i].kind {
@@ -4427,10 +4984,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             other => panic!("got {other:?}"),
         };
-        assert_eq!(params(0), vec![("a", Span::new(11, 12))]);
+        assert_eq!(params(0), vec![("a", Span::new(5, 6))]);
         assert_eq!(
             params(1),
-            vec![("a", Span::new(88, 89)), ("b", Span::new(90, 91))]
+            vec![("a", Span::new(85, 86)), ("b", Span::new(88, 89))]
         );
         assert!(params(2).is_empty(), "非泛型：params 为空");
         let DeclKind::Type(tree) = &program.decls[0].kind else {
@@ -4464,24 +5021,64 @@ mod tests {
         );
         assert!(matches!(&fields[1].ty.kind, TypeKind::Name(i) if i.name == "a"));
         // 类型名仍要大写开头（报错但继续解析）
-        let (program, d) = parse(tokens("tree: type a =\n    | Leaf\n"));
+        let (program, d) = parse(tokens("tree<a>: type =\n    | Leaf\n"));
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("类型名要大写开头"), "{d:#?}");
         assert!(matches!(program.decls[0].kind, DeclKind::Type(_)));
     }
 
     #[test]
+    fn m8_static_declaration_nodes_and_spans() {
+        let src = "pub id<a, b>: (x: a, y: b) -> Result<a, b> where a <: Int = Ok x\nCallback<a>: alias = (a) -> Int\nPositive: opaque type = Int\n";
+        let program = parse_ok(src);
+        assert_eq!(program.decls.len(), 3);
+        assert_eq!(program.decls[0].visibility, Visibility::Public);
+        let DeclKind::Func(id) = &program.decls[0].kind else {
+            panic!("got {:?}", program.decls[0].kind)
+        };
+        assert_eq!(
+            id.static_params
+                .iter()
+                .map(|p| (p.name.as_str(), p.span))
+                .collect::<Vec<_>>(),
+            vec![("a", Span::new(7, 8)), ("b", Span::new(10, 11))]
+        );
+        assert_eq!(id.bounds.len(), 1);
+        let bound = &id.bounds[0];
+        assert_eq!(bound.var.span, Span::new(49, 50));
+        assert_eq!(bound.upper.span, Span::new(54, 57));
+        assert_eq!(bound.span, Span::new(49, 57));
+        assert!(matches!(&bound.upper.kind, TypeKind::Name(i) if i.name == "Int"));
+        assert!(matches!(
+            &id.ret.as_ref().unwrap().kind,
+            TypeKind::App { head, args } if head.name == "Result" && args.len() == 2
+        ));
+
+        let DeclKind::Alias(alias) = &program.decls[1].kind else {
+            panic!("got {:?}", program.decls[1].kind)
+        };
+        assert_eq!(alias.params.len(), 1);
+        assert!(matches!(alias.target.kind, TypeKind::Fn { .. }));
+        let DeclKind::Opaque(opaque) = &program.decls[2].kind else {
+            panic!("got {:?}", program.decls[2].kind)
+        };
+        assert!(
+            matches!(&opaque.representation, Some(Type { kind: TypeKind::Name(i), .. }) if i.name == "Int")
+        );
+    }
+
+    #[test]
     fn generic_type_params_are_lowercase_and_distinct() {
         // 重复参数：带第一次出现的位置，AST 里只留一份
-        let (program, d) = parse(tokens("T: type a b a =\n    | A\n"));
+        let (program, d) = parse(tokens("T<a, b, a>: type =\n    | A\n"));
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].code, codes::SYNTAX);
-        assert_eq!(d[0].span, Some(Span::new(12, 13)));
+        assert_eq!(d[0].span, Some(Span::new(8, 9)));
         assert!(d[0].message.contains("类型参数 `a` 重复"), "{d:#?}");
         assert_eq!(
             d[0].labels,
             vec![Label {
-                span: Span::new(8, 9),
+                span: Span::new(2, 3),
                 message: "第一次在这里声明".into()
             }]
         );
@@ -4494,10 +5091,10 @@ mod tests {
         );
         // 大写开头是类型名，不是类型变量；`_` 开头也不行
         for (src, bad, span) in [
-            ("T: type A =\n    | A\n", "A", Span::new(8, 9)),
-            ("T: type a B =\n    | A\n", "B", Span::new(10, 11)),
-            ("T: type _a =\n    | A\n", "_a", Span::new(8, 10)),
-            ("T: type _ =\n    | A\n", "_", Span::new(8, 9)),
+            ("T<A>: type =\n    | A\n", "A", Span::new(2, 3)),
+            ("T<a, B>: type =\n    | A\n", "B", Span::new(5, 6)),
+            ("T<_a>: type =\n    | A\n", "_a", Span::new(2, 4)),
+            ("T<_>: type =\n    | A\n", "_", Span::new(2, 3)),
         ] {
             let d = parse_diags(src);
             assert_eq!(d.len(), 1, "{src:?}: {d:#?}");
@@ -4518,7 +5115,7 @@ mod tests {
     #[test]
     fn generic_type_decl_head_errors_recover_without_cascades() {
         // 缺 `=`：只有一条诊断，后面的缩进块一起跳过
-        let d = parse_diags("T: type a\n    | A\nU: type =\n    | B\n");
+        let d = parse_diags("T<a>: type\n    | A\nU: type =\n    | B\n");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].code, codes::SYNTAX);
         assert!(d[0].message.contains("type 声明的 `=`"), "{d:#?}");
@@ -4526,27 +5123,27 @@ mod tests {
         let d = parse_diags("T: type");
         assert_eq!(d.len(), 1, "{d:#?}");
         // 变体仍要换行缩进（等号右边不换行按 newtype 拒绝，提示里说明要换行缩进）
-        let d = parse_diags("T: type a = | A\n");
+        let d = parse_diags("T<a>: type = | A\n");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(d[0].code, codes::UNSUPPORTED);
         assert!(d[0].message.contains("换行缩进"), "{d:#?}");
         // 没有变体
-        let d = parse_diags("T: type a =\n");
+        let d = parse_diags("T<a>: type =\n");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("变体要换行后缩进"), "{d:#?}");
-        let d = parse_diags("T: type a =\n    | A\nT: type b =\n");
+        let d = parse_diags("T<a>: type =\n    | A\nT<b>: type =\n");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("变体要换行后缩进"), "{d:#?}");
         // 关键字 / 标点不能做类型参数：停在它上面报缺 `=`
-        let d = parse_diags("T: type a if =\n    | A\n");
+        let d = parse_diags("T<a>: type if =\n    | A\n");
         assert_eq!(d.len(), 1, "{d:#?}");
         assert!(d[0].message.contains("`if`"), "{d:#?}");
-        // 逗号分隔：类型参数用空格
-        let d = parse_diags("T: type a, b =\n    | A\nU: type =\n    | B\n");
+        // 静态参数在 `<...>` 里使用逗号分隔
+        let d = parse_diags("T<a b>: type =\n    | A\nU: type =\n    | B\n");
         assert_eq!(d.len(), 1, "{d:#?}");
-        assert!(d[0].message.contains("空格分隔"), "{d:#?}");
+        assert!(d[0].message.contains("静态参数之间"), "{d:#?}");
         // 变体里的错误不影响头部
-        let (program, d) = parse(tokens("T: type a =\n    | 1\nU: type =\n    | B\n"));
+        let (program, d) = parse(tokens("T<a>: type =\n    | 1\nU: type =\n    | B\n"));
         assert_eq!(d.len(), 1, "{d:#?}");
         assert_eq!(program.decls.len(), 2);
     }

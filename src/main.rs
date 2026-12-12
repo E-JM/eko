@@ -40,7 +40,7 @@ use vm::RunError;
 #[command(
     name = "eko",
     version,
-    about = "eko 编译器：PLAN.md M0–M7 子集（模块、能力、共享 var 与效应多态）"
+    about = "eko 编译器：PLAN.md M0–M8 子集（新版表面语法、模块、能力与效应多态）"
 )]
 struct Cli {
     #[command(subcommand)]

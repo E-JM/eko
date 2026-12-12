@@ -82,7 +82,7 @@ fn assert_runs(name: &str, src: &str, expected: &str) {
 }
 
 const TREE: &str =
-    "Tree: type a =\n    | Leaf\n    | Node {left: Tree a, value: a, right: Tree a}\n";
+    "Tree<a>: type =\n    | Leaf\n    | Node {left: Tree<a>, value: a, right: Tree<a>}\n";
 
 // ---------------------------------------------------------------------------
 // 示例
@@ -112,10 +112,10 @@ fn id_is_polymorphic_and_lambdas_infer() {
     assert_runs(
         "id-poly",
         r#"// 签名里的 a 在定义体内 rigid；每个调用点各自实例化
-id: (x: a) -> a = x
-apply: (f: (a) -> b, x: a) -> b = f(x)
-main: () -> String =
-    // 局部 := 泛化：同一个 inc 既是 (Int) -> Int 又是 (String) -> String
+id<a>: (x: a) -> a = x
+apply<a, b>: (f: (a) -> b, x: a) -> b = f(x)
+main: () -> Str =
+    // 局部 := 泛化：同一个 inc 既是 (Int) -> Int 又是 (Str) -> Str
     inc := (x): x
     k := (x): (y): x
     applied := ((x): x)(3)
@@ -130,15 +130,15 @@ fn omitted_return_types_direct_and_mutual_recursion_in_any_order() {
     assert_runs(
         "recursion",
         r#"// main 先写：检查按依赖 SCC 的拓扑顺序，诊断仍按源码顺序
-main: () -> String = "{fact(5)}, {even(10)}, {odd(7)}, {len([1, 2, 3])}, {swap(swap((1, 2)))}"
+main: () -> Str = "{fact(5)}, {even(10)}, {odd(7)}, {len([1, 2, 3])}, {swap(swap((1, 2)))}"
 fact: (n: Int) = if n <= 1: 1 else: n * fact(n - 1)
 even: (n: Int) = if n == 0: True else: odd(n - 1)
 odd: (n: Int) = if n == 0: False else: even(n - 1)
-len: (xs: [a]) -> Int =
+len<a>: (xs: [a]) -> Int =
     case get(xs, 0):
         None -> 0
         Some _ -> 1 + len(xs[1:])
-swap: (p: (a, b)) -> (b, a) =
+swap<a, b>: (p: (a, b)) -> (b, a) =
     case p:
         (x, y) -> (y, x)
 "#,
@@ -147,9 +147,9 @@ swap: (p: (a, b)) -> (b, a) =
     // 泛型的相互递归：显式签名的类型变量在 SCC 内按引用实例化
     assert_runs(
         "generic-mutual",
-        r#"main: () -> String = "{f(1)}, {g("s")}"
-f: (x: a) -> a = if True: x else: g(x)
-g: (y: b) -> b = if True: y else: f(y)
+        r#"main: () -> Str = "{f(1)}, {g("s")}"
+f<a>: (x: a) -> a = if True: x else: g(x)
+g<b>: (y: b) -> b = if True: y else: f(y)
 "#,
         "1, s",
     );
@@ -159,16 +159,16 @@ g: (y: b) -> b = if True: y else: f(y)
 fn higher_order_map_and_fold_with_user_functions() {
     assert_runs(
         "map-fold",
-        r#"map: (xs: [a], f: (a) -> b) =
+        r#"map<a, b>: (xs: [a], f: (a) -> b) =
     case get(xs, 0):
         None     -> []
         Some head -> [f(head)] ++ map(xs[1:], f)
-fold: (xs: [a], init: b, f: (b, a) -> b) =
+fold<a, b>: (xs: [a], init: b, f: (b, a) -> b) =
     case get(xs, 0):
         None     -> init
         Some head -> fold(xs[1:], f(init, head), f)
 sum: (xs: [Int]) -> Int = fold(xs, 0, (acc, n): acc + n)
-main: () -> String =
+main: () -> Str =
     "{map([1, 2, 3], (n): n * 2)}, {map(["a"], (s): s ++ "!")}, {sum([1, 2, 3, 4])}, {fold([1, 2], ":", (acc, n): acc ++ "{n}")}"
 "#,
         "[2, 4, 6], [\"a!\"], 10, :12",
@@ -179,26 +179,26 @@ main: () -> String =
 fn generic_types_end_to_end() {
     assert_runs(
         "tree-pair",
-        r#"Pair: type a b =
+        r#"Pair<a, b>: type =
     | Pair {first: a, second: b}
-Tree: type a =
+Tree<a>: type =
     | Leaf
-    | Node {left: Tree a, value: a, right: Tree a}
-swap: (p: Pair a b) -> Pair b a =
+    | Node {left: Tree<a>, value: a, right: Tree<a>}
+swap<a, b>: (p: Pair<a, b>) -> Pair<b, a> =
     case p:
         Pair {first, second} -> Pair {first: second, second: first}
-size: (t: Tree a) -> Int =
+size<a>: (t: Tree<a>) -> Int =
     case t:
         Leaf                  -> 0
         Node {left, _, right} -> 1 + size(left) + size(right)
-values: (t: Tree a) -> [a] =
+values<a>: (t: Tree<a>) -> [a] =
     case t:
         Leaf -> []
         Node {left, value, right} -> values(left) ++ [value] ++ values(right)
-main: () -> String =
-    t: Tree Int = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
-    s: Tree String = Node {left: Leaf, value: "a", right: Leaf}
-    o: Tree (Option Int) = Node {left: Leaf, value: None, right: Leaf}
+main: () -> Str =
+    t: Tree<Int> = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
+    s: Tree<Str> = Node {left: Leaf, value: "a", right: Leaf}
+    o: Tree<Option<Int>> = Node {left: Leaf, value: None, right: Leaf}
     p := swap(Pair {first: 1, second: "one"})
     q := case p:
         Pair {first, ..} -> first
@@ -212,21 +212,21 @@ main: () -> String =
 fn option_and_result_nest_with_user_generics() {
     assert_runs(
         "nested",
-        r#"safe_half: (n: Int) -> Result Int IntErr =
+        r#"safe_half: (n: Int) -> Result<Int, IntErr> =
     half <- Int.div(n, 2)
     if half * 2 == n: Ok half else: Err RemByZero
-first_ok: (xs: [Result a IntErr]) -> Option a =
+first_ok<a>: (xs: [Result<a, IntErr>]) -> Option<a> =
     case get(xs, 0):
         None -> None
         Some r ->
             case r:
                 Ok v    -> Some v
                 Err _   -> None
-main: () -> String =
-    x: Option (Result Int IntErr) = Some (safe_half(8))
-    y: [Option Int] = [Some 1, None, Some 2]
-    z: Result (Option Int) IntErr = Ok None
-    errs: [Result Int IntErr] = [Err DivByZero]
+main: () -> Str =
+    x: Option<Result<Int, IntErr>> = Some (safe_half(8))
+    y: [Option<Int>] = [Some 1, None, Some 2]
+    z: Result<Option<Int>, IntErr> = Ok None
+    errs: [Result<Int, IntErr>] = [Err DivByZero]
     "{x}, {y}, {z}, {first_ok([Ok 1])}, {first_ok(errs)}, {[Some (Some 1), None]}"
 "#,
         "Some (Ok 4), [Some 1, None, Some 2], Ok None, Some 1, None, [Some (Some 1), None]",
@@ -264,20 +264,20 @@ fn rigid_type_variables_are_fixed_inside_the_definition() {
         "check",
         &temp(
             "rigid-bound",
-            "id: (x: a) -> a = x + 1\nmain: () -> Int = 0\n",
+            "id<a>: (x: a) -> a = x + 1\nmain: () -> Int = 0\n",
         ),
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_static_error(
         "rigid-bound-violation",
-        "id: (x: a) -> a = x + 1\nmain: () -> String = id(\"x\")\n",
+        "id<a>: (x: a) -> a = x + 1\nmain: () -> Str = id(\"x\")\n",
         2,
-        &[&["约束"], &["String"], &["Int"]],
+        &[&["约束"], &["Str"], &["Int"]],
     );
     // 两个不同的类型变量不能互换
     let err = assert_static_error(
         "rigid-two",
-        "f: (x: a, y: b) -> a = y\nmain: () -> Int = 0\n",
+        "f<a, b>: (x: a, y: b) -> a = y\nmain: () -> Int = 0\n",
         1,
         &[&["`a`"], &["`b`"]],
     );
@@ -285,7 +285,7 @@ fn rigid_type_variables_are_fixed_inside_the_definition() {
     // 不健全的多态递归：显式签名允许按签名实例化，但返回类型里的 rigid 不能变成 [a]
     assert_static_error(
         "poly-recursion",
-        "f: (x: a) -> (a, b) = (x, f([x]))\nmain: () -> Int = 0\n",
+        "f<a, b>: (x: a) -> (a, b) = (x, f([x]))\nmain: () -> Int = 0\n",
         1,
         &[&["`b`"], &["[a]"]],
     );
@@ -301,13 +301,13 @@ fn type_argument_arity_is_checked() {
     );
     assert_static_error(
         "arity-two",
-        &format!("{TREE}a: Tree Int Int = Leaf\nmain: () -> Int = 0\n"),
+        &format!("{TREE}a: Tree<Int, Int> = Leaf\nmain: () -> Int = 0\n"),
         4,
         &[&["Tree", "得到 2"], &["E3002"]],
     );
     assert_static_error(
         "arity-non-generic",
-        "Shape: type =\n    | Circle Int\na: Shape Int = Circle 1\nmain: () -> Int = 0\n",
+        "Shape: type =\n    | Circle Int\na: Shape<Int> = Circle 1\nmain: () -> Int = 0\n",
         3,
         &[&["Shape", "不接受类型参数"]],
     );
@@ -326,11 +326,11 @@ fn unbound_type_variables_get_a_clear_diagnostic() {
     // 类型声明的载荷里只能用它自己的参数
     let err = assert_static_error(
         "unbound-payload",
-        "Tree: type a =\n    | Leaf\n    | Node {left: Tree a, value: b, right: Tree a}\nmain: () -> Int = 0\n",
+        "Tree<a>: type =\n    | Leaf\n    | Node {left: Tree<a>, value: b, right: Tree<a>}\nmain: () -> Int = 0\n",
         3,
         &[&["未绑定的类型变量 `b`"], &["E3002"], &["`a`"]],
     );
-    assert!(err.contains("3:34"), "指到 b：\n{err}");
+    assert!(err.contains("3:35"), "指到 b：\n{err}");
     // 局部注解不能凭空引入类型变量
     assert_static_error(
         "unbound-local",
@@ -339,7 +339,10 @@ fn unbound_type_variables_get_a_clear_diagnostic() {
         &[&["未绑定的类型变量 `a`"], &["E3002"]],
     );
     // 签名里的裸小写名字是类型变量，不是未绑定
-    let path = temp("sig-var", "f: (x: b) -> Int = 1\nmain: () -> Int = f(1)\n");
+    let path = temp(
+        "sig-var",
+        "f<b>: (x: b) -> Int = 1\nmain: () -> Int = f(1)\n",
+    );
     let out = eko(&["check", &path]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
@@ -376,9 +379,9 @@ fn ambiguous_empty_literals_ask_for_annotations() {
     assert_eq!(err.matches("error[E").count(), 1, "{err}");
     assert_static_error(
         "ctor-param",
-        &format!("{TREE}size: (t: Tree a) -> Int = 0\nmain: () -> Int = size(Leaf)\n"),
+        &format!("{TREE}size<a>: (t: Tree<a>) -> Int = 0\nmain: () -> Int = size(Leaf)\n"),
         5,
-        &[&["E3007"], &["Leaf"], &["Tree a"]],
+        &[&["E3007"], &["Leaf"], &["Tree<a>"]],
     );
     // 省略返回类型的函数体里也是：不能盲目生成 ∀a. [a] 的返回类型
     assert_static_error(
@@ -394,17 +397,17 @@ fn constrained_empty_literals_are_fine() {
     // 泛型函数内已受签名约束的 [] / None，以及由另一侧、参数、返回类型定下的字面量：不报
     let path = temp(
         "constrained",
-        r#"f: (xs: [a]) -> [a] = xs ++ []
-g: (o: Option a) -> Option a = if True: None else: o
-h: () -> Option Int = if True: None else: Some 1
-k: () -> Result Int IntErr = if True: Ok 1 else: Err DivByZero
+        r#"f<a>: (xs: [a]) -> [a] = xs ++ []
+g<a>: (o: Option<a>) -> Option<a> = if True: None else: o
+h: () -> Option<Int> = if True: None else: Some 1
+k: () -> Result<Int, IntErr> = if True: Ok 1 else: Err DivByZero
 m: (xs: [Int]) -> Bool = xs == []
-n: () -> Option Int =
+n: () -> Option<Int> =
     x <- first([])
     Some x
 p := (x): if True: [] else: [x]
-main: () -> String =
-    none: Option Int = None
+main: () -> Str =
+    none: Option<Int> = None
     "{f([1])}, {g(none)}, {h()}, {k()}, {m([])}, {n()}, {p([1])}, {p(["a"])}"
 "#,
     );
@@ -425,40 +428,40 @@ fn constructor_and_pattern_errors_on_generic_types() {
     // 空构造器不能带实参
     assert_static_error(
         "ctor-extra-arg",
-        &format!("{TREE}t: Tree Int = Leaf 1\nmain: () -> Int = 0\n"),
+        &format!("{TREE}t: Tree<Int> = Leaf 1\nmain: () -> Int = 0\n"),
         4,
         &[&["E3003"], &["Leaf", "需要 0 个参数"]],
     );
     // 记录载荷缺字段
     assert_static_error(
         "ctor-missing-field",
-        &format!("{TREE}t: Tree Int = Node {{left: Leaf, value: 1}}\nmain: () -> Int = 0\n"),
+        &format!("{TREE}t: Tree<Int> = Node {{left: Leaf, value: 1}}\nmain: () -> Int = 0\n"),
         4,
         &[&["E3001"], &["缺少字段", "right"]],
     );
-    // 类型参数按应用点替换：Tree String 的 value 是 String，不能与 Int 比较
+    // 类型参数按应用点替换：Tree<Str> 的 value 是 Str，不能与 Int 比较
     assert_static_error(
         "payload-substituted",
-        &format!("{TREE}f: (t: Tree String) -> Bool =\n    case t:\n        Leaf -> False\n        Node {{value, ..}} -> value == 1\nmain: () -> Int = 0\n"),
+        &format!("{TREE}f: (t: Tree<Str>) -> Bool =\n    case t:\n        Leaf -> False\n        Node {{value, ..}} -> value == 1\nmain: () -> Int = 0\n"),
         7,
-        &[&["E3001"], &["String"], &["Int"]],
+        &[&["E3001"], &["Str"], &["Int"]],
     );
     // 模式错误：空构造器写载荷、缺字段、构造器不属于被匹配值的类型
     assert_static_error(
         "pattern-wild-payload",
-        &format!("{TREE}f: (t: Tree a) -> Int =\n    case t:\n        Leaf _ -> 0\n        Node {{left, _, right}} -> 1\nmain: () -> Int = 0\n"),
+        &format!("{TREE}f<a>: (t: Tree<a>) -> Int =\n    case t:\n        Leaf _ -> 0\n        Node {{left, _, right}} -> 1\nmain: () -> Int = 0\n"),
         6,
         &[&["E3003"], &["Leaf"]],
     );
     assert_static_error(
         "pattern-missing-field",
-        &format!("{TREE}f: (t: Tree a) -> Int =\n    case t:\n        Leaf -> 0\n        Node {{left}} -> 1\nmain: () -> Int = 0\n"),
+        &format!("{TREE}f<a>: (t: Tree<a>) -> Int =\n    case t:\n        Leaf -> 0\n        Node {{left}} -> 1\nmain: () -> Int = 0\n"),
         7,
         &[&["E3001"], &["缺少字段", "value"]],
     );
     assert_static_error(
         "pattern-wrong-ctor",
-        &format!("{TREE}f: (t: Tree a) -> Int =\n    case t:\n        Some x -> 0\n        Leaf -> 1\nmain: () -> Int = 0\n"),
+        &format!("{TREE}f<a>: (t: Tree<a>) -> Int =\n    case t:\n        Some x -> 0\n        Leaf -> 1\nmain: () -> Int = 0\n"),
         6,
         &[&["E3001"], &["Some"], &["Option"], &["Tree"]],
     );
@@ -466,7 +469,7 @@ fn constructor_and_pattern_errors_on_generic_types() {
     let err = assert_static_error(
         "pattern-non-exhaustive",
         &format!(
-            "{TREE}f: (t: Tree a) -> Int =\n    case t:\n        Leaf -> 0\nmain: () -> Int = 0\n"
+            "{TREE}f<a>: (t: Tree<a>) -> Int =\n    case t:\n        Leaf -> 0\nmain: () -> Int = 0\n"
         ),
         5,
         &[&["E3008"], &["穷尽"], &["Node"]],
@@ -476,11 +479,11 @@ fn constructor_and_pattern_errors_on_generic_types() {
 
 #[test]
 fn generic_functions_are_checked_at_every_instantiation() {
-    // 调用点按实参实例化：同一个 f 在 Int 与 String 上都对，在 Bool 上错
+    // 调用点按实参实例化：同一个 f 在 Int 与 Str 上都对，在 Bool 上错
     let path = temp(
         "instantiation",
-        r#"f: (xs: [a]) ~> a = xs[0]
-main: () ~> String = "{f([1])}, {f(["a"])}"
+        r#"f<a>: (xs: [a]) ~> a = xs[0]
+main: () ~> Str = "{f([1])}, {f(["a"])}"
 "#,
     );
     let out = eko(&["run", &path]);
@@ -488,14 +491,14 @@ main: () ~> String = "{f([1])}, {f(["a"])}"
     assert_eq!(stdout(&out), "1, a\n");
     assert_static_error(
         "instantiation-mismatch",
-        "f: (xs: [a]) ~> a = xs[0]\nmain: () -> Int = f([1]) ++ f([\"a\"])\n",
+        "f<a>: (xs: [a]) ~> a = xs[0]\nmain: () -> Int = f([1]) ++ f([\"a\"])\n",
         2,
-        &[&["E3001"], &["Int"], &["String"]],
+        &[&["E3001"], &["Int"], &["Str"]],
     );
     // 签名里的两个 a 是同一个：参数与返回类型要一致
     assert_static_error(
         "same-variable",
-        "apply: (f: (a) -> a, x: a) -> a = f(x)\nmain: () -> Int = apply((n): n * 2, \"s\")\n",
+        "apply<a>: (f: (a) -> a, x: a) -> a = f(x)\nmain: () -> Int = apply((n): n * 2, \"s\")\n",
         2,
         &[&["E3001"]],
     );
@@ -505,25 +508,25 @@ main: () ~> String = "{f([1])}, {f(["a"])}"
 fn generic_values_cannot_bypass_function_equality_or_display_rules() {
     assert_static_error(
         "generic-equality",
-        "eq: (x: a, y: a) -> Bool = x == y\nmain: () -> Int = 0\n",
+        "eq<a>: (x: a, y: a) -> Bool = x == y\nmain: () -> Int = 0\n",
         1,
         &[&["E3007"], &["函数"], &["泛型"]],
     );
     assert_static_error(
         "generic-nested-equality",
-        "eq: (x: a) -> Bool = [x] == [x]\nmain: () -> Int = 0\n",
+        "eq<a>: (x: a) -> Bool = [x] == [x]\nmain: () -> Int = 0\n",
         1,
         &[&["E3007"], &["函数"]],
     );
     assert_static_error(
         "generic-contains",
-        "has: (xs: [a], x: a) -> Bool = contains(xs, x)\nmain: () -> Int = 0\n",
+        "has<a>: (xs: [a], x: a) -> Bool = contains(xs, x)\nmain: () -> Int = 0\n",
         1,
         &[&["E3007"], &["函数"]],
     );
     assert_static_error(
         "generic-interpolation",
-        "show: (x: a) -> String = \"{x}\"\nmain: () -> Int = 0\n",
+        "show<a>: (x: a) -> Str = \"{x}\"\nmain: () -> Int = 0\n",
         1,
         &[&["E3007"], &["函数"], &["泛型"]],
     );

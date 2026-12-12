@@ -1,6 +1,6 @@
 # 特性支持矩阵
 
-状态只反映**当前编译器**（`src/`，M0–M7 旧表面语法），不是当前 `design/` 的新版语言设计。设计迁移完成后逐行更新，不能提前把新设计标成已支持。
+状态只反映**当前编译器**（`src/`，M0–M8），不是当前 `design/` 的新版语言设计全文。M8 已落地统一 `<...>` 静态参数、`Str` 规范名、尾随逗号与新插值，并提供迁移期双读警告；`alias` / `opaque type`、`pub` 可见性等仅完成语法或 AST 部分，逐行区分如下，不能提前把新设计标成已支持。
 
 - **已支持**：能检查并按设计语义执行。
 - **部分支持**：语法 / 词法已认出，语义只实现了一部分，或有限制。
@@ -13,9 +13,9 @@
 |---|---|---|
 | `Int` 任意精度 | 已支持 | `num-bigint::BigInt`；`9223372036854775807 + 1` 正确；`/` `%` 与 `Int.div` / `Int.rem` 同样不溢出 |
 | `Bool`、`()` | 已支持 | `True` / `False` / `()` |
-| `String` 字面量 | 已支持 | 转义 `\" \\ \/ \n \t \r \u{…}`；不能跨行；`++`、比较、按码点的 `length` / `get` / `[]` / 切片（M4）；`upper` / `split` / `has` / `chars` 等方法走 UFCS，未开放 |
-| 字符串插值 `"{x}"` | 已支持 | 插值内是普通表达式，按值的显示规则拼接；支持嵌套（上限 32 层）；函数值或递归含函数的容器报 `E4001`；和类型值按构造器写法显示（M4） |
-| `Char` 字面量与类型 | 已支持 | 恰好一个 Unicode 标量值；支持 `\n`、`\u{…}` 等转义；按码点比较，不与 `String` / `Int` 隐式转换；可作字面量模式（M4） |
+| `Str` 字面量与类型 | 已支持 | 转义 `\" \\ \/ \n \t \r \{ \u{…}`；不能跨行；`++`、比较、按码点的 `length` / `get` / `[]` / 切片（M4）；`upper` / `split` / `has` / `chars` 等方法走 UFCS，未开放。M8 起 `Str` 为规范名，类型位置的 `String` 双读为同一类型并产生 `warning[E1010]`，M9 删除 |
+| 字符串插值 `"{x}"` | 已支持 | M8：每个未转义的 `{` 一律开始插值，支持首尾空白 `"{ name }"`，字面 `{` 写 `\{`；空插值 `"{ }"` 报 `E1007`，未闭合报 `E1002`；支持嵌套（上限 32 层，超过 `E4001`）；函数值或递归含函数的容器报 `E4001`；和类型值按构造器写法显示（M4） |
+| `Char` 字面量与类型 | 已支持 | 恰好一个 Unicode 标量值；支持 `\n`、`\u{…}`、`\{` 等转义；按码点比较，不与 `Str` / `Int` 隐式转换；可作字面量模式（M4） |
 | `Float` | 未支持 | M10；当前词法认出 `1.5` / `1e3` 并报 `E4001` |
 | 注释 `//` | 已支持 | |
 | `//` 以外的注释 | 不存在 | 设计里没有块注释 |
@@ -28,6 +28,8 @@
 | 局部绑定 `名字: 类型 = 值` / `名字 := 值` | 已支持 | 同一函数内不允许重名（编译器限制），模式绑定的名字同样适用；不可变 `:=` 绑定按 HM let 规则泛化（M5） |
 | 局部 `var` 与重新赋值 | 已支持 | M7c：函数 / lambda 内 `var x: T = v` / `var x := v`，块项 `x = v` / `x += v`（当前 += 仅 Int）；类型钉在声明、不泛化，赋值只做等式不走上行；局部读写保持纯，持久化快照与 TCO 不变。顶层 `var` 按语言规则拒绝 |
 | 函数定义（参数名 + 类型齐全） | 已支持 | 显式固定箭头及规范 `?->` / `?~>` / `!?->` 与返回类型；参数全命名且非空的纯函数可省箭头与返回类型（M5）；递归、互相递归；函数可以作为值传递 |
+| 泛型函数与方法的静态参数 `id<a>` / `Type.name<a>` | 已支持 | M8：参数写在名字后的 `<...>`，小写、不重复、非空；未写 `<...>` 的旧式隐式泛型签名双读并产生 `warning[E1010]`，M9 删除 |
+| 带注解的泛型顶层值 `nothing<a>: Option<a> = None` | 已支持 | M8：带类型注解的顶层绑定可在名字后写 `<...>`；`:=` 推断绑定不能显式写 `<...>`，块内局部绑定也不带 `<...>`（局部多态仍靠 HM let 泛化） |
 | 固定效应函数类型 | 已支持 | `(Int) -> Int`、`(Int) ~> Int`、`(Int) !-> Int`、`(Int) !~> Int`；参数名只是文档，不参与类型相等；调用效应必须装得进当前函数箭头，纯函数值可上行到更宽的效应类型 |
 | 函数类型的值绑定 `f: (Int) -> Int = (x): …` | 已支持 | 参数全部无名是值绑定，全部命名（或无参）是函数声明，混合报 `E4001` |
 | lambda `(x): body` | 已支持 | 参数类型可来自期望函数类型，也可由 HM fresh 变量推断（M5）；`id := (x): x` 可泛化；`_` 通配参数不绑定名字；参数类型注解仍报 `E4001` |
@@ -48,32 +50,37 @@
 | 特性 | 状态 | 说明 |
 |---|---|---|
 | 类型相等检查与 HM 推断 | 已支持 | `infer` / `check` 两个入口；结构合一、occurs check、scheme、泛化与实例化（M5）；record 字段顺序无关；推断位只做等式，M6 检查位可查完整上行图与方差 |
-| 类型名 `Int` `Bool` `String` `Char` `()`、函数类型、用户和类型、prelude 的 `IntErr` / `FsErr` | 已支持 | 函数签名中的小写名字是类型变量（M5）；其他未知名字 `E3002`；规范 `?` 箭头见 M7d，未绑定 / 数据声明里的 `?` 会拒绝 |
+| 类型名 `Int` `Bool` `Str` `Char` `()`、函数类型、用户和类型、prelude 的 `IntErr` / `FsErr` | 已支持 | M8 起 `Str` 为文本类型规范名（`String` 双读并 warning `E1010`）；函数签名中的小写名字是类型变量（配合 M8 显式 `<...>`）；其他未知名字 `E3002`；规范 `?` 箭头见 M7d，未绑定 / 数据声明里的 `?` 会拒绝 |
+| 统一类型应用 `Option<Int>` / `Result<Int, E>` / `core.Box<Int>` | 已支持 | M8：类型实参统一写在 `<...>` 内，支持嵌套 `Option<Result<Int, IntErr>>`、`Tree<Option<Int>>`；旧式空格应用 `Option Int` / `core.Box Int` 双读并 warning `E1010`，与 `<...>` 混用报 `E1007`；诊断中的类型显示同步使用 `Str` 与 `<...>` |
+| 类型变量约束 `where a <: T` | 已支持 | M8：复用 M6 刚性类型变量上界约束，随 scheme 泛化 / 实例化并在调用点验证，定义处 `where` Span 作为相关 label（“这个约束来自泛型定义体”）；未声明的变量报 `E3002`。不含 M9 的多上界共同可行实例求解与公开签名稳定性检查 |
 | 不透明能力类型 | 已支持 | `Out` / `In` / `Fs` 是入口根能力；`File` 只能由 `Fs.open` 创建；没有源码构造器，不参与方差或上行，不可直接模式匹配 |
 | list / tuple / record 类型与字面量 | 已支持 | `[T]`、至少两个元素的 `(A, B)`、至少一个字段的 `{x: T}`；字段缺失 / 未知 / 重复报 `E3001`，空 record `{}` 报 `E4001` |
 | 空 list `[]` 的双向检查与推断 | 已支持 | fresh 元素变量由期望类型、参数、返回类型或其他操作数合一确定；`[] == []` 等无法确定时 `E3007`，不会盲目生成无意义多态值 |
 | 和类型声明 `Shape: type = \| Circle Int \| Rect {w: Int, h: Int}` | 已支持 | M4：类型名 / 构造器名大写开头；每个变体 0 或 1 个载荷；M6 另接受非泛型裸变体 `\| IntErr` 形成上行边，不分配新构造器；构造器 ID 全程序唯一，名字在每模块内唯一，跨模块撞名用裸名歧义或 `module.Ctor` 解决 |
 | 构造器应用 `Circle 5`、`Dog "rex"`、`Some (n - 1)`、`Horse` | 已支持 | M4：吃一个原子，中缀归外层；构造器值可比较（结构相等：标签 + 载荷）、可显示、可作 list / tuple / record 元素；`Ok 1 == Some 1`、`Some 1 == 1` 这类跨类型比较报类型错误（没有隐式上行） |
-| 内建 `Option a` / `Result a e`、prelude `IntErr` | 已支持 | `None` / `Some` / `Ok` / `Err` / `DivByZero` / `RemByZero` / `NotInt` 是 prelude 构造器；M5 起与用户泛型共用和类型参数、fresh 变量与合一机制；独立裸 `None` 等无法确定参数时 `E3007` |
-| `case` 模式匹配 | 已支持 | M4：构造器 / 记录 / 字面量（Int、Char、String、Bool）/ 通配 / 绑定 / tuple 模式，嵌套构造器模式 `Some (Some v)`，记录模式字段要列全、`_` 丢弃、`名字: 模式` 改名、`..` 收尾；M6 顶层分组模式 `e: ErrorType` 覆盖该子类型的全部构造器；分支体可为缩进块；守卫 `模式 if 条件`；穷尽性（`E3008`）与不可达分支（`E3009`）检查；模式类型 / 载荷错误是 `E3xxx` 静态诊断，都在 codegen 前 |
+| 内建 `Option<a>` / `Result<a, e>`、prelude `IntErr` | 已支持 | `None` / `Some` / `Ok` / `Err` / `DivByZero` / `RemByZero` / `NotInt` 是 prelude 构造器；M5 起与用户泛型共用和类型参数、fresh 变量与合一机制；独立裸 `None` 等无法确定参数时 `E3007` |
+| `case` 模式匹配 | 已支持 | M4：构造器 / 记录 / 字面量（Int、Char、Str、Bool）/ 通配 / 绑定 / tuple 模式，嵌套构造器模式 `Some (Some v)`，记录模式字段要列全、`_` 丢弃、`名字: 模式` 改名、`..` 收尾；M6 顶层分组模式 `e: ErrorType` 覆盖该子类型的全部构造器；分支体可为缩进块；守卫 `模式 if 条件`；穷尽性（`E3008`）与不可达分支（`E3009`）检查；模式类型 / 载荷错误是 `E3xxx` 静态诊断，都在 codegen 前 |
 | `case:` 无被匹配值的守卫形（design/tour.eko `classify`） | 部分支持 | 普通 `case value:` 的守卫已支持；无被匹配值时目前只接受 `_ if 条件 -> …`，tour 的直接布尔条件写法尚未开放 |
 | dict / set 类型与字面量 | 未支持 | M9；当前 `#{` 报 `E4001` |
-| 用户泛型类型（`Tree a`、`Pair a b`） | 已支持 | M5：参数小写且不重复；位置 / 记录载荷、递归应用、构造器与模式匹配都按使用点替换参数；参数数量错误 `E3002`；运行时擦除类型参数 |
-| newtype `Name: type a = T` | 已支持 | M6：泛型 / 非泛型同名构造器、表示边、运行时只保留载荷；裸值不自动获得牌子；构造器模式仍明确报 `E4001` |
+| 用户泛型类型（`Tree<a>`、`Pair<a, b>`） | 已支持 | M5 引入、M8 统一 `<...>` 声明与应用：参数小写且不重复；位置 / 记录载荷、递归应用、构造器与模式匹配都按使用点替换参数；参数数量错误 `E3002`；运行时擦除类型参数。旧式 `Tree: type a` 双读并 warning `E1010`，与 `<...>` 混用报 `E1007` |
+| newtype `Name<a>: type = T` | 已支持 | M6 / M8：泛型 / 非泛型同名构造器、表示边、运行时只保留载荷；裸值不自动获得牌子；构造器模式仍明确报 `E4001`。旧式 `Name: type a = T` 双读并 warning `E1010` |
+| 透明同义 `Name: alias = T` 与 `opaque type` | 未支持 | M8 parser 可解析进 AST（`DeclKind::Alias` / `DeclKind::Opaque`），checker 明确报 `E4001`；透明同义与表示隐藏语义在 M9 实现 |
+| 静态参数 kind 注解与 `in` / `out` 方差注解 | 未支持 | M8 明确报 `E4001`（如 `Tree<a: dim>`、`Pair<in a>`）；用户泛型当前仍沿用 M6 自动方差推断，改为不变属于 M9a |
 | 上行图与方差 | 已支持 | 表示边 + 裸变体边的自反传递闭包；M7a 裸变体只识别本模块类型与 prelude，import 不改变空构造器含义；list / tuple / Option / Result 协变，函数参数逆变、返回协变，用户类型按声明体推断方差；record width 与不透明类型留给后续；类型变量约束随 scheme 传播并在调用点检查 |
 | 跨错误类型平铺（`\| IntErr` 裸变体、`F <: E`） | 已支持 | `IntErr <: ParseErr <: AppErr` 可传递；`<-` 原样返回 Err，不增加包装；普通构造器不自动平铺，需要 `map_err` |
-| 量纲 | 未支持 / 已推迟 | 不是当前核心特性；提案保存在 `design/proposals/`，没有活跃实施里程碑 |
+| 量纲 | 未支持 / 已推迟 | 不是当前核心特性；`Km: dim` 在 M8 明确报 `E4001`，提案保存在 `design/proposals/`，没有活跃实施里程碑 |
+| 逗号分隔列表尾随逗号 | 已支持 | M8：静态参数 `<...>`、类型实参、函数参数、tuple / list / record 类型与字面量、变体记录载荷、调用实参、`.with`、lambda 参数与模式统一接受尾随逗号（单行与多行均可）；单元 tuple `(a,)` / `(T,)` 与单元 tuple 模式仍报 `E1007` |
 
 ## 效应
 
 | 特性 | 状态 | 说明 |
 |---|---|---|
 | `->` 纯函数 | 已支持 | 函数体可能中止（`/` `%` `[]` `s[i]`、`abort`、`assert`、调用 `~>` 函数或 `~>` 类型的值）报 `E3010`；顶层值同样纯 |
-| `~>` 可能中止 | 已支持 | M4：固定箭头，体里的中止来源只有 `abort` 通道；`abort: (String) ~> a` 在任何期望类型处可用，`assert: (Bool) ~> ()`；中止沿调用传播（调用 `~>` 函数的函数也得是 `~>`）；过宽声明合法并产生 `E3012` warning，建议收窄到函数体实际固定箭头（M7b） |
+| `~>` 可能中止 | 已支持 | M4：固定箭头，体里的中止来源只有 `abort` 通道；`abort: (Str) ~> a` 在任何期望类型处可用，`assert: (Bool) ~> ()`；中止沿调用传播（调用 `~>` 函数的函数也得是 `~>`）；过宽声明合法并产生 `E3012` warning，建议收窄到函数体实际固定箭头（M7b） |
 | `!->` `!~>` | 已支持 | M7b：世界效应沿 `!->` / `!~>` 函数调用传播，与中止自由组合；`~>` 装不下世界、`!->` 装不下中止；四种固定箭头的过宽声明均产生 `E3012` warning，显式签名不因此收窄 |
 | `?->` `?~>` `!?->` | 已支持 | M7d：签名内共享 rigid 变量，scheme 实例化新鲜化，多个回调实参效应取并集；支持嵌套 HOF 的 `? ∪ 固定效应`、顺序组合、顶集吸收与 `E3012` 过宽警告 |
 | `!?~>` | 不存在（非规范） | parser 识别后由 checker 报 `E4001`：等价于 `!~>`；若中止只来自 `?`，应写 `!?->` |
-| `<-` early return | 已支持 | M4：`x <- rhs` / `_ <- rhs` / `x: T <- rhs`，rhs 是 `Option T` 或 `Result T E`；`None` / `Err` 原样作为外层函数的返回值（不重新包装），后续不再执行；外层只需返回同一形状，两边成功类型可不同，Result 错误类型满足 `F <: E`；只能出现在函数体里 |
+| `<-` early return | 已支持 | M4：`x <- rhs` / `_ <- rhs` / `x: T <- rhs`，rhs 是 `Option<T>` 或 `Result<T, E>`；`None` / `Err` 原样作为外层函数的返回值（不重新包装），后续不再执行；外层只需返回同一形状，两边成功类型可不同，Result 错误类型满足 `F <: E`；只能出现在函数体里 |
 | 能力（`Out` / `In` / `Fs` / `File` / `Test`） | 部分支持 | M7b：根能力只由 VM 按入口参数注入，参数名任意、每种能力至多一个；`File` 只能由 `Fs.open` 创建；持有 / 捕获不染色，调用才记世界；能力不可构造、相等、插值或直接模式匹配，非 pure IO 都必须接收能力参数。`Test`、其他根能力与 extern 表面语法未开放 |
 
 ## 运算与控制流
@@ -81,16 +88,16 @@
 | 特性 | 状态 | 说明 |
 |---|---|---|
 | `+ - *`、一元 `-` | 已支持 | |
-| `/` `%` | 已支持 | M4：`Int` 任意精度，除数为 0 **中止**（panic `E5002`，不是 `Err`），所以只能出现在 `~>` 函数里；total 孪生 `Int.div` / `Int.rem` 返回 `Result Int IntErr`（`Err DivByZero` / `Err RemByZero`）。负操作数的符号约定设计未定，实现取向零截断；验收只断言恒等式 `(a / b) * b + a % b == a` |
-| `== != < > <= >=` | 已支持 | 大小比较支持 `Int`、`String`、`Char`；结构相等支持基础值、`()`、tuple、list、record、和类型（标签 + 载荷），record 字段顺序无关；两边类型必须相同或一边能沿上行图上行（M6），兄弟牌子不能比较；函数值或递归含函数值的容器比较报 `E4001`，不透明能力同样不可比较 / 插值 / 模式匹配，无法证明不含函数的泛型相等 / 插值报 `E3007`（M5） |
+| `/` `%` | 已支持 | M4：`Int` 任意精度，除数为 0 **中止**（panic `E5002`，不是 `Err`），所以只能出现在 `~>` 函数里；total 孪生 `Int.div` / `Int.rem` 返回 `Result<Int, IntErr>`（`Err DivByZero` / `Err RemByZero`）。负操作数的符号约定设计未定，实现取向零截断；验收只断言恒等式 `(a / b) * b + a % b == a` |
+| `== != < > <= >=` | 已支持 | 大小比较支持 `Int`、`Str`、`Char`；结构相等支持基础值、`()`、tuple、list、record、和类型（标签 + 载荷），record 字段顺序无关；两边类型必须相同或一边能沿上行图上行（M6），兄弟牌子不能比较；函数值或递归含函数值的容器比较报 `E4001`，不透明能力同样不可比较 / 插值 / 模式匹配，无法证明不含函数的泛型相等 / 插值报 `E3007`（M5） |
 | `&&`（短路） | 已支持 | eko 没有 `!` 运算符；`not(x)` / `x.not()` / `Bool.not(x)` 已支持 |
 | `if` / `else`（单行与块，`else: if` 链） | 已支持 | 无 `else` 时类型 `()`；分支按期望类型检查，所以 `if n < 0: Err (Msg "x") else: Ok n` 能由返回类型定类型 |
 | `case`、守卫 | 已支持 | 见类型系统表；`E3008` 非穷尽、`E3009` 不可达 |
 | `^` | 未支持 | M10；当前 `E4001`（负指数与 Int.pow 孪生随数值语义一起落地） |
-| 索引 `xs[i]`、`s[i]` | 已支持 | M4：可能中止（越界 `E5002`），所以是 `~>`；负下标从末尾数；String 按码点不按字节（`"a中🙂文"[2] == '🙂'`）；total 孪生 `get(xs, i)` / `get(s, i)` 给 `Option` |
+| 索引 `xs[i]`、`s[i]` | 已支持 | M4：可能中止（越界 `E5002`），所以是 `~>`；负下标从末尾数；Str 按码点不按字节（`"a中🙂文"[2] == '🙂'`）；total 孪生 `get(xs, i)` / `get(s, i)` 给 `Option` |
 | 切片 `xs[a:b]`、`s[a:b]` | 已支持 | M4：纯 `->`，两端 clamp、不中止；负边界从末尾数；start > end 给空；`a` / `b` 可省略；`a..b` / `a..=b` 同义 |
 | `..` / `..=` 区间值（`0..n`） | 未支持 | `Range` / `each` 留待后续 stdlib 阶段 |
-| `++` | 已支持 | 连接两个 String 或 list；推断位元素仍做等式合一，检查位可由期望 list 类型引导协变；持久化语义，不修改原值。当前复制实现单次 O(n+m)，尚无结构共享 / 复杂度承诺 |
+| `++` | 已支持 | 连接两个 Str 或 list；推断位元素仍做等式合一，检查位可由期望 list 类型引导协变；持久化语义，不修改原值。当前复制实现单次 O(n+m)，尚无结构共享 / 复杂度承诺 |
 | 尾调用优化 | 已支持 | 函数体末、块尾、`if` 分支尾位置的直接 / 间接调用复用帧；`count_down(1000000, 0)` 通过 |
 | 非尾递归深度 | 部分支持 | 上限 100000 层，超过是 `E5001`；内建回调与调用方共享深度预算，嵌套回调另有 128 层健壮性限制，不发生原生栈溢出（均为编译器限制） |
 | 顶层值 thunk 记忆化 | 已支持 | 每次 VM 执行内每个顶层值只求值一次，高阶内建的多次回调也共享缓存；不同执行不共享缓存 |
@@ -101,21 +108,21 @@
 
 | 函数 | 类型 | 说明 |
 |---|---|---|
-| `length` | `([a]) -> Int`、`(String) -> Int` | String 按码点 |
-| `get` | `([a], Int) -> Option a`、`(String, Int) -> Option Char` | `[]` 的 total 孪生：负下标与 `[]` 一致，越界 / 空容器给 `None` |
-| `first` / `last` | `([a]) -> Option a` | `head` 的 total 孪生；空表 `None` |
+| `length` | `([a]) -> Int`、`(Str) -> Int` | Str 按码点 |
+| `get` | `([a], Int) -> Option<a>`、`(Str, Int) -> Option<Char>` | `[]` 的 total 孪生：负下标与 `[]` 一致，越界 / 空容器给 `None` |
+| `first` / `last` | `([a]) -> Option<a>` | `head` 的 total 孪生；空表 `None` |
 | `reverse` | `([a]) -> [a]` | 新 list，原值不动 |
-| `sum` / `contains` / `min` / `max` | `([Int]) -> Int`、`([a], a) -> Bool`、`([Int]) -> Option Int` | Int 族（design/tour.eko 容器函数节）；空表 `sum` 是 0，`min` / `max` 是 `None` |
-| `Int.div` / `Int.rem` | `(Int, Int) -> Result Int IntErr` | `/` / `%` 的 total 孪生，纯函数 |
+| `sum` / `contains` / `min` / `max` | `([Int]) -> Int`、`([a], a) -> Bool`、`([Int]) -> Option<Int>` | Int 族（design/tour.eko 容器函数节）；空表 `sum` 是 0，`min` / `max` 是 `None` |
+| `Int.div` / `Int.rem` | `(Int, Int) -> Result<Int, IntErr>` | `/` / `%` 的 total 孪生，纯函数 |
 | `abs` / `not` | `(a) -> a`（`a <: Int`）、`(Bool) -> Bool` | 一元 abs 保留 newtype 牌子；支持 `m.abs()` |
 | `map` / `filter` / `fold` | `([a], (a) -> b) -> [b]`、`([a], (a) -> Bool) -> [a]`、`([a], b, (b, a) -> b) -> b` | 高阶 list 组合子，检查位先固定期望类型 |
 | `or` / `ok_or` / `map_err` | Option / Result 组合子 | 推断位泛型参数不擅自上行；检查位可由期望类型引导；map_err 只变换 Err |
-| `abort` / `assert` | `(String) ~> a`、`(Bool) ~> ()` | panic 通道：中止是 `E5002` 用户诊断，不是错误通道 |
-| `Out.println` | `(Out, String) !-> ()` | UFCS 与静态形式等价；完整写出 String（含 NUL），世界效应沿调用传播；无 `Out` 实例就无法调用 |
-| `In.readline` | `(In) !-> Option String` | EOF 是 `None`，空行是 `Some ""`；去掉 LF / CRLF；坏 UTF-8 用 U+FFFD 替换，NUL 保留 |
-| `Fs.open` | `(Fs, String, String) !-> Result File FsErr` | 模式 `r` / `w`；路径含 NUL 给 `Err (Io …)`，不静默截断；`NotFound` / `Permission` / `Io` 是可匹配的 `FsErr` |
-| `File.read` / `File.write` | `(File) !-> Result String FsErr`、`(File, String) !-> Result () FsErr` | read 校验 UTF-8，坏字节给 `BadUtf8 {path, at}`；write 的 Result 不能静默丢弃；已关闭文件给 `Err (Io …)` |
-| `Fs.with_open` / `File.with` | 接收 `(File) !-> Result a e` 回调，返回 `Result a e` | `!->` 世界回调；Ok / Err 与 VM 失败路径都关闭文件；with_open 另要求 `FsErr <: e`，纯回调可正常使用且不过宽警告 |
+| `abort` / `assert` | `(Str) ~> a`、`(Bool) ~> ()` | panic 通道：中止是 `E5002` 用户诊断，不是错误通道 |
+| `Out.println` | `(Out, Str) !-> ()` | UFCS 与静态形式等价；完整写出 Str（含 NUL），世界效应沿调用传播；无 `Out` 实例就无法调用 |
+| `In.readline` | `(In) !-> Option<Str>` | EOF 是 `None`，空行是 `Some ""`；去掉 LF / CRLF；坏 UTF-8 用 U+FFFD 替换，NUL 保留 |
+| `Fs.open` | `(Fs, Str, Str) !-> Result<File, FsErr>` | 模式 `r` / `w`；路径含 NUL 给 `Err (Io …)`，不静默截断；`NotFound` / `Permission` / `Io` 是可匹配的 `FsErr` |
+| `File.read` / `File.write` | `(File) !-> Result<Str, FsErr>`、`(File, Str) !-> Result<(), FsErr>` | read 校验 UTF-8，坏字节给 `BadUtf8 {path, at}`；write 的 Result 不能静默丢弃；已关闭文件给 `Err (Io …)` |
+| `Fs.with_open` / `File.with` | 接收 `(File) !-> Result<a, e>` 回调，返回 `Result<a, e>` | `!->` 世界回调；Ok / Err 与 VM 失败路径都关闭文件；with_open 另要求 `FsErr <: e`，纯回调可正常使用且不过宽警告 |
 
 ## 模块与运行时
 
@@ -123,9 +130,10 @@
 |---|---|---|
 | 单文件 | 已支持 | 支持 LF / CRLF；文件开头 UTF-8 BOM 被跳过 |
 | 源码嵌套防护 | 已支持 | 表达式 / 类型 / 绑定块深度上限 200，插值预算逐级减半；超过报 `E1009`，不发生进程栈溢出 |
-| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `String` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（design/tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
+| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `Str` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（design/tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
 | panic（中止） | 已支持 | M4：`/ 0`、`% 0`、正 / 负越界、`assert(False)`、`abort(msg)` 在运行时以 `panic[E5002]` 用户诊断结束：退出码 1、带出错表达式的 span，不是 `I0001` 内部错误，不是 `Ok` / `Err`，也不在函数边界被捕获（任务边界吸收在 M14）；`<-` 只接 `Option` / `Result`，接不住 panic |
 | `import`、限定名、模块系统 | 已支持 | M7a：文件 stem 即模块名，`import a, b` 相对当前文件加载 sibling `.eko`；本模块声明优先，直接 import 的顶层名可裸用，也可用 `a.name` / `a.Type` / `a.Ctor`（含模式与构造器原子实参）；两个来源的裸名只在实际使用时报 `E2005`；不再导出，`main` / `test_*` 不导出；导入环 `E2004`，钻石依赖只加载一次；类型与方法必须同模块，跨模块自由函数可参与 UFCS |
+| `pub` 可见性修饰 | 部分支持 | M8：可写在任意顶层声明前并记录进 AST（`Visibility`）；模块导出仍保持 M7a 旧行为（除 `main` / `test_*` 外默认导出），默认私有、`pub` 导出过滤、目录模块路径与选择性导入 / `as` 改名在 M9b |
 | extern / FFI | 未支持 | M13 |
 | `spawn` / `join` | 未支持 | M14；目标为根 Spawn → 不可逃逸 Scope、深层 Share、结构化回收和幂等 join |
 | `eko check` / `eko run` | 已支持 | 两者都检查入口可达的全部模块；`run` 只执行入口模块的 `main`（无参或声明 `Out` / `In` / `Fs` 根能力参数；按类型匹配、参数名任意、每种至多一个，`File` 不是根能力），其他模块的 `main` 忽略；多文件诊断与运行时 panic 均映射到定义文件 |
@@ -136,5 +144,6 @@
 
 | 文件 | `eko check` | 说明 |
 |---|---|---|
-| `examples/mvp.eko`、`examples/bignum.eko`、`examples/functions.eko`、`examples/data.eko`、`examples/m4.eko`、`examples/m5.eko`、`examples/m6.eko`、`examples/m7a/`、`examples/m7b/`、`examples/m7c.eko`、`examples/m7d.eko` | 通过并可运行 | functions.eko 演示函数值、闭包与 TCO；data.eko 演示结构数据、字段读取、Char、插值与持久化 `++`；m4.eko 演示和类型、模式匹配、`Option` / `Result` 与 `<-`、`~>`、索引 / 切片与容器自由函数；m5.eko 演示 HM、多态高阶函数、递归与用户泛型；m6.eko 演示 newtype、方差、约束、错误平铺、类型分组、UFCS 与 with；m7a 演示模块，m7b 演示固定效应与能力，m7c 演示局部 var、共享 cell、纯局部状态与不可变快照，m7d 演示效应多态与嵌套 HOF |
-| `design/` 下 9 个核心 `.eko` 设计文件 | 不通过 | 核心设计已迁移到统一 `<...>` 静态参数、`alias` / `opaque type` 等新语法，并使用 Float、extern、结构化并发等未实现能力。当前旧 parser 会在语法迁移处拒绝；逐条“检查器会说”和 `test_*` 登记在 `tests/conformance/README.md`，按 `PLAN.md` 转成一致性测试，不用旧语法回写设计。`design/proposals/` 中的量纲示例不属于当前验收目标 |
+| `examples/mvp.eko`、`examples/bignum.eko`、`examples/functions.eko`、`examples/data.eko`、`examples/m4.eko`、`examples/m5.eko`、`examples/m6.eko`、`examples/m7a/`、`examples/m7b/`、`examples/m7c.eko`、`examples/m7d.eko` 与既有 `tests/*.rs` | 通过并可运行 | 已全部迁移到 M8 表面语法（`Str`、`Type<A, B>`、`Name<A>: type`、`fn<A>: ...`、字面 `{` 写 `\{`），保持原有运行时结果：functions.eko 演示函数值、闭包与 TCO；data.eko 演示结构数据、字段读取、Char、插值与持久化 `++`；m4.eko 演示和类型、模式匹配、`Option` / `Result` 与 `<-`、`~>`、索引 / 切片与容器自由函数；m5.eko 演示 HM、多态高阶函数、递归与用户泛型；m6.eko 演示 newtype、方差、约束、错误平铺、类型分组、UFCS 与 with；m7a 演示模块，m7b 演示固定效应与能力，m7c 演示局部 var、共享 cell、纯局部状态与不可变快照，m7d 演示效应多态与嵌套 HOF |
+| `tests/m8.rs`（M8 专项验收） | 通过 | 覆盖新版静态参数与嵌套类型实参的运行结果、`where` 约束的实例化诊断与定义处 Span、`alias` / `opaque type` 的 AST 解析与 `E4001`、`dim` / `in` / `out` 的 `E4001`、尾随逗号、`"{ name }"` 与 `\{`、旧语法 `warning[E1010]` 双读及上下文关键字 |
+| `design/` 下 9 个核心 `.eko` 设计文件 | 不通过 | 当前编译器已接受统一 `<...>` 静态参数、`Str`、尾随逗号与新插值等 M8 表面语法，但这些设计文件仍依赖未落地的语义与特性：`alias` / `opaque type` 语义、`pub` 默认私有导出、Float、dict / set、extern、结构化并发等。逐条“检查器会说”和 `test_*` 登记在 `tests/conformance/README.md`，按 `PLAN.md` 转成一致性测试，不用旧语法回写设计。`design/proposals/` 中的量纲示例不属于当前验收目标 |

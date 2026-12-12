@@ -33,7 +33,7 @@ demo: () !-> Int =
     i = 1
     f() - before
 
-main: () !-> String =
+main: () !-> Str =
     reader := make_reader()
     counter := make_counter()
     "{local_state()}, {frozen_total([5, 6])()}, {reader()}, {counter()}, {counter()}, {demo()}"

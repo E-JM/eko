@@ -12,7 +12,7 @@
 //!   带层级（Rémy 的 level）：进入 lambda 体与 let 右边时层级加一，泛化只量化层级高于当前
 //!   层级的变量，所以外层环境里的变量不会被内层 let 偷走。
 //! - `Type::Rigid(RigidVar)`：显式类型变量——函数签名里的裸小写名字（`(x: a) -> a`）与
-//!   `Tree: type a` 的参数。它们在定义体内是固定的（不能与具体类型合一），声明检查完后才
+//!   `Tree<a>: type` 的参数。它们在定义体内是固定的（不能与具体类型合一），声明检查完后才
 //!   被量化进 [`Scheme`]；相互递归的 SCC 内引用同一成员时只实例化这些显式变量，推断出来的
 //!   部分保持单态，避免不健全的多态递归。
 //!
@@ -111,7 +111,7 @@ pub enum SumId {
     User(DefId),
 }
 
-/// 和类型应用：`Option Int`、`Result Int IntErr`、`Shape`、`Tree Int`。
+/// 和类型应用：`Option<Int>`、`Result<Int, IntErr>`、`Shape`、`Tree<Int>`。
 /// 名字只用于诊断显示；相等与哈希仍只看 `id`（同一声明必同名），所以比较时不参与。
 #[derive(Clone, Debug)]
 pub struct SumType {
@@ -161,7 +161,7 @@ pub enum Type {
     Int,
     Bool,
     Str,
-    /// Unicode 标量值（M3b）；与 String / Int 之间没有隐式转换。
+    /// Unicode 标量值（M3b）；与 Str / Int 之间没有隐式转换。
     Char,
     Unit,
     /// 运行时能力的不透明类型；无构造器、无子类型、不参与结构相等或显示（M7b）。
@@ -206,7 +206,7 @@ pub enum VarOrigin {
     Ok(Type),
     /// `Err e` 的成功类型（错误类型是 `e` 的类型）。
     Err(Type),
-    /// 没有期望类型时构造器的类型参数：`Leaf` 的 `Tree a` 里的 `a`。
+    /// 没有期望类型时构造器的类型参数：`Leaf` 的 `Tree<a>` 里的 `a`。
     CtorParam {
         ctor: String,
         owner: String,
@@ -418,7 +418,7 @@ impl fmt::Display for Type {
         match self {
             Type::Int => f.write_str("Int"),
             Type::Bool => f.write_str("Bool"),
-            Type::Str => f.write_str("String"),
+            Type::Str => f.write_str("Str"),
             Type::Char => f.write_str("Char"),
             Type::Unit => f.write_str("()"),
             Type::Capability(capability) => f.write_str(capability.name()),
@@ -436,18 +436,20 @@ impl fmt::Display for Type {
                 write!(f, "{{{}}}", fields.join(", "))
             }
             Type::Sum(sum) => {
-                f.write_str(&sum.name)?;
-                for arg in &sum.args {
-                    write!(f, " {arg}")?;
+                if sum.args.is_empty() {
+                    f.write_str(&sum.name)
+                } else {
+                    let args: Vec<String> = sum.args.iter().map(ToString::to_string).collect();
+                    write!(f, "{}<{}>", sum.name, args.join(", "))
                 }
-                Ok(())
             }
             Type::Newtype(newtype) => {
-                f.write_str(&newtype.name)?;
-                for arg in &newtype.args {
-                    write!(f, " {arg}")?;
+                if newtype.args.is_empty() {
+                    f.write_str(&newtype.name)
+                } else {
+                    let args: Vec<String> = newtype.args.iter().map(ToString::to_string).collect();
+                    write!(f, "{}<{}>", newtype.name, args.join(", "))
                 }
-                Ok(())
             }
             Type::Fn {
                 params,
@@ -1237,20 +1239,30 @@ impl Infer {
                 format!("{{{}}}", parts.join(", "))
             }
             Type::Sum(sum) => {
-                let mut out = sum.name.to_string();
-                for arg in &sum.args {
-                    out.push(' ');
-                    out.push_str(&self.fmt(arg, namer));
+                if sum.args.is_empty() {
+                    sum.name.to_string()
+                } else {
+                    let args = sum
+                        .args
+                        .iter()
+                        .map(|a| self.fmt(a, namer))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{}<{args}>", sum.name)
                 }
-                out
             }
             Type::Newtype(newtype) => {
-                let mut out = newtype.name.to_string();
-                for arg in &newtype.args {
-                    out.push(' ');
-                    out.push_str(&self.fmt(arg, namer));
+                if newtype.args.is_empty() {
+                    newtype.name.to_string()
+                } else {
+                    let args = newtype
+                        .args
+                        .iter()
+                        .map(|a| self.fmt(a, namer))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{}<{args}>", newtype.name)
                 }
-                out
             }
             Type::Fn {
                 params,
@@ -1348,7 +1360,7 @@ pub fn rewrite_effects(t: &Type, f: &mut dyn FnMut(Effect) -> Effect) -> Type {
     }
 }
 
-/// 把用户类型载荷模板里的类型参数（rigid）换成应用点的实参：`Tree a` 的 `a := Int`。
+/// 把用户类型载荷模板里的类型参数（rigid）换成应用点的实参：`Tree<a>` 的 `a := Int`。
 /// 内建 `Option` / `Result` 的载荷不经过这里（由检查器按 `args` 现算）。
 pub fn substitute_rigids(t: &Type, params: &[RigidVar], args: &[Type]) -> Type {
     if params.is_empty() || args.is_empty() {
@@ -1573,17 +1585,17 @@ mod tests {
         assert_eq!(Type::Unit.to_string(), "()");
         assert_eq!(Type::Char.to_string(), "Char");
         let f = Type::fn_(vec![Type::Int, Type::Str], Type::Bool, Effect::PURE);
-        assert_eq!(f.to_string(), "(Int, String) -> Bool");
+        assert_eq!(f.to_string(), "(Int, Str) -> Bool");
         let g = Type::fn_(vec![Type::Int], Type::Int, ArrowKind::WORLD_ABORT.effect());
         assert_eq!(g.to_string(), "(Int) !~> Int");
         let data = Type::Record(vec![
             ("p".to_string(), Type::Tuple(vec![Type::Int, Type::Char])),
             ("xs".to_string(), Type::list(Type::Str)),
         ]);
-        assert_eq!(data.to_string(), "{p: (Int, Char), xs: [String]}");
+        assert_eq!(data.to_string(), "{p: (Int, Char), xs: [Str]}");
         assert_eq!(
             Type::sum(SumId::Option, "Option", vec![Type::Int]).to_string(),
-            "Option Int"
+            "Option<Int>"
         );
         assert_eq!(
             Type::sum(
@@ -1592,7 +1604,7 @@ mod tests {
                 vec![Type::Int, Type::sum(SumId::IntErr, "IntErr", vec![])],
             )
             .to_string(),
-            "Result Int IntErr"
+            "Result<Int, IntErr>"
         );
         assert_eq!(
             Type::sum(SumId::User(DefId(2)), "Shape", vec![]).to_string(),
@@ -1821,7 +1833,7 @@ mod tests {
         );
         assert_eq!(
             inf.show(&Type::sum(SumId::Option, "Option", vec![Type::Var(a)])),
-            "Option ?a"
+            "Option<?a>"
         );
         // 字母用完后带序号
         for _ in 0..26 {

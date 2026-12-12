@@ -546,12 +546,8 @@ impl<'a> Lexer<'a> {
                         text.push(c);
                     }
                 }
-                // 只有 `{` 紧跟标识符起始字符或 `[`（list 字面量）才是插值；json.eko 里的
-                // `"{\n"`、`"{\"name\"…"` 说明其他 `{` 是字面量（设计文件没有明说这条规则，见 spec/mvp.md）。
-                Some(b'{')
-                    if is_ident_start(self.peek_byte(1).unwrap_or(0))
-                        || self.peek_byte(1) == Some(b'[') =>
-                {
+                // M8：未转义的 `{` 一律开始插值；字面 `{` 写成 `\{`。
+                Some(b'{') => {
                     if self.depth >= MAX_INTERP_DEPTH {
                         let at = self.pos;
                         self.pos += 1;
@@ -603,6 +599,7 @@ impl<'a> Lexer<'a> {
             Some(b'"') => Some('"'),
             Some(b'\'') => Some('\''),
             Some(b'/') => Some('/'),
+            Some(b'{') => Some('{'),
             Some(b'u') => return self.lex_unicode_escape(backslash),
             Some(_) => None,
         };
@@ -1092,21 +1089,25 @@ mod tests {
                 TokenKind::RBracket
             ]
         );
-        // `{ {`、`{1` 仍是字面量
-        let (tokens, d) = lex("\"{ {\" \"{1}\"");
+        // M8：`{1}` 与 `{ {…` 同样是插值；字面 `{` 用 `\{`
+        let (tokens, d) = lex("\"{1}\" \"\\{ \\{\"");
         assert!(d.is_empty());
-        assert_eq!(tokens[0].kind, TokenKind::Str(vec![text("{ {")]));
-        assert_eq!(tokens[1].kind, TokenKind::Str(vec![text("{1}")]));
+        let TokenKind::Str(parts) = &tokens[0].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(interp_kinds(&parts[0]), vec![int("1")]);
+        assert_eq!(tokens[1].kind, TokenKind::Str(vec![text("{ {")]));
     }
 
     #[test]
     fn braces_inside_interpolation_are_not_its_end() {
-        let (tokens, d) = lex("\"{f({x: 1})}{ {y: 2} }\"");
+        let (tokens, d) = lex("\"{f({x: 1})}{ {y: 2} } tail\"");
         assert!(d.is_empty(), "{d:#?}");
         let TokenKind::Str(parts) = &tokens[0].kind else {
             panic!("expected string")
         };
-        assert_eq!(parts.len(), 4);
+        // M8：第二个 `{` 紧跟 `}` 也开启新插值，里面的 `{y: 2}` 靠 record 括号配对，不提前收尾
+        assert_eq!(parts.len(), 3);
         assert_eq!(
             interp_kinds(&parts[0]),
             vec![
@@ -1120,38 +1121,120 @@ mod tests {
                 TokenKind::RParen
             ]
         );
-        // `}{ `：紧跟的非标识符 `{` 是字面量
-        assert_eq!(parts[1], text("{ "));
         assert_eq!(
-            interp_kinds(&parts[2]),
-            vec![ident("y"), TokenKind::Colon, int("2")]
+            interp_kinds(&parts[1]),
+            vec![
+                TokenKind::LBrace,
+                ident("y"),
+                TokenKind::Colon,
+                int("2"),
+                TokenKind::RBrace
+            ]
         );
-        assert_eq!(parts[3], text(" }"));
+        assert_eq!(parts[2], text(" tail"));
     }
 
     #[test]
-    fn brace_without_identifier_is_literal() {
-        // json.eko 的用法：`"{\n"`、`"{}"`、`"{ \"a\": 1}"`
-        let (tokens, d) = lex("\"{\\n\" \"{}\" \"{ \\\"a\\\": 1}\"");
+    fn whitespace_interpolation_is_supported() {
+        let (tokens, d) = lex("\"{ name }\" \"{ x + 1 }\" \"{ }\"");
         assert!(d.is_empty(), "{d:#?}");
-        let texts: Vec<String> = tokens
-            .iter()
-            .filter_map(|t| match &t.kind {
-                TokenKind::Str(parts) => match &parts[..] {
-                    [RawStrPart::Text(s)] => Some(s.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
+        let TokenKind::Str(parts) = &tokens[0].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(parts.len(), 1);
+        assert_eq!(interp_kinds(&parts[0]), vec![ident("name")]);
+
+        let TokenKind::Str(parts) = &tokens[1].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(parts.len(), 1);
         assert_eq!(
-            texts,
+            interp_kinds(&parts[0]),
+            vec![ident("x"), TokenKind::Plus, int("1")]
+        );
+
+        // 纯空白插值词法上合法，空的 token 序列交给 parser 报语法错误
+        let TokenKind::Str(parts) = &tokens[2].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(interp_kinds(&parts[0]), Vec::<TokenKind>::new());
+    }
+
+    #[test]
+    fn escaped_left_brace_is_literal() {
+        let (tokens, d) = lex("\"\\{name}\" \"\\{\" \"a\\\\{x}\" \"\\u{7b}\"");
+        assert!(d.is_empty(), "{d:#?}");
+        assert_eq!(tokens[0].kind, TokenKind::Str(vec![text("{name}")]));
+        assert_eq!(tokens[1].kind, TokenKind::Str(vec![text("{")]));
+        let TokenKind::Str(parts) = &tokens[2].kind else {
+            panic!("expected string")
+        };
+        // `\\` 是字面反斜杠，后面的 `{` 未转义，仍是插值
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], text("a\\"));
+        assert_eq!(interp_kinds(&parts[1]), vec![ident("x")]);
+        assert_eq!(tokens[3].kind, TokenKind::Str(vec![text("{")]));
+
+        let (tokens, d) = lex("'\\{'");
+        assert!(d.is_empty(), "{d:#?}");
+        assert_eq!(tokens[0].kind, TokenKind::Char('{'));
+    }
+
+    #[test]
+    fn json_style_unescaped_brace_enters_interpolation() {
+        // `{` 后紧跟引号字段：未转义 `{` 进入插值，反斜杠报非法字符，末尾 `}` 闭合插值。
+        let (tokens, d) = lex("\"{\\\"name\": 1}\"");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::INVALID_CHAR);
+        assert_eq!(d[0].span, Some(Span::new(2, 3)));
+        let TokenKind::Str(parts) = &tokens[0].kind else {
+            panic!("expected string")
+        };
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            interp_kinds(&parts[0]),
             vec![
-                "{\n".to_string(),
-                "{}".to_string(),
-                "{ \"a\": 1}".to_string()
+                TokenKind::Str(vec![text("name")]),
+                TokenKind::Colon,
+                int("1")
             ]
         );
+
+        // 直接把 JSON `{\"name\": 1}` 写进字符串：未转义 `{` 同样进入插值，
+        // 内部 `\"` 干扰嵌套字符串引号导致插值未闭合，外层只报字符串未闭合。
+        let d = diags("\"{\\\"name\\\": 1}\"");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNTERMINATED_STRING);
+
+        // JSON 风格 `{\n}`：未转义 `{` 进入插值，闭合 `}` 保留内部的反斜杠非法字符诊断
+        let d = diags("\"{\\n}\"");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::INVALID_CHAR);
+        assert_eq!(d[0].span, Some(Span::new(2, 3)));
+
+        // 没有闭合 `}` 的 JSON 风格 `{\n`：内部吞到换行 / EOF，外层只报字符串未闭合，不重复报内部错误
+        let d = diags("\"{\\n\"");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNTERMINATED_STRING);
+
+        let d = diags("\"{\"");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNTERMINATED_STRING);
+
+        let d = diags("\"{\n");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNTERMINATED_STRING);
+        assert!(d[0].message.contains("不能跨行"));
+    }
+
+    #[test]
+    fn interpolation_depth_limit_is_preserved() {
+        let src = format!("\"{}{}", "{\"".repeat(33), "}\"".repeat(32));
+        let d = diags(&src);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::UNSUPPORTED);
+        assert_eq!(d[0].span, Some(Span::at(1 + 32 * 2)));
+        assert!(d[0].message.contains("超过 32 层"));
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl CapabilityKind {
 }
 
 /// 内建函数不是普通顶层声明；多数容器参数走 M5 的统一类型变量与合一，`length` 的
-/// list / String 双形态和 Int 族操作仍由检查器按实参分派。
+/// list / Str 双形态和 Int 族操作仍由检查器按实参分派。
 /// 用户自己的同名顶层函数优先（局部 > 顶层 > 内建）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
@@ -87,7 +87,7 @@ pub enum Builtin {
     Contains,
     Min,
     Max,
-    /// `Int.div: (Int, Int) -> Result Int IntErr`，`/` 的 total 孪生。
+    /// `Int.div: (Int, Int) -> Result<Int, IntErr>`，`/` 的 total 孪生。
     IntDiv,
     /// `Int.rem`，`%` 的 total 孪生。
     IntRem,
@@ -101,15 +101,15 @@ pub enum Builtin {
     ResultOr,
     OptionOkOr,
     ResultMapErr,
-    /// `abort: (String) ~> a`：panic 通道，不返回。
+    /// `abort: (Str) ~> a`：panic 通道，不返回。
     Abort,
     /// `assert: (Bool) ~> ()`：条件为 False 时中止。
     Assert,
-    /// `Out.println: (Out, String) !-> ()`：运行时输出能力（M7b）。
+    /// `Out.println: (Out, Str) !-> ()`：运行时输出能力（M7b）。
     OutPrintln,
-    /// `In.readline: (In) !-> Option String`；EOF 是 `None`，坏 UTF-8 用 U+FFFD 替换。
+    /// `In.readline: (In) !-> Option<Str>`；EOF 是 `None`，坏 UTF-8 用 U+FFFD 替换。
     InReadline,
-    /// `Fs.open: (Fs, String, String) !-> Result File FsErr`。
+    /// `Fs.open: (Fs, Str, Str) !-> Result<File, FsErr>`。
     FsOpen,
     /// `Fs.with_open`：打开后执行回调，Ok / Err 两条路径都关闭文件。
     FsWithOpen,
@@ -228,10 +228,17 @@ impl Ident {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Public,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decl {
     pub name: Ident,
     pub span: Span,
+    pub visibility: Visibility,
     pub kind: DeclKind,
 }
 
@@ -239,8 +246,12 @@ pub struct Decl {
 pub enum DeclKind {
     Func(FuncDecl),
     Binding(Binding),
-    /// `Shape: type = | Circle … | Rect {…}`：和类型声明（M4）；`Tree: type a = …` 带类型参数（M5）。
+    /// `Shape: type = | Circle … | Rect {…}`：和类型声明（M4）；`Tree<a>: type` 带静态参数（M8）。
     Type(TypeDecl),
+    /// `Name<a>: alias = T`。M8 只保留语法树，透明同义语义在 M9 实现。
+    Alias(AliasDecl),
+    /// `Name<a>: opaque type = T` 或带变体的 opaque 和类型。M8 只保留语法树。
+    Opaque(TypeDecl),
     /// 已诊断、不再处理的声明；仍占一个 `DefId`。
     Error,
 }
@@ -249,6 +260,10 @@ pub enum DeclKind {
 pub struct FuncDecl {
     /// `Type.name` 方法的 owner；普通自由函数为 `None`（M6 UFCS）。
     pub owner: Option<Ident>,
+    /// 名字后的显式静态类型参数：`id<a>`。M8 保留旧式隐式泛型作兼容路径。
+    pub static_params: Vec<Ident>,
+    /// 签名末尾的 `where a <: T` 约束。
+    pub bounds: Vec<WhereBound>,
     pub params: Vec<Param>,
     /// 声明的返回类型；`None` 表示省略（M5：`double: (x: Int) = x * 2`，由函数体推断）。
     pub ret: Option<Type>,
@@ -269,6 +284,9 @@ pub struct Param {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
+    /// 带注解的泛型值可写 `nothing<a>: Option<a>`；`:=` 推断绑定为空。
+    pub static_params: Vec<Ident>,
+    pub bounds: Vec<WhereBound>,
     /// 顶层绑定的注解类型；`None` 是 `名字 := 值`（M5：类型由右边推断）。
     pub ty: Option<Type>,
     pub init: Block,
@@ -276,7 +294,7 @@ pub struct Binding {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
-    /// `Tree: type a b = …` 的类型参数，按声明顺序（M5）；非泛型为空。
+    /// `Tree<a>: type` 的静态类型参数，按声明顺序；非泛型为空。
     /// 参数名小写开头且互不重复（parser 保证），变体载荷里以 `TypeKind::Name` 引用。
     pub params: Vec<Ident>,
     /// 和类型的变体；newtype 没有变体。
@@ -284,6 +302,20 @@ pub struct TypeDecl {
     /// `Name: type = T` 的表示类型（M6）。`Some` 时是透明 newtype，
     /// `variants` 为空；和类型则为 `None`。
     pub representation: Option<Type>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasDecl {
+    pub params: Vec<Ident>,
+    pub target: Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WhereBound {
+    pub var: Ident,
+    pub upper: Type,
+    /// 从类型变量到上界末尾，覆盖 `<:`。
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -325,13 +357,14 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     /// `{x: T, ...}`：结构记录类型；字段顺序不影响类型相等（M3b）。
     Record(Vec<TypeRecordField>),
-    /// `Head A B`：泛型类型应用。内建的 `Option T` / `Result T E`（M4）与用户泛型（M5，
+    /// `Head<A, B>`：统一静态类型应用（M8）；迁移期也接受带弃用诊断的 `Head A B`。
+    /// 内建的 `Option<T>` / `Result<T, E>`（M4）与用户泛型（M5，
     /// 参数个数由检查器对照 `TypeDecl.params`）。小写名字单独出现（`a`）是类型变量。
     App {
         head: Ident,
         args: Vec<Type>,
     },
-    /// `core.Shape` / `core.Box Int`：模块限定的类型名（M7a）。`args` 与 `App` 同一口径，
+    /// `core.Shape` / `core.Box<Int>`：模块限定的类型名（M7a / M8）。`args` 与 `App` 同一口径，
     /// 空的是裸限定名；未限定的名字仍是 `Name` / `App`。只接受单个 `模块.类型`，
     /// 更长的点路径由 parser 报 E4001，不产生嵌套限定。
     Qualified {
@@ -467,7 +500,7 @@ pub enum ExprKind {
         else_: Option<Block>,
     },
     Block(Block),
-    /// `x[i]`：list 元素或 String 的码点；越界中止，负下标从末尾数（M4）。
+    /// `x[i]`：list 元素或 Str 的码点；越界中止，负下标从末尾数（M4）。
     Index {
         obj: Box<Expr>,
         index: Box<Expr>,
@@ -569,7 +602,7 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
-    /// `++`：String 连接与持久化 list 连接共用（M3b）。
+    /// `++`：Str 连接与持久化 list 连接共用（M3b）。
     Concat,
 }
 

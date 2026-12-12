@@ -152,17 +152,17 @@ ufcs/                  字段、方法、自由函数解析
 
 ### 任务
 
-- [ ] AST 增加静态类型参数、可见性、alias / opaque 声明节点。
-- [ ] parser 接受 `Tree<a>: type`、`id<a>: ...`、`Option<Int>`、`Result<Int, AppErr>`。
-- [ ] 内建文本类型的表面名从 `String` 改为 `Str`；迁移期若暂时双读必须给弃用诊断，最终只保留 `Str`。
-- [ ] parser 接受 `Name: alias = T`、`Name: opaque type = T` 的表面形式。
-- [ ] 支持 `where` 和稳定 Span；`dim`、`in` / `out` 方差注解作为非核心语法明确拒绝并说明原因，不静默解释成其他声明。
-- [ ] 多行逗号分隔构造接受尾随逗号。
-- [ ] 插值改为未转义 `{` 一律开始插值，支持 `"{ name }"`，字面 `{` 使用 `\{`。
-- [ ] 迁移 `examples/` 和现有测试到新版静态参数语法。
-- [ ] 可在迁移期暂时双读旧泛型写法并给弃用诊断；M9 完成后删除双读。
-- [ ] 拆分检查器模块，保持旧语义测试不变。
-- [ ] 更新 `spec/grammar.md`、`spec/mvp.md`、`spec/support.md` 的真实支持状态。
+- [x] AST 增加静态类型参数、可见性、alias / opaque 声明节点。
+- [x] parser 接受 `Tree<a>: type`、`id<a>: ...`、`Option<Int>`、`Result<Int, AppErr>`。
+- [x] 内建文本类型的表面名从 `String` 改为 `Str`；迁移期若暂时双读必须给弃用诊断，最终只保留 `Str`。
+- [x] parser 接受 `Name: alias = T`、`Name: opaque type = T` 的表面形式。
+- [x] 支持 `where` 和稳定 Span；`dim`、`in` / `out` 方差注解作为非核心语法明确拒绝并说明原因，不静默解释成其他声明。
+- [x] 多行逗号分隔构造接受尾随逗号。
+- [x] 插值改为未转义 `{` 一律开始插值，支持 `"{ name }"`，字面 `{` 使用 `\{`。
+- [x] 迁移 `examples/` 和现有测试到新版静态参数语法。
+- [x] 可在迁移期暂时双读旧泛型写法并给弃用诊断；M9 完成后删除双读。
+- [x] 拆分检查器模块，保持旧语义测试不变。
+- [x] 更新 `spec/grammar.md`、`spec/mvp.md`、`spec/support.md` 的真实支持状态。
 
 ### 完成标准
 

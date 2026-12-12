@@ -1,11 +1,11 @@
 // examples/data.eko — M3b：结构化数据、Char、字符串插值与持久化 list
 // tuple / list / record 是结构类型：相等按结构递归比较，记录字段顺序无关；
 // list 的 ++ 是持久化连接，原值不动；Char 按 Unicode 码点比较；
-// 插值按值的显示形式拼接（String / Char 顶层不带引号，容器内部带引号）。
+// 插值按值的显示形式拼接（Str / Char 顶层不带引号，容器内部带引号）。
 
 origin: {x: Int, y: Int} = {x: 0, y: 0}
 
-pair: (Int, String) = (42, "answer")
+pair: (Int, Str) = (42, "answer")
 
 // 空 list 在检查位由注解确定类型
 empty: [Int] = []
@@ -24,11 +24,11 @@ norm2: (p: {x: Int, y: Int}) -> Int = p.x * p.x + p.y * p.y
 offsets: (base: {x: Int, y: Int}) -> ({x: Int, y: Int}) -> {x: Int, y: Int} =
     (p): {x: p.x + base.x, y: p.y + base.y}
 
-main: () -> String =
+main: () -> Str =
     nums: [Int] = build(5, empty)
     moved: {x: Int, y: Int} = shift(origin)
     add: ({x: Int, y: Int}) -> {x: Int, y: Int} = offsets(moved)
-    p: (Int, String) = pair
+    p: (Int, Str) = pair
     lt: Bool = '中' < '文'
     same: Bool = {y: 2, x: 1} == {x: 1, y: 2}
     "{nums} ++ [6] = {nums ++ [6]}; {origin} -> {add(moved)}; norm2 = {norm2(origin)}; pair = {p}; field order free = {same}; '中' < '文' = {lt}"

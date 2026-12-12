@@ -129,7 +129,7 @@ fn slice_bounds(
     (s, e.max(s))
 }
 
-/// `x[i]`：list 元素 / String 的码点；越界中止（不是 `Err`）。
+/// `x[i]`：list 元素 / Str 的码点；越界中止（不是 `Err`）。
 fn index_value(obj: Value, idx: &BigInt, span: Option<Span>) -> Result<Value, RunError> {
     match obj {
         Value::List(items) => match resolve_index(idx, items.len()) {
@@ -150,7 +150,7 @@ fn index_value(obj: Value, idx: &BigInt, span: Option<Span>) -> Result<Value, Ru
                 Some(i) => Ok(Value::Char(chars[i])),
                 None => Err(panic(
                     format!(
-                        "中止：索引越界：String 有 {} 个码点，下标 {idx}（有效范围 -{} 到 {}）",
+                        "中止：索引越界：Str 有 {} 个码点，下标 {idx}（有效范围 -{} 到 {}）",
                         chars.len(),
                         chars.len(),
                         chars.len() as i128 - 1
@@ -160,13 +160,13 @@ fn index_value(obj: Value, idx: &BigInt, span: Option<Span>) -> Result<Value, Ru
             }
         }
         other => Err(internal(
-            format!("索引需要 list 或 String，得到 {other:?}"),
+            format!("索引需要 list 或 Str，得到 {other:?}"),
             span,
         )),
     }
 }
 
-/// `x[a:b]`：两端 clamp，不中止；String 按码点。
+/// `x[a:b]`：两端 clamp，不中止；Str 按码点。
 fn slice_value(
     obj: Value,
     start: Option<&BigInt>,
@@ -184,7 +184,7 @@ fn slice_value(
             let out: String = chars[s..e].iter().collect();
             Ok(Value::Str(Rc::from(out.as_str())))
         }
-        other => Err(format!("切片需要 list 或 String，得到 {other:?}")),
+        other => Err(format!("切片需要 list 或 Str，得到 {other:?}")),
     }
 }
 
@@ -193,7 +193,7 @@ fn int_err(ctor: crate::ast::CtorId, name: &str) -> Value {
     Value::variant(ctor.0, name, None)
 }
 
-/// 容器的“长度”：list 元素数或 String 码点数。
+/// 容器的“长度”：list 元素数或 Str 码点数。
 fn container_len(obj: &Value) -> usize {
     match obj {
         Value::List(items) => items.len(),
@@ -352,7 +352,7 @@ fn builtin(
     };
     match (op, args.as_slice()) {
         (Builtin::OutPrintln, [Value::Capability(CapabilityKind::Out), Value::Str(text)]) => {
-            // String 是 (ptr, len) 语义：NUL 只是普通字符，不能按 C 字符串截断。
+            // Str 是 (ptr, len) 语义：NUL 只是普通字符，不能按 C 字符串截断。
             let _ = writeln!(std::io::stdout().lock(), "{text}");
             Ok(Value::Unit)
         }
@@ -1405,7 +1405,7 @@ main: () -> Int =
     max(ten, -3) * (if ten >= 55: 10 else: 0 - 1)
 ";
         assert_eq!(driver::run_source(src).unwrap(), int(550));
-        let src = "classify: (n: Int) -> String =\n    if n < 0: \"negative\" else: if n == 0: \"zero\" else: \"positive\"\nmain: () -> String = classify(0 - 5)\n";
+        let src = "classify: (n: Int) -> Str =\n    if n < 0: \"negative\" else: if n == 0: \"zero\" else: \"positive\"\nmain: () -> Str = classify(0 - 5)\n";
         assert_eq!(
             driver::run_source(src).unwrap(),
             Value::Str("negative".into())
@@ -1568,7 +1568,7 @@ main: () -> Bool =
         // 1_000_000 远超 MAX_CALL_DEPTH(100_000) 仍正常完成并返回最后一帧的数据 ——
         // 尾调用复用帧，`stack.truncate(base)` 之后新数据值照常传递；若是普通调用
         //（push 帧），到 100_000 层就会提前失败（见下面的对照）。
-        let src = "step: (n: Int, acc: {k: Int, t: (Int, String), xs: [Int]}) -> {k: Int, t: (Int, String), xs: [Int]} =\n    if n == 0:\n        acc\n    else:\n        k1: Int = acc.k + 1\n        step(n - 1, {k: k1, t: (k1, \"go\"), xs: [k1]})\nmain: () -> {k: Int, t: (Int, String), xs: [Int]} = step(1000000, {k: 0, t: (0, \"go\"), xs: [0]})\n";
+        let src = "step: (n: Int, acc: {k: Int, t: (Int, Str), xs: [Int]}) -> {k: Int, t: (Int, Str), xs: [Int]} =\n    if n == 0:\n        acc\n    else:\n        k1: Int = acc.k + 1\n        step(n - 1, {k: k1, t: (k1, \"go\"), xs: [k1]})\nmain: () -> {k: Int, t: (Int, Str), xs: [Int]} = step(1000000, {k: 0, t: (0, \"go\"), xs: [0]})\n";
         let (bytecode, entry) = driver::compile_source(src).unwrap();
         let expected = Value::Record(Rc::new(vec![
             ("k".into(), int(1_000_000)),
@@ -1593,7 +1593,7 @@ main: () -> Bool =
 
         // M3b 组合覆盖 2：含 list / record 的顶层值在多次引用、函数实参、闭包实参、
         // 闭包体引用里都只求值一次（run_counting 计数），且缓存值的结构不变。
-        let src = "data: {xs: [Int], p: {a: Int, tag: String}} = {xs: [1, 2] ++ [3], p: {a: 40, tag: \"k\"}}\nread: (r: {xs: [Int], p: {a: Int, tag: String}}) -> Int = r.p.a + r.p.a\nmain: () -> {xs: [Int], p: {a: Int, tag: String}} =\n    direct: Int = data.p.a\n    viaFunc: Int = read(data)\n    viaClosure: Int =\n        f: ({xs: [Int], p: {a: Int, tag: String}}) -> Int = (r): r.p.a\n        g: (Int) -> Int = (x): x + data.p.a\n        f(data) + g(0)\n    gate: Bool = (direct + viaFunc + viaClosure) == 200 && data.xs == [1, 2, 3] && data.p.tag == \"k\"\n    if gate: data else: {xs: [0], p: {a: 0, tag: \"no\"}}\n";
+        let src = "data: {xs: [Int], p: {a: Int, tag: Str}} = {xs: [1, 2] ++ [3], p: {a: 40, tag: \"k\"}}\nread: (r: {xs: [Int], p: {a: Int, tag: Str}}) -> Int = r.p.a + r.p.a\nmain: () -> {xs: [Int], p: {a: Int, tag: Str}} =\n    direct: Int = data.p.a\n    viaFunc: Int = read(data)\n    viaClosure: Int =\n        f: ({xs: [Int], p: {a: Int, tag: Str}}) -> Int = (r): r.p.a\n        g: (Int) -> Int = (x): x + data.p.a\n        f(data) + g(0)\n    gate: Bool = (direct + viaFunc + viaClosure) == 200 && data.xs == [1, 2, 3] && data.p.tag == \"k\"\n    if gate: data else: {xs: [0], p: {a: 0, tag: \"no\"}}\n";
         let (bytecode, entry) = driver::compile_source(src).unwrap();
         let (result, counts) = run_counting(&bytecode, entry);
         let expected = Value::Record(Rc::new(vec![
@@ -1632,7 +1632,7 @@ main: () -> Bool =
     #[test]
     fn tuples_lists_and_records_end_to_end() {
         // 字面量、字段访问、结构相等、作为参数与返回值
-        let src = "origin: {x: Int, y: Int} = {x: 0, y: 0}\npair: (Int, String) = (42, \"answer\")\nshift: (p: {x: Int, y: Int}) -> {x: Int, y: Int} = {x: p.x + 1, y: p.y + 1}\nnorm2: (p: {x: Int, y: Int}) -> Int = p.x * p.x + p.y * p.y\nmain: () -> Int = norm2(shift(origin)) + (if pair == (42, \"answer\"): 40 else: 0)\n";
+        let src = "origin: {x: Int, y: Int} = {x: 0, y: 0}\npair: (Int, Str) = (42, \"answer\")\nshift: (p: {x: Int, y: Int}) -> {x: Int, y: Int} = {x: p.x + 1, y: p.y + 1}\nnorm2: (p: {x: Int, y: Int}) -> Int = p.x * p.x + p.y * p.y\nmain: () -> Int = norm2(shift(origin)) + (if pair == (42, \"answer\"): 40 else: 0)\n";
         assert_eq!(driver::run_source(src).unwrap(), int(42));
         // 记录字段顺序无关：字面量顺序不同也结构相等
         assert_eq!(
@@ -1647,7 +1647,7 @@ main: () -> Bool =
         assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
         // main 返回数据的显示（开发期工具行为，与插值一致）
         assert_eq!(
-            driver::run_source("main: () -> [String] = [\"a\", \"b\"]\n")
+            driver::run_source("main: () -> [Str] = [\"a\", \"b\"]\n")
                 .unwrap()
                 .to_string(),
             "[\"a\", \"b\"]"
@@ -1668,9 +1668,9 @@ main: () -> Bool =
         // 尾递归 append：core.eko 的 build；从 n 往下 append，结果是降序
         let src = "build: (n: Int, acc: [Int]) -> [Int] = if n == 0: acc else: build(n - 1, acc ++ [n])\nmain: () -> Bool = build(5, []) == [5, 4, 3, 2, 1]\n";
         assert_eq!(driver::run_source(src).unwrap(), Value::Bool(true));
-        // String ++
+        // Str ++
         assert_eq!(
-            driver::run_source("main: () -> String = \"eko\" ++ \"-\" ++ \"lang\"\n").unwrap(),
+            driver::run_source("main: () -> Str = \"eko\" ++ \"-\" ++ \"lang\"\n").unwrap(),
             Value::Str("eko-lang".into())
         );
     }
@@ -1687,8 +1687,8 @@ main: () -> Bool =
 
     #[test]
     fn interpolation_evaluates_expressions() {
-        // Int / Bool / String / Char / Unit 与数据值的显示
-        let src = "main: () -> String =\n    n: Int = 42\n    b: Bool = n > 40\n    c: Char = '中'\n    xs: [Int] = [1, 2]\n    p: {x: Int, y: String} = {y: \"why\", x: 7}\n    t: (Int, Char) = (n, c)\n    u: () = ()\n    \"n={n} b={b} c={c} xs={xs} p={p} t={t} u={u} expr={n + 1}\"\n";
+        // Int / Bool / Str / Char / Unit 与数据值的显示
+        let src = "main: () -> Str =\n    n: Int = 42\n    b: Bool = n > 40\n    c: Char = '中'\n    xs: [Int] = [1, 2]\n    p: {x: Int, y: Str} = {y: \"why\", x: 7}\n    t: (Int, Char) = (n, c)\n    u: () = ()\n    \"n={n} b={b} c={c} xs={xs} p={p} t={t} u={u} expr={n + 1}\"\n";
         assert_eq!(
             driver::run_source(src).unwrap(),
             Value::Str(
@@ -1696,20 +1696,20 @@ main: () -> Bool =
             )
         );
         // 插值里调用函数与闭包
-        let src = "double: (x: Int) -> Int = x * 2\nmake_adder: (n: Int) -> (Int) -> Int = (x): x + n\nmain: () -> String =\n    add2: (Int) -> Int = make_adder(2)\n    \"{double(21)} {add2(40)} {make_adder(1)(2)}\"\n";
+        let src = "double: (x: Int) -> Int = x * 2\nmake_adder: (n: Int) -> (Int) -> Int = (x): x + n\nmain: () -> Str =\n    add2: (Int) -> Int = make_adder(2)\n    \"{double(21)} {add2(40)} {make_adder(1)(2)}\"\n";
         assert_eq!(
             driver::run_source(src).unwrap(),
             Value::Str("42 42 3".into())
         );
         // 嵌套插值（插值以标识符开始，内层字符串再插值）
-        let src = "show: (s: String) -> String = s\nmain: () -> String =\n    x: Int = 2\n    \"a {show(\"b {x}\")} c\"\n";
+        let src = "show: (s: Str) -> Str = s\nmain: () -> Str =\n    x: Int = 2\n    \"a {show(\"b {x}\")} c\"\n";
         assert_eq!(
             driver::run_source(src).unwrap(),
             Value::Str("a b 2 c".into())
         );
         // 无插值的字符串仍是常量
         assert_eq!(
-            driver::run_source("main: () -> String = \"plain\"\n").unwrap(),
+            driver::run_source("main: () -> Str = \"plain\"\n").unwrap(),
             Value::Str("plain".into())
         );
     }

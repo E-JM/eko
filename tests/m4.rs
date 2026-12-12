@@ -223,8 +223,8 @@ Shape: type =
     | Rect {w: Int, h: Int}
 
 Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
 area: (s: Shape) -> Int =
@@ -239,14 +239,14 @@ width: (s: Shape) -> Int =
         Rect {w, _} -> w
 
 // 通配载荷
-speak: (a: Animal) -> String =
+speak: (a: Animal) -> Str =
     case a:
         Dog _  -> "Woof"
         Cat _  -> "Meow"
         Horse  -> "Neigh"
 
 // 绑定载荷
-pet: (a: Animal) -> String =
+pet: (a: Animal) -> Str =
     case a:
         Dog name -> name
         Cat name -> name
@@ -255,13 +255,13 @@ pet: (a: Animal) -> String =
 shape: Shape = Rect {w: 3, h: 4}
 dog: Animal = Dog "Tom"
 
-main: () -> String =
+main: () -> Str =
     same: Bool = Rect {h: 4, w: 3} == shape
     other: Bool = Dog "Tom" != Cat "Tom"
     moved: Shape = Rect {w: 1 + 1, h: 2 * 2}
     cubed: Shape = Circle (2 * 3)
-    ok_three: Result Int IntErr = Ok 3
-    err_div: Result Int IntErr = Err DivByZero
+    ok_three: Result<Int, IntErr> = Ok 3
+    err_div: Result<Int, IntErr> = Err DivByZero
     "{area(Circle 5)}, {area(shape)}, {width(shape)}, {width(Circle 9)}, {speak(dog)}, {speak(Cat "Kitty")}, {speak(Horse)}, {pet(dog)}, {pet(Horse)}, {same}, {other}, {shape}, {dog}, {cubed}, {moved}, {[Dog "a", Horse]}, {Circle 5 == Circle 5}, {Some 1 == Some 1}, {ok_three != err_div}, {[Some 1, None]}, {Some [1, 2]}, {Some (1, 2)}"
 "#,
         "25, 12, 3, 9, Woof, Meow, Neigh, Tom, no name, True, True, \
@@ -280,18 +280,18 @@ fn constructor_argument_is_one_atom_and_infix_stays_outside() {
     | Rect {w: Int, h: Int}
 
 E: type =
-    | Msg String
+    | Msg Str
 
 double: (x: Int) -> Int = x * 2
 
-minus_one: (n: Int) -> Option Int = Some (n - 1)
+minus_one: (n: Int) -> Option<Int> = Some (n - 1)
 
 pt: {x: Int, y: Int} = {x: 3, y: 4}
 
-main: () -> String =
+main: () -> Str =
     n: Int = 10
-    ok_nums: Result [Int] IntErr = Ok [1, 2]
-    err_msg: Result Int E = Err (Msg "x")
+    ok_nums: Result<[Int], IntErr> = Ok [1, 2]
+    err_msg: Result<Int, E> = Err (Msg "x")
     "{Circle (2 * 3)}, {Circle double(3)}, {Circle n}, {Circle pt.x}, {Rect {w: 1 + 1, h: 2 * 2}}, {Some (n - 1)}, {minus_one(5)}, {ok_nums}, {err_msg == err_msg}, {Some {v: n}}"
 "#,
         "Circle 6, Circle 6, Circle 10, Circle 3, Rect {h: 4, w: 2}, Some 9, Some 4, \
@@ -311,26 +311,26 @@ main: () -> String =
 fn literal_binding_and_nested_patterns_run() {
     assert_runs(
         "literal-patterns",
-        r#"// 字面量模式（Int / Char / String / Bool）与绑定模式；分支是多行块时最后一行是值
-describe: (v: Int) -> String =
+        r#"// 字面量模式（Int / Char / Str / Bool）与绑定模式；分支是多行块时最后一行是值
+describe: (v: Int) -> Str =
     case v:
         0 -> "zero"
         1 -> "one"
         _ -> "many"
 
-bucket: (v: Int) -> String =
+bucket: (v: Int) -> Str =
     case v:
         n ->
             doubled: Int = n * 2
             "got {doubled}"
 
-glyph: (c: Char) -> String =
+glyph: (c: Char) -> Str =
     case c:
         'a'  -> "A"
         '中' -> "zh"
         _    -> "other"
 
-word: (s: String) -> String =
+word: (s: Str) -> Str =
     case s:
         "eko"  -> "eko!"
         other  -> "<{other}>"
@@ -367,7 +367,7 @@ nested: (s: Shape) -> Int =
         Rect _ -> 3
 
 // case 是表达式：可以直接做实参、拼接
-main: () -> String =
+main: () -> Str =
     "{describe(0)}, {describe(1)}, {describe(7)}, {bucket(3)}, {glyph('a')}, {glyph('中')}, {glyph('z')}, {word("eko")}, {word("x")}, {flag(True)}, {flag(False)}, {sides(Circle 1)}, {sides(Rect {w: 2, h: 5})}, {tag(Circle 0)}, {tag(Circle 7)}, {tag(Rect {w: 1, h: 1})}, {nested(Circle 0)}, {nested(Circle 5)}, {nested(Rect {w: 1, h: 2})}"
 "#,
         "zero, one, many, got 6, A, zh, other, eko!, <x>, 1, 0, 0, 7, \
@@ -381,14 +381,14 @@ fn nested_case_and_nested_constructor_patterns_run() {
         "nested-patterns",
         r#"// case 的分支体里再 case；构造器模式里套构造器模式
 E: type =
-    | Msg String
+    | Msg Str
     | Code Int
 
 Shape: type =
     | Circle Int
     | Rect {w: Int, h: Int}
 
-classify: (s: Shape) -> String =
+classify: (s: Shape) -> Str =
     case s:
         Circle n ->
             case n:
@@ -396,20 +396,20 @@ classify: (s: Shape) -> String =
                 _ -> "circle {n}"
         Rect {w, h} -> if w == h: "square" else: "rect"
 
-outer: (o: Option (Option E)) -> Int =
+outer: (o: Option<Option<E>>) -> Int =
     case o:
         None            -> 0
         Some None       -> 1
         Some (Some (Msg _)) -> 2
         Some (Some (Code n)) -> n
 
-pair: (r: Result (Option Int) IntErr) -> Int =
+pair: (r: Result<Option<Int>, IntErr>) -> Int =
     case r:
         Err _        -> -1
         Ok None     -> 0
         Ok (Some v) -> v
 
-main: () -> String =
+main: () -> Str =
     "{classify(Circle 0)}, {classify(Circle 3)}, {classify(Rect {w: 1, h: 1})}, {classify(Rect {w: 1, h: 2})}, {outer(None)}, {outer(Some None)}, {outer(Some (Some (Msg "x")))}, {outer(Some (Some (Code 7)))}, {pair(Err DivByZero)}, {pair(Ok None)}, {pair(Ok (Some 9))}"
 "#,
         "point, circle 3, square, rect, 0, 1, 2, 7, -1, 0, 9",
@@ -421,7 +421,7 @@ fn extended_patterns_guards_tuples_and_rest_run() {
     // 清单之外、设计里有的三样：守卫（tour.eko describe）、tuple 模式（drop_third）、记录模式的 `..`（effects.eko Event.sender）
     assert_runs(
         "extended-patterns",
-        r#"describe: (v: Int) -> String =
+        r#"describe: (v: Int) -> Str =
     case v:
         0          -> "zero"
         n if n > 5 -> "big: {n}"
@@ -433,9 +433,9 @@ drop_third: (triple: (Int, Int, Int)) -> (Int, Int) =
 
 Event: type =
     | Tick
-    | Message {from: String, text: String, urgent: Bool}
+    | Message {from: Str, text: Str, urgent: Bool}
 
-sender: (e: Event) -> Option String =
+sender: (e: Event) -> Option<Str> =
     case e:
         Tick               -> None
         Message {from, ..} -> Some from
@@ -446,7 +446,7 @@ sum_pair: (p: (Int, Int)) -> Int =
         (a, 0) -> a
         (a, b) -> a + b
 
-main: () -> String =
+main: () -> Str =
     m: Event = Message {from: "eko", text: "hi", urgent: False}
     "{describe(0)}, {describe(7)}, {describe(5)}, {drop_third((1, 2, 3))}, {sender(m)}, {sender(Tick)}, {sum_pair((0, 5))}, {sum_pair((5, 0))}, {sum_pair((2, 3))}"
 "#,
@@ -463,7 +463,7 @@ fn function_payloads_reject_equality_and_interpolation_statically() {
     );
     assert_unsupported(
         "sum-function-interpolation",
-        "A: type =\n    | Box (Int) -> Int\nf: (g: (Int) -> Int) -> String = \"{Box g}\"\nmain: () -> Int = 0\n",
+        "A: type =\n    | Box (Int) -> Int\nf: (g: (Int) -> Int) -> Str = \"{Box g}\"\nmain: () -> Int = 0\n",
     );
 }
 
@@ -473,15 +473,15 @@ fn non_exhaustive_cases_are_rejected_before_codegen() {
     assert_static_error(
         "exhaustive-animal",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-speak: (a: Animal) -> String =
+speak: (a: Animal) -> Str =
     case a:
         Dog _ -> "Woof"
 
-main: () -> String = speak(Horse)
+main: () -> Str = speak(Horse)
 "#,
         7,
         &[EXHAUSTIVE, &["Cat"], &["Horse"]],
@@ -502,7 +502,7 @@ main: () -> Int = f(3)
     // Option 少了 None
     assert_static_error(
         "exhaustive-option",
-        r#"g: (o: Option Int) -> Int =
+        r#"g: (o: Option<Int>) -> Int =
     case o:
         Some v -> v
 
@@ -514,7 +514,7 @@ main: () -> Int = g(Some 1)
     // Result 少了 Err
     assert_static_error(
         "exhaustive-result",
-        r#"h: (r: Result Int IntErr) -> Int =
+        r#"h: (r: Result<Int, IntErr>) -> Int =
     case r:
         Ok v -> v
 
@@ -526,7 +526,7 @@ main: () -> Int = h(Ok 1)
     // 嵌套构造器必须展开检查：还缺 Some (Some _)。
     assert_static_error(
         "exhaustive-nested-option",
-        "f: (o: Option (Option Int)) -> Int =\n    case o:\n        None -> 0\n        Some None -> 1\n\nmain: () -> Int = f(None)\n",
+        "f: (o: Option<Option<Int>>) -> Int =\n    case o:\n        None -> 0\n        Some None -> 1\n\nmain: () -> Int = f(None)\n",
         2,
         &[EXHAUSTIVE, &["Some"]],
     );
@@ -545,18 +545,18 @@ fn unreachable_branches_are_rejected_before_codegen() {
     assert_static_error(
         "unreachable-wildcard",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-speak: (a: Animal) -> String =
+speak: (a: Animal) -> Str =
     case a:
         Dog _  -> "Woof"
         Cat _  -> "Meow"
         Horse  -> "Neigh"
         _      -> "?"
 
-main: () -> String = speak(Horse)
+main: () -> Str = speak(Horse)
 "#,
         11,
         &[UNREACHABLE],
@@ -565,18 +565,18 @@ main: () -> String = speak(Horse)
     assert_static_error(
         "unreachable-variant",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-f: (a: Animal) -> String =
+f: (a: Animal) -> Str =
     case a:
         Dog name -> name
         Dog _    -> "Woof"
         Cat _    -> "Meow"
         Horse    -> "Neigh"
 
-main: () -> String = f(Horse)
+main: () -> Str = f(Horse)
 "#,
         9,
         &[UNREACHABLE],
@@ -598,7 +598,7 @@ main: () -> Int = g(0)
     // 外层 Some _ 已覆盖所有内层形状，Some None 不可达。
     assert_static_error(
         "unreachable-nested-pattern",
-        "f: (o: Option (Option Int)) -> Int =\n    case o:\n        Some _ -> 0\n        Some None -> 1\n        None -> 2\n\nmain: () -> Int = f(None)\n",
+        "f: (o: Option<Option<Int>>) -> Int =\n    case o:\n        Some _ -> 0\n        Some None -> 1\n        None -> 2\n\nmain: () -> Int = f(None)\n",
         4,
         &[UNREACHABLE],
     );
@@ -623,58 +623,58 @@ main: () -> Int = f(1)
     assert_static_error(
         "pattern-missing-payload",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-f: (a: Animal) -> String =
+f: (a: Animal) -> Str =
     case a:
         Dog -> "x"
         Cat _ -> "y"
         Horse -> "z"
 
-main: () -> String = f(Horse)
+main: () -> Str = f(Horse)
 "#,
         8,
-        &[&["载荷", "参数", "实参", "String"]],
+        &[&["载荷", "参数", "实参", "Str"]],
     );
     // 构造器模式载荷过多
     assert_static_error(
         "pattern-extra-payload",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-f: (a: Animal) -> String =
+f: (a: Animal) -> Str =
     case a:
         Dog _ -> "x"
         Cat a b -> a
         Horse -> "z"
 
-main: () -> String = f(Horse)
+main: () -> Str = f(Horse)
 "#,
         9,
         &[&["载荷", "参数", "实参"]],
     );
-    // 载荷字面量类型不对：String 载荷写 Int 字面量
+    // 载荷字面量类型不对：Str 载荷写 Int 字面量
     assert_static_error(
         "pattern-payload-literal-type",
         r#"Animal: type =
-    | Dog String
-    | Cat String
+    | Dog Str
+    | Cat Str
     | Horse
 
-f: (a: Animal) -> String =
+f: (a: Animal) -> Str =
     case a:
         Dog 5 -> "x"
         Cat _ -> "y"
         Horse -> "z"
 
-main: () -> String = f(Horse)
+main: () -> Str = f(Horse)
 "#,
         8,
-        &[&["String"], &["Int"]],
+        &[&["Str"], &["Int"]],
     );
     // 单载荷构造器不是记录：不能套记录模式
     assert_static_error(
@@ -727,10 +727,10 @@ main: () -> Int = f(Rect {w: 1, h: 2})
         8,
         &[&["字段", "未知", "不存在", "field", "unknown"]],
     );
-    // 字面量模式类型不对：String 上写 Int 字面量
+    // 字面量模式类型不对：Str 上写 Int 字面量
     assert_static_error(
         "pattern-literal-type",
-        r#"f: (s: String) -> Int =
+        r#"f: (s: Str) -> Int =
     case s:
         0 -> 1
         _ -> 0
@@ -738,7 +738,7 @@ main: () -> Int = f(Rect {w: 1, h: 2})
 main: () -> Int = f("eko")
 "#,
         3,
-        &[&["String"], &["Int"]],
+        &[&["Str"], &["Int"]],
     );
 }
 
@@ -751,65 +751,65 @@ fn option_and_result_early_return() {
     assert_runs(
         "early-return",
         r#"// <- 只做 early-return：None / Err 则外层函数直接返回 None / 原 Err，后续不再执行
-adult: (ages: [Int]) -> Option Int =
+adult: (ages: [Int]) -> Option<Int> =
     age <- first(ages)
     if age < 18: None else: Some (age * 2)
 
-chain: (xs: [Int], ys: [Int]) -> Option Int =
+chain: (xs: [Int], ys: [Int]) -> Option<Int> =
     a <- first(xs)
     b <- get(ys, 0)
     Some (a * 10 + b)
 
-div_twice: (a: Int, b: Int, c: Int) -> Result Int IntErr =
+div_twice: (a: Int, b: Int, c: Int) -> Result<Int, IntErr> =
     x <- Int.div(a, b)
     y <- Int.div(x, c)
     Ok (y + 1)
 
-which_err: (a: Int, b: Int) -> Result Int IntErr =
+which_err: (a: Int, b: Int) -> Result<Int, IntErr> =
     x <- Int.div(a, b)
     y <- Int.rem(x, b)
     Ok y
 
 // Err 可以直接做块最后一行：这里最后一行本身是 Result
-pass_through: (a: Int, b: Int) -> Result Int IntErr =
+pass_through: (a: Int, b: Int) -> Result<Int, IntErr> =
     x <- Int.div(a, b)
     Int.div(x, b)
 
 // `_ <-` 丢弃 Ok 的值；`名字: 类型 <-` 带注解
-ignore_ok: (a: Int, b: Int, c: Int) -> Result Int IntErr =
+ignore_ok: (a: Int, b: Int, c: Int) -> Result<Int, IntErr> =
     _ <- Int.div(a, b)
     n: Int <- Int.rem(a, c)
     Ok n
 
 // 体内的 <- 跳出的是整个函数，不只是所在块
-in_branch: (xs: [Int], flag: Bool) -> Option Int =
+in_branch: (xs: [Int], flag: Bool) -> Option<Int> =
     if flag:
         x <- first(xs)
         Some (x + 100)
     else:
         None
 
-main: () -> String =
-    a: Option Int = adult([20])
-    b: Option Int = adult([7])
-    c: Option Int = adult([])
-    d: Option Int = chain([1, 2], [3])
-    e: Option Int = chain([], [3])
-    f: Option Int = chain([1], [])
-    g: Result Int IntErr = div_twice(8, 2, 2)
-    h: Result Int IntErr = div_twice(8, 0, 2)
-    i: Result Int IntErr = div_twice(8, 8, 0)
-    j: Result Int IntErr = which_err(7, 0)
-    k: Result Int IntErr = which_err(7, 2)
-    m: Result Int IntErr = pass_through(8, 2)
-    n: Result Int IntErr = pass_through(8, 0)
-    o: Result Int IntErr = pass_through(1, 2)
-    p: Result Int IntErr = ignore_ok(7, 2, 0)
-    q: Result Int IntErr = ignore_ok(7, 2, 2)
-    r: Result Int IntErr = ignore_ok(7, 0, 2)
-    s: Option Int = in_branch([5], True)
-    t: Option Int = in_branch([5], False)
-    u: Option Int = in_branch([], True)
+main: () -> Str =
+    a: Option<Int> = adult([20])
+    b: Option<Int> = adult([7])
+    c: Option<Int> = adult([])
+    d: Option<Int> = chain([1, 2], [3])
+    e: Option<Int> = chain([], [3])
+    f: Option<Int> = chain([1], [])
+    g: Result<Int, IntErr> = div_twice(8, 2, 2)
+    h: Result<Int, IntErr> = div_twice(8, 0, 2)
+    i: Result<Int, IntErr> = div_twice(8, 8, 0)
+    j: Result<Int, IntErr> = which_err(7, 0)
+    k: Result<Int, IntErr> = which_err(7, 2)
+    m: Result<Int, IntErr> = pass_through(8, 2)
+    n: Result<Int, IntErr> = pass_through(8, 0)
+    o: Result<Int, IntErr> = pass_through(1, 2)
+    p: Result<Int, IntErr> = ignore_ok(7, 2, 0)
+    q: Result<Int, IntErr> = ignore_ok(7, 2, 2)
+    r: Result<Int, IntErr> = ignore_ok(7, 0, 2)
+    s: Option<Int> = in_branch([5], True)
+    t: Option<Int> = in_branch([5], False)
+    u: Option<Int> = in_branch([], True)
     "{a}, {b}, {c}, {d}, {e}, {f}, {g}, {h}, {i}, {j}, {k}, {m}, {n}, {o}, {p}, {q}, {r}, {s}, {t}, {u}"
 "#,
         "Some 40, None, None, Some 13, None, None, Ok 3, Err DivByZero, Err DivByZero, \
@@ -822,13 +822,13 @@ main: () -> String =
 fn early_return_does_not_force_the_success_channel_to_match() {
     assert_runs(
         "early-return-different-success",
-        r#"convert: (x: Option Int) -> Option String =
+        r#"convert: (x: Option<Int>) -> Option<Str> =
     n <- x
     Some "value {n}"
-read_text: (x: Result Int IntErr) -> Result String IntErr =
+read_text: (x: Result<Int, IntErr>) -> Result<Str, IntErr> =
     n <- x
     Ok "value {n}"
-main: () -> String = "{convert(Some 7)}, {convert(None)}, {read_text(Ok 8)}, {read_text(Err DivByZero)}"
+main: () -> Str = "{convert(Some 7)}, {convert(None)}, {read_text(Ok 8)}, {read_text(Err DivByZero)}"
 "#,
         "Some value 7, None, Ok value 8, Err DivByZero",
     );
@@ -838,7 +838,7 @@ main: () -> String = "{convert(Some 7)}, {convert(None)}, {read_text(Ok 8)}, {re
 fn early_return_is_scoped_to_each_lambda_frame() {
     assert_runs(
         "early-return-lambda",
-        "apply: (x: Int) -> Option Int =\n    f: (Int) -> Option Int = (n):\n        y <- get([n], n)\n        Some (y + 1)\n    f(x)\nmain: () -> String =\n    a: Option Int = apply(0)\n    b: Option Int = apply(1)\n    \"{a}, {b}, {get([9], 0)}\"\n",
+        "apply: (x: Int) -> Option<Int> =\n    f: (Int) -> Option<Int> = (n):\n        y <- get([n], n)\n        Some (y + 1)\n    f(x)\nmain: () -> Str =\n    a: Option<Int> = apply(0)\n    b: Option<Int> = apply(1)\n    \"{a}, {b}, {get([9], 0)}\"\n",
         "Some 1, None, Some 9",
     );
 }
@@ -858,12 +858,12 @@ fn result_branches_in_if_are_checked_against_the_return_type() {
     assert_runs(
         "if-result-branches",
         r#"E: type =
-    | Msg String
+    | Msg Str
 
-parse_age: (n: Int) -> Result Int E =
+parse_age: (n: Int) -> Result<Int, E> =
     if n < 0: Err (Msg "negative") else: Ok n
 
-main: () -> String =
+main: () -> Str =
     "{parse_age(20)}, {parse_age(-1) == Err (Msg "negative")}, {parse_age(0) == Ok 0}"
 "#,
         "Ok 20, True, True",
@@ -882,21 +882,21 @@ fn early_return_misuse_is_a_static_error() {
     // Result 进 Option：M4 没有跨错误类型转换（ok_or 是 UFCS，M6）
     assert_static_error(
         "arrow-result-into-option",
-        "f: () -> Option Int =\n    x <- Int.div(1, 1)\n    Some x\nmain: () -> Option Int = f()\n",
+        "f: () -> Option<Int> =\n    x <- Int.div(1, 1)\n    Some x\nmain: () -> Option<Int> = f()\n",
         2,
         &[&["Option"], &["Result"]],
     );
     // Option 进 Result
     assert_static_error(
         "arrow-option-into-result",
-        "f: () -> Result Int IntErr =\n    x <- Some 1\n    Ok x\nmain: () -> String = \"{f()}\"\n",
+        "f: () -> Result<Int, IntErr> =\n    x <- Some 1\n    Ok x\nmain: () -> Str = \"{f()}\"\n",
         2,
         &[&["Option"], &["Result"]],
     );
     // <- 的右边不是 Option / Result
     assert_static_error(
         "arrow-on-plain-value",
-        "f: (x: Int) -> Option Int =\n    y <- x\n    Some y\nmain: () -> Option Int = f(1)\n",
+        "f: (x: Int) -> Option<Int> =\n    y <- x\n    Some y\nmain: () -> Option<Int> = f(1)\n",
         2,
         &[&["Option", "Result"], &["Int"]],
     );
@@ -906,11 +906,11 @@ fn early_return_misuse_is_a_static_error() {
         r#"Other: type =
     | Oops
 
-f: () -> Result Int Other =
+f: () -> Result<Int, Other> =
     x <- Int.div(1, 1)
     Ok x
 
-main: () -> String = "{f()}"
+main: () -> Str = "{f()}"
 "#,
         5,
         &[&["IntErr"], &["Other"]],
@@ -935,7 +935,7 @@ fn pure_functions_reject_aborting_operations() {
         ),
         (
             "string-index",
-            "f: (s: String) -> Char = s[0]\nmain: () -> Char = 'a'\n",
+            "f: (s: Str) -> Char = s[0]\nmain: () -> Char = 'a'\n",
         ),
         (
             "abort",
@@ -982,14 +982,14 @@ head: (xs: [Int]) ~> Int =
 checked: (b: Bool) ~> () = assert(b)
 
 // 孪生是 total 的 ->：-> 函数可以用 Int.div / get / 切片
-pure_twins: (x: Int) -> String =
+pure_twins: (x: Int) -> Str =
     nums: [Int] = [x, 0, -x]
     "{Int.div(x, 2)}, {get(nums, 1)}, {first(nums)}, {nums[1:]}, {reverse(nums)[-1:]}"
 
 // 高阶：调用 ~> 参数的函数也是 ~>
 apply_twice: (f: (Int) ~> Int, x: Int) ~> Int = f(f(x))
 
-main: () ~> String =
+main: () ~> Str =
     "{half(10)}, {head([7])}, {apply_twice(half, 8)}, {checked(True)}, {pure_twins(5)}"
 "#;
     assert_checks("aborting-arrow-check", src);
@@ -1068,7 +1068,7 @@ fn panics_are_user_diagnostics_not_internal_errors_or_results() {
         (
             // <- 只接 Option / Result，panic 不是错误通道：xs[5] 仍是 panic，不是 Err
             "early-return-does-not-catch-panic",
-            "f: (xs: [Int]) ~> Result Int IntErr =\n    _ <- Int.div(1, 1)\n    Ok (xs[5])\nmain: () ~> String = \"{f([1])}\"\n",
+            "f: (xs: [Int]) ~> Result<Int, IntErr> =\n    _ <- Int.div(1, 1)\n    Ok (xs[5])\nmain: () ~> Str = \"{f([1])}\"\n",
             3,
             &[OUT_OF_BOUNDS],
         ),
@@ -1096,25 +1096,25 @@ fn container_free_functions_length_get_first_reverse() {
 // 空容器与越界给 None；first 是 head 的孪生
 lst: [Int] = [1, 2, 3, 4]
 empty: [Int] = []
-one: [String] = ["only"]
+one: [Str] = ["only"]
 
-main: () -> String =
+main: () -> Str =
     a: Int = length(lst)
-    b: Option Int = get(lst, 1)
-    c: Option Int = get(lst, 4)
-    d: Option Int = get(lst, -1)
-    e: Option Int = get(lst, -4)
-    f: Option Int = get(lst, -5)
-    g: Option Int = first(lst)
-    h: Option Int = first(empty)
-    i: Option Int = get(empty, 0)
-    j: Option Int = get(empty, -1)
+    b: Option<Int> = get(lst, 1)
+    c: Option<Int> = get(lst, 4)
+    d: Option<Int> = get(lst, -1)
+    e: Option<Int> = get(lst, -4)
+    f: Option<Int> = get(lst, -5)
+    g: Option<Int> = first(lst)
+    h: Option<Int> = first(empty)
+    i: Option<Int> = get(empty, 0)
+    j: Option<Int> = get(empty, -1)
     k: [Int] = reverse(lst)
     m: [Int] = reverse(empty)
-    n: Option String = first(one)
+    n: Option<Str> = first(one)
     o: [Int] = reverse(reverse(lst))
-    p: Option [Int] = get([[1], [2, 3]], 1)
-    q: Option [Int] = first([[1], [2, 3]])
+    p: Option<[Int]> = get([[1], [2, 3]], 1)
+    q: Option<[Int]> = first([[1], [2, 3]])
     "{a}, {b}, {c}, {d}, {e}, {f}, {g}, {h}, {i}, {j}, {k}, {m}, {n}, {o}, {length(empty)}, {length([[1], [2, 3]])}, {p}, {q}, {reverse([1])}, {get(one, -1)}"
 "#,
         "4, Some 2, None, Some 4, Some 1, None, Some 1, None, None, None, [4, 3, 2, 1], [], \
@@ -1127,7 +1127,7 @@ fn more_list_builtins_from_tour_run() {
     // tour.eko 容器函数节的 Int 族：sum / max / min / last / contains（空表 max / min 是 None）
     assert_runs(
         "more-builtins",
-        r#"main: () -> String =
+        r#"main: () -> Str =
     xs: [Int] = [3, 1, 2]
     empty: [Int] = []
     big: Int = 9223372036854775807
@@ -1142,20 +1142,20 @@ fn string_indexing_and_get_use_code_points_not_bytes() {
     assert_runs(
         "string-code-points",
         r#"// "a中🙂文"：4 个码点、11 个字节；get 按码点，越界 / 空串给 None
-s: String = "a中🙂文"
+s: Str = "a中🙂文"
 
-chars: () -> String =
+chars: () -> Str =
     n: Int = length(s)
     "{n}, {get(s, 0)}, {get(s, 1)}, {get(s, 2)}, {get(s, 3)}, {get(s, -1)}, {get(s, -4)}, {get(s, 4)}, {get(s, -5)}, {get("", 0)}, {get("", -1)}, {get("eko", 1)}, {length("")}, {length("🙂")}, {get(s, 2) == Some '🙂'}"
 
 // [] 中止，所以是 ~>；负下标与 get 一致
-at: (s: String, i: Int) ~> Char = s[i]
+at: (s: Str, i: Int) ~> Char = s[i]
 
 eko0: () ~> Char = "eko"[0]
 
 first_or: (xs: [Int], fallback: Int) ~> Int = if length(xs) == 0: abort("empty") else: xs[0]
 
-main: () ~> String =
+main: () ~> Str =
     "{chars()}; {at(s, 0)}, {at(s, 1)}, {at(s, 2)}, {at(s, 3)}, {at(s, -1)}, {at(s, -4)}, {s[2] == '🙂'}, {s[-1] == '文'}, {eko0()}, {s[2]}, {length(s) - 1}, {first_or([9], 0) == 9}"
 "#,
         "4, Some a, Some 中, Some 🙂, Some 文, Some 文, Some a, None, None, None, None, \
@@ -1169,15 +1169,15 @@ fn slices_clamp_and_never_abort() {
         "slices",
         r#"// 切片两端 clamp、不中止（->）；负边界从末尾数；start > end 给空
 lst: [Int] = [1, 2, 3, 4]
-s: String = "a中🙂文"
+s: Str = "a中🙂文"
 
-slices: () -> String =
-    a: String = s[1:3]
-    b: String = s[-2:]
-    c: String = s[0:100]
-    d: String = s[2:1]
-    e: String = "eko"[10:20]
-    f: String = s[-100:1]
+slices: () -> Str =
+    a: Str = s[1:3]
+    b: Str = s[-2:]
+    c: Str = s[0:100]
+    d: Str = s[2:1]
+    e: Str = "eko"[10:20]
+    f: Str = s[-100:1]
     g: [Int] = lst[1:3]
     h: [Int] = lst[-2:100]
     i: [Int] = lst[1:]
@@ -1188,7 +1188,7 @@ slices: () -> String =
     o: [Int] = lst[:2]
     "[{a}], [{b}], [{c}], [{d}], [{e}], [{f}], {g}, {h}, {i}, {j}, {k}, {m}, {n}, {o}, {s[1:3] == "中🙂"}, {s[3:3] == ""}, {s[-3:-1] == "中🙂"}, {lst[0:0] == []}, {lst[4:] == []}, {lst[0:4] == lst}, {s[0:1] ++ s[1:3] ++ s[3:] == s}, {length(s[0:100])}, {length(s[2:1])}"
 
-main: () -> String = slices()
+main: () -> Str = slices()
 "#,
         "[中🙂], [🙂文], [a中🙂文], [], [], [a], [2, 3], [3, 4], [2, 3, 4], [], [], [1], [3, 2], \
          [1, 2], True, True, True, True, True, True, True, 4, 0",
@@ -1203,16 +1203,16 @@ main: () -> String = slices()
 fn int_div_rem_twins_and_bigint_do_not_regress() {
     assert_runs(
         "int-twins",
-        r#"// total 孪生：Int.div / Int.rem 返回 Result Int IntErr；IntErr 是 prelude 类型
+        r#"// total 孪生：Int.div / Int.rem 返回 Result<Int, IntErr>；IntErr 是 prelude 类型
 factorial: (n: Int) -> Int = if n <= 1: 1 else: n * factorial(n - 1)
 
 big: Int = 9223372036854775808
 
-twins: () -> String =
+twins: () -> Str =
     "{Int.div(7, 2)}, {Int.rem(7, 2)}, {Int.div(7, 0)}, {Int.rem(7, 0)}, {Int.div(0, 5)}, {Int.rem(0, 5)}, {Int.div(big, 2)}, {Int.rem(big, 7)}, {Int.div(7, 0) == Err DivByZero}, {Int.rem(7, 0) == Err RemByZero}, {Int.div(7, 0) != Err RemByZero}, {Int.div(7, 2) == Ok 3}, {Ok 3 == Int.div(7, 2)}, {[Ok 1, Err DivByZero] == [Int.div(3, 2), Int.div(1, 0)]}"
 
 // / 与 % 对 BigInt 同样成立；负操作数只断言 (a / b) * b + a % b == a 这条恒等式
-big_arith: () ~> String =
+big_arith: () ~> Str =
     a: Int = big * big
     b: Int = (big - 1) / 3
     c: Int = (big - 1) % 3
@@ -1220,7 +1220,7 @@ big_arith: () ~> String =
 
 ident: (a: Int, b: Int) ~> Bool = (a / b) * b + a % b == a
 
-main: () ~> String =
+main: () ~> Str =
     "{twins()}; {big_arith()}; {ident(-7, 2)}, {ident(7, -2)}, {ident(-7, -2)}, {ident(0, 3)}, {ident(big, -5)}, {ident(big, big)}, {factorial(25)}"
 "#,
         "Ok 3, Ok 1, Err DivByZero, Err RemByZero, Ok 0, Ok 0, Ok 4611686018427387904, Ok 1, \
@@ -1264,13 +1264,13 @@ fn malformed_m4_programs_are_rejected_cleanly() {
         ),
         (
             "ctor-without-payload",
-            "main: () -> Option Int = Some\n",
+            "main: () -> Option<Int> = Some\n",
         ),
-        ("none-with-payload", "main: () -> Option Int = None 1\n"),
-        ("unknown-ctor", "main: () -> Option Int = Maybe 1\n"),
+        ("none-with-payload", "main: () -> Option<Int> = None 1\n"),
+        ("unknown-ctor", "main: () -> Option<Int> = Maybe 1\n"),
         (
             "unknown-ctor-pattern",
-            "main: () -> Option Int =\n    case Some 1:\n        Maybe v -> v\n        None -> 0\n",
+            "main: () -> Option<Int> =\n    case Some 1:\n        Maybe v -> v\n        None -> 0\n",
         ),
         (
             "unknown-payload-type",
@@ -1292,14 +1292,14 @@ fn malformed_m4_programs_are_rejected_cleanly() {
             "ctor-as-pattern-value",
             "A: type =\n    | B\n\nf: (a: A) -> Int =\n    case a:\n        B -> B\nmain: () -> Int = 0\n",
         ),
-        ("arrow-top-level", "x: Option Int <- Some 1\nmain: () -> Int = 0\n"),
+        ("arrow-top-level", "x: Option<Int> <- Some 1\nmain: () -> Int = 0\n"),
         (
             "arrow-outside-block",
-            "main: () -> Option Int = Some 1 <- Some 2\n",
+            "main: () -> Option<Int> = Some 1 <- Some 2\n",
         ),
         (
             "arrow-binding-reused",
-            "f: () -> Option Int =\n    x <- Some 1\n    x <- Some 2\n    Some x\nmain: () -> Option Int = f()\n",
+            "f: () -> Option<Int> =\n    x <- Some 1\n    x <- Some 2\n    Some x\nmain: () -> Option<Int> = f()\n",
         ),
         (
             "option-type-args",
@@ -1307,7 +1307,7 @@ fn malformed_m4_programs_are_rejected_cleanly() {
         ),
         (
             "result-one-arg",
-            "main: () -> Int =\n    r: Result Int = Ok 1\n    0\n",
+            "main: () -> Int =\n    r: Result<Int> = Ok 1\n    0\n",
         ),
         (
             "slice-empty",

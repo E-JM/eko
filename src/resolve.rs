@@ -14,7 +14,7 @@
 //! 同名声明时才被引用：局部 > 顶层 > 内建。
 //!
 //! M5：`名字 := 右边` 的顶层 / 局部绑定与省略返回类型的函数声明走完全相同的规则（它们只是
-//! 注解类型为 `None`）。类型参数（`Tree: type a`）与类型位置的 `a` 不是值名，名称解析不看它们：
+//! 注解类型为 `None`）。类型参数（`Tree<a>: type`）与类型位置的 `a` 不是值名，名称解析不看它们：
 //! 参数留在 `TypeDecl.params`，类型里的引用留给检查器。
 
 use std::collections::HashMap;
@@ -183,9 +183,9 @@ fn builtin_ctor_decl(name: &str, owner: TypeOwner, index: usize) -> CtorDecl {
         },
     };
     let fields = match name {
-        "NotFound" | "Permission" => Some(vec![field("path", "String")]),
-        "Io" => Some(vec![field("path", "String"), field("msg", "String")]),
-        "BadUtf8" => Some(vec![field("path", "String"), field("at", "Int")]),
+        "NotFound" | "Permission" => Some(vec![field("path", "Str")]),
+        "Io" => Some(vec![field("path", "Str"), field("msg", "Str")]),
+        "BadUtf8" => Some(vec![field("path", "Str"), field("at", "Int")]),
         _ => None,
     };
     CtorDecl {
@@ -394,7 +394,7 @@ impl Resolution {
         match name {
             "Int" => NameLookup::Found(MethodOwner::Int),
             "Bool" => NameLookup::Found(MethodOwner::Bool),
-            "String" => NameLookup::Found(MethodOwner::String),
+            "String" | "Str" => NameLookup::Found(MethodOwner::String),
             "Char" => NameLookup::Found(MethodOwner::Char),
             _ if CapabilityKind::from_name(name).is_some() => NameLookup::Found(
                 MethodOwner::Capability(CapabilityKind::from_name(name).unwrap()),
@@ -535,7 +535,7 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
         }
         declared_names.insert(key, def);
         match &program.decls[i].kind {
-            DeclKind::Type(_) => {}
+            DeclKind::Type(_) | DeclKind::Alias(_) | DeclKind::Opaque(_) => {}
             DeclKind::Func(f) if f.owner.is_some() => {}
             _ if res.modules.is_empty() => {
                 res.top.insert(name.clone(), def);
@@ -556,6 +556,7 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
             "Int"
                 | "Bool"
                 | "String"
+                | "Str"
                 | "Char"
                 | "Option"
                 | "Result"
@@ -802,7 +803,7 @@ fn resolve_inner(program: &mut Program, graph: Option<&ModuleGraph>) -> Resoluti
                 res.resolve_block(&mut f.body, &mut scopes, &ctx);
             }
             DeclKind::Binding(b) => res.resolve_block(&mut b.init, &mut scopes, &ctx),
-            DeclKind::Type(_) | DeclKind::Error => {}
+            DeclKind::Type(_) | DeclKind::Alias(_) | DeclKind::Opaque(_) | DeclKind::Error => {}
         }
     }
     // 直接前向引用已经报错时先不追加依赖环，避免同一个根因级联出多条诊断。
@@ -979,7 +980,10 @@ impl Resolution {
                 match &decl.kind {
                     DeclKind::Func(f) => block_top_refs(&f.body, &mut deps),
                     DeclKind::Binding(b) => block_top_refs(&b.init, &mut deps),
-                    DeclKind::Type(_) | DeclKind::Error => {}
+                    DeclKind::Type(_)
+                    | DeclKind::Alias(_)
+                    | DeclKind::Opaque(_)
+                    | DeclKind::Error => {}
                 }
                 deps
             })
@@ -1813,7 +1817,7 @@ mod tests {
             vec![codes::UNDEFINED_NAME]
         );
         assert_eq!(
-            codes_of("f: () -> String = \"{nope}\"\n"),
+            codes_of("f: () -> Str = \"{nope}\"\n"),
             vec![codes::UNDEFINED_NAME]
         );
         // 数据字面量里的绑定与捕获：lambda 捕获经 record 字段传递
@@ -1858,7 +1862,7 @@ mod tests {
 
     #[test]
     fn sum_types_and_constructors_register() {
-        let src = "\nShape: type =\n    | Circle Int\n    | Rect {w: Int, h: Int}\n    | Horse\nshow: (s: Shape) -> String =\n    case s:\n        Circle r -> \"r\"\n        Rect {w, h} -> \"wh\"\n        Horse -> \"horse\"\nmain: () -> String = show(Circle 1) ++ show(Rect {w: 1, h: 2}) ++ show(Horse)\n";
+        let src = "\nShape: type =\n    | Circle Int\n    | Rect {w: Int, h: Int}\n    | Horse\nshow: (s: Shape) -> Str =\n    case s:\n        Circle r -> \"r\"\n        Rect {w, h} -> \"wh\"\n        Horse -> \"horse\"\nmain: () -> Str = show(Circle 1) ++ show(Rect {w: 1, h: 2}) ++ show(Horse)\n";
         let (program, r) = resolved(src);
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         // 内建的 7 个构造器在前，用户的随后
@@ -1959,7 +1963,7 @@ mod tests {
     fn builtins_resolve_after_user_declarations() {
         // 内建函数：没有同名声明时才解析成 Builtin；用户的 length 优先
         let (program, r) = resolved(
-            "f: (xs: [Int]) -> Int = length(xs)\nlength: (xs: [Int]) -> Int = 0\ng: (s: String) -> Int = length(s)\n",
+            "f: (xs: [Int]) -> Int = length(xs)\nlength: (xs: [Int]) -> Int = 0\ng: (s: Str) -> Int = length(s)\n",
         );
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let DeclKind::Func(f) = &program.decls[0].kind else {
@@ -1976,7 +1980,7 @@ mod tests {
         assert_eq!(found, vec![Var::Top(DefId(1)), Var::Local(LocalId(2))]);
         // Int.div / Int.rem 落到内建；Int 作为普通名字是未定义的类型名
         let (program, r) = resolved(
-            "safe: (a: Int, b: Int) -> Result Int IntErr = Int.div(a, b)\nmain: () -> Int = 1\n",
+            "safe: (a: Int, b: Int) -> Result<Int, IntErr> = Int.div(a, b)\nmain: () -> Int = 1\n",
         );
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let DeclKind::Func(safe) = &program.decls[0].kind else {
@@ -2004,7 +2008,7 @@ mod tests {
     #[test]
     fn early_return_items_bind_locals() {
         let (program, r) = resolved(
-            "f: (xs: [Int]) -> Option Int =\n    x <- get(xs, 0)\n    _ <- get(xs, 1)\n    Some x\n",
+            "f: (xs: [Int]) -> Option<Int> =\n    x <- get(xs, 0)\n    _ <- get(xs, 1)\n    Some x\n",
         );
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let DeclKind::Func(f) = &program.decls[0].kind else {
@@ -2025,7 +2029,7 @@ mod tests {
         );
         // `<-` 绑定与已有名字重名同样是 E2001
         assert_eq!(
-            codes_of("f: (x: Int) -> Option Int =\n    x <- Some 1\n    Some x\n"),
+            codes_of("f: (x: Int) -> Option<Int> =\n    x <- Some 1\n    Some x\n"),
             vec![codes::DUPLICATE_DEF]
         );
     }
@@ -2116,7 +2120,7 @@ mod tests {
     #[test]
     fn omitted_return_type_functions_resolve_like_other_functions() {
         // 类型变量 `a` 留在类型里，不当成值名解析；参数照常拿 LocalId
-        let (program, r) = resolved("id: (x: a) = x\nmain: () -> Int = id(1)\n");
+        let (program, r) = resolved("id<a>: (x: a) = x\nmain: () -> Int = id(1)\n");
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let DeclKind::Func(id) = &program.decls[0].kind else {
             panic!("got {:?}", program.decls[0].kind)
@@ -2127,7 +2131,7 @@ mod tests {
             r.locals[x.0],
             LocalDecl {
                 name: "x".into(),
-                span: Span::new(5, 6),
+                span: Span::new(8, 9),
                 kind: LocalKind::Param {
                     decl: DefId(0),
                     index: 0
@@ -2137,7 +2141,7 @@ mod tests {
         // 参数类型原样保留：小写名字 `a` 没有被改名，也没有 E2002
         assert!(matches!(
             &id.params[0].ty.kind,
-            TypeKind::Name(i) if i.name == "a" && i.span == Span::new(8, 9)
+            TypeKind::Name(i) if i.name == "a" && i.span == Span::new(11, 12)
         ));
         let DeclKind::Func(main) = &program.decls[1].kind else {
             panic!()
@@ -2160,7 +2164,7 @@ mod tests {
 
     #[test]
     fn generic_type_declarations_register_params_and_ctors() {
-        let src = "Tree: type a =\n    | Leaf\n    | Node {left: Tree a, value: a, right: Tree a}\nsize: (t: Tree a) -> Int =\n    case t:\n        Leaf -> 0\n        Node {left, _, right} -> size(left) + size(right)\nmain: () -> Int = size(Leaf)\n";
+        let src = "Tree<a>: type =\n    | Leaf\n    | Node {left: Tree<a>, value: a, right: Tree<a>}\nsize<a>: (t: Tree<a>) -> Int =\n    case t:\n        Leaf -> 0\n        Node {left, _, right} -> size(left) + size(right)\nmain: () -> Int = size(Leaf)\n";
         let (program, r) = resolved(src);
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         // 类型参数保存在声明里，顺序不变
@@ -2264,11 +2268,11 @@ mod tests {
 
         // 类型参数与值名字互不相干：参数名可以和顶层绑定 / 参数同名
         let (_, r) = resolved(
-            "a: Int = 1\nT: type a =\n    | A a\nf: (a: Int) -> Int =\n    b: T = A a\n    case b:\n        A v -> v\n",
+            "a: Int = 1\nT<a>: type =\n    | A a\nf: (a: Int) -> Int =\n    b: T = A a\n    case b:\n        A v -> v\n",
         );
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         // 多个类型参数按顺序保存
-        let (program, r) = resolved("Pair: type a b =\n    | Pair {first: a, second: b}\n");
+        let (program, r) = resolved("Pair<a, b>: type =\n    | Pair {first: a, second: b}\n");
         assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
         let DeclKind::Type(pair) = &program.decls[0].kind else {
             panic!()
@@ -2283,16 +2287,16 @@ mod tests {
         assert!(r.ctor_names.contains_key("Pair"));
         // 构造器与顶层 `:=` 绑定重名照旧拒绝
         assert_eq!(
-            codes_of("X := 1\nT: type a =\n    | X\n"),
+            codes_of("X := 1\nT<a>: type =\n    | X\n"),
             vec![codes::DUPLICATE_DEF]
         );
         // 泛型类型与内建类型 / 其他类型重名
         assert_eq!(
-            codes_of("Option: type a =\n    | A\n"),
+            codes_of("Option<a>: type =\n    | A\n"),
             vec![codes::DUPLICATE_DEF]
         );
         // 两个泛型类型的构造器重名：与非泛型同一条规则
-        let (_, r) = resolved("T: type a =\n    | A\nU: type b =\n    | A\n");
+        let (_, r) = resolved("T<a>: type =\n    | A\nU<b>: type =\n    | A\n");
         assert_eq!(r.diagnostics.len(), 1, "{:#?}", r.diagnostics);
         assert_eq!(r.diagnostics[0].code, codes::DUPLICATE_DEF);
         assert!(r.diagnostics[0].message.contains("另一个构造器"));

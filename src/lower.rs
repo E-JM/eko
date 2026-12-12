@@ -58,7 +58,9 @@ pub fn lower_with_hints(
             // 值 thunk 的帧返回时要写缓存，不用尾调用复用（见模块文档）。
             DeclKind::Binding(binding) => b.block(&binding.init, false),
             // 类型声明没有代码；错误声明不会被执行（有诊断时不进入运行）。
-            DeclKind::Type(_) | DeclKind::Error => b.const_(Value::Unit, decl.span),
+            DeclKind::Type(_) | DeclKind::Alias(_) | DeclKind::Opaque(_) | DeclKind::Error => {
+                b.const_(Value::Unit, decl.span)
+            }
         }
         b.emit(Instr::Return, decl.span);
         functions.push(b.finish());
@@ -1455,7 +1457,7 @@ mod tests {
             ]
         );
         // 插值：文本段与表达式值交替压栈后 MakeStr；无插值仍是常量
-        let bc = lower_ok("f: (n: Int) -> String = \"a {n + 1} b\"\n");
+        let bc = lower_ok("f: (n: Int) -> Str = \"a {n + 1} b\"\n");
         let chunk = &bc.functions[0];
         assert_eq!(
             chunk.code,
@@ -1469,7 +1471,7 @@ mod tests {
                 Instr::Return,
             ]
         );
-        let bc = lower_ok("f: () -> String = \"plain\"\n");
+        let bc = lower_ok("f: () -> Str = \"plain\"\n");
         assert_eq!(bc.functions[0].code, vec![Instr::Const(0), Instr::Return]);
         // Char 是常量
         let bc = lower_ok("f: () -> Char = '中'\n");

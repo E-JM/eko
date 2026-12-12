@@ -6,7 +6,7 @@ big: Int = 9223372036854775807
 double: (x: Int) -> Int = x * 2
 
 // 单行 if / else: if 链；分支最后一行是值
-classify: (n: Int) -> String =
+classify: (n: Int) -> Str =
     if n < 0: "negative" else: if n == 0: "zero" else: "positive"
 
 // 块形式的 if，else 换行缩进

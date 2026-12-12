@@ -183,7 +183,7 @@ fn println_ufcs_and_static_forms_are_equivalent() {
 fn capability_passes_through_function_parameters() {
     assert_runs(
         "greet-passthrough",
-        r#"greet: (o: Out, name: String) !-> () = o.println("hi {name}")
+        r#"greet: (o: Out, name: Str) !-> () = o.println("hi {name}")
 main: (o: Out) !-> () = greet(o, "eko")
 "#,
         "hi eko",
@@ -232,7 +232,7 @@ main: (o: Out) !-> () = bad(o)
 
 #[test]
 fn println_writes_nul_bytes_without_truncation() {
-    // String 过边界是 (ptr, len)，含 U+0000 不截断：按字节断言。
+    // Str 过边界是 (ptr, len)，含 U+0000 不截断：按字节断言。
     let path = temp("nul", "main: (o: Out) !-> () = o.println(\"a\\u{0}b\")\n");
     let out = eko(&["run", &path]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -248,7 +248,7 @@ fn aborting_arrow_cannot_hold_world_effects() {
     // ~> 不碰世界，装不下 !-> 的 Out.println。
     assert_type_error(
         "tilde-rejects-println",
-        r#"greet: (o: Out, name: String) ~> () = o.println("hi {name}")
+        r#"greet: (o: Out, name: Str) ~> () = o.println("hi {name}")
 main: (o: Out) !-> () = greet(o, "eko")
 "#,
         1,
@@ -435,10 +435,10 @@ fn all_root_capabilities_are_injected_by_type_and_file_is_not_a_root() {
 #[test]
 fn fs_static_and_ufcs_forms_read_write_without_panics() {
     let path = temp_path("static-forms.txt");
-    let src = r#"save: (fs: Fs, path: String) !-> Result () FsErr =
+    let src = r#"save: (fs: Fs, path: Str) !-> Result<(), FsErr> =
     f <- Fs.open(fs, path, "w")
     File.write(f, "hello\n")
-load: (fs: Fs, path: String) !-> Result String FsErr =
+load: (fs: Fs, path: Str) !-> Result<Str, FsErr> =
     f <- fs.open(path, "r")
     f.read()
 main: (o: Out, fs: Fs) !-> () =
@@ -475,19 +475,19 @@ fn with_open_runs_world_callbacks_and_preserves_result_channels() {
 fn file_with_closes_handles_on_both_ok_and_err() {
     let path = temp_path("close.txt");
     std::fs::write(&path, "content").unwrap();
-    let src = r#"leak_ok: (fs: Fs, path: String) !-> Result File FsErr =
+    let src = r#"leak_ok: (fs: Fs, path: Str) !-> Result<File, FsErr> =
     f <- fs.open(path, "r")
     f.with((inner): Ok inner)
-leak_err: (fs: Fs, path: String) !-> Result File FsErr =
+leak_err: (fs: Fs, path: Str) !-> Result<File, FsErr> =
     f <- fs.open(path, "r")
-    r: Result File FsErr = f.with((inner): Err (Io {path: "callback", msg: "stop"}))
+    r: Result<File, FsErr> = f.with((inner): Err (Io {path: "callback", msg: "stop"}))
     case r:
         Ok escaped -> Ok escaped
         Err _ -> Ok f
-inspect: (r: Result File FsErr) !-> Result String FsErr =
+inspect: (r: Result<File, FsErr>) !-> Result<Str, FsErr> =
     f <- r
     f.read()
-report: (o: Out, label: String, r: Result String FsErr) !-> () =
+report: (o: Out, label: Str, r: Result<Str, FsErr>) !-> () =
     case r:
         Ok s -> o.println("{label}: {s}")
         Err (Io {msg, ..}) -> o.println("{label}: {msg}")
@@ -509,7 +509,7 @@ fn fs_errors_have_stable_constructors_and_bad_utf8_offset() {
     let missing = temp_path("missing.txt");
     let bad = temp_path("bad-utf8.txt");
     std::fs::write(&bad, [0xff, b'x']).unwrap();
-    let src = r#"read_report: (fs: Fs, path: String) !-> String =
+    let src = r#"read_report: (fs: Fs, path: Str) !-> Str =
     case fs.open(path, "r"):
         Err (NotFound {..}) -> "not found"
         Err e -> "open: {e}"
@@ -541,7 +541,7 @@ fn with_open_flattens_fs_errors_and_rejects_an_incompatible_error_type() {
     let src = r#"AppErr: type =
     | FsErr
     | Other
-load: (fs: Fs) !-> Result String AppErr =
+load: (fs: Fs) !-> Result<Str, AppErr> =
     fs.with_open("@PATH@", "r", (f): f.read())
 main: (o: Out, fs: Fs) !-> () =
     case load(fs):
@@ -555,7 +555,7 @@ main: (o: Out, fs: Fs) !-> () =
     assert_type_error(
         "with-open-wrong-error",
         r#"main: (o: Out, fs: Fs) !-> () =
-    r: Result String IntErr = fs.with_open("x", "r", (f): f.read())
+    r: Result<Str, IntErr> = fs.with_open("x", "r", (f): f.read())
     case r:
         Ok s -> o.println(s)
         Err _ -> o.println("err")
@@ -579,13 +579,13 @@ fn file_is_opaque_and_every_io_operation_needs_world_effect() {
     );
     assert_type_error(
         "pure-fs-open",
-        "bad: (fs: Fs) -> Result File FsErr = fs.open(\"x\", \"r\")\nmain: () -> Int = 0\n",
+        "bad: (fs: Fs) -> Result<File, FsErr> = fs.open(\"x\", \"r\")\nmain: () -> Int = 0\n",
         1,
         &["->", "世界"],
     );
     assert_type_error(
         "pure-readline",
-        "bad: (i: In) -> Option String = i.readline()\nmain: () -> Int = 0\n",
+        "bad: (i: In) -> Option<Str> = i.readline()\nmain: () -> Int = 0\n",
         1,
         &["->", "世界"],
     );
