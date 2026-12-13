@@ -9,7 +9,7 @@
 //   import geometry.vector as vec            导入模块，vec.Vec2 限定调用
 //   import geometry.vector {Vec2, norm}      选择性导入裸名
 //   两个导入带进同名裸名 → 用到时才报错："Vec2 来自 a 与 b，写 a.Vec2"
-//   类型与方法必须同模块；跨模块扩展走自由函数（UFCS 第 3 级，types.eko）
+//   类型与方法必须同模块；跨模块扩展走自由函数 f(x)，不参与 x.f()（两级 UFCS 见 types.eko）
 //   构造器随类型所在模块；撞名写限定名，模式匹配里同样。stdlib 是 prelude，不用 import
 //   import 环拒绝；opaque type 的表示边界由模块可见性保证（types.eko）
 //   main 只在作为入口模块时执行；test_* 从入口可达的所有模块收集
@@ -33,26 +33,27 @@ pub norm: (v: {x: Float, y: Float}) -> Float =
     (v.x * v.x + v.y * v.y).sqrt()
 
 // ---- 和类型
-// 方法 = 带点的函数，s.area() ≡ Shape.area(s)（UFCS 见 types.eko）
-// 构造器应用吃一个原子：单个字面量或名字免括号（Some 5、Dog "rex"、Err e），含后缀链（Ok s.strip()）；实参带中缀运算或本身是应用才括起来（Some (n - 1)、Err (Negative n)），运算归外层
+// 方法 = 在类型命名空间显式声明的带点函数，s.area() ≡ Shape.area(s)；自由函数 norm 只能写 norm(p)（UFCS 见 types.eko）
+// 位置构造器与函数调用同形：Some(5)、Dog("rex")、Some(n - 1)、Err(Negative(n))；声明、构造和模式都写 C(...)
+// 无载荷写 None / Horse，命名载荷写 Rect {...}；带载荷构造器可作为一等函数值，如 xs.map(Some)
 pub Shape: type =
-    | Circle Float
+    | Circle(Float)
     | Rect {w: Float, h: Float}
 
 pub Shape.area: (s: Shape) -> Float =
     case s:
-        Circle r    -> 3.14159 * r * r
+        Circle(r)    -> 3.14159 * r * r
         Rect {w, h} -> w * h
 
 pub Animal: type =
-    | Dog Str
-    | Cat Str
+    | Dog(Str)
+    | Cat(Str)
     | Horse
 
 pub Animal.speak: (a: Animal) -> Str =
     case a:
-        Dog _ -> "Woof"
-        Cat _ -> "Meow"
+        Dog(_) -> "Woof"
+        Cat(_) -> "Meow"
         Horse -> "Neigh"
 
 // ---- 泛型
@@ -86,12 +87,13 @@ dct: #{Str: Str} = #{"name": "bob", "age": "18"}
 st: #{Int} = #{3, 1, 2, 1}
 p: Point = Point {x: 3.0, y: 4.0}
 sh: Shape = Rect {w: 3.0, h: 4.0}
-dog: Animal = Dog "Tom"
+dog: Animal = Dog("Tom")
 t: Tree<Int> = Node {left: Leaf, value: 1, right: Node {left: Leaf, value: 2, right: Leaf}}
 // 字符串插值：未转义 { 一律开始插值，允许空格 "{ name }"；字面 { 写 \{
 intro: Str = "{name} is {age} years old"
 
 // ---- 容器函数
+// 下列都是 stdlib 在对应内建类型上注册的方法，不依赖自由函数兜底；显式形式如 List.map(xs, f)、Str.upper(s)
 // 名单（以本节用法为准）：
 //   [a]:      map / filter / fold / reverse / sum / max / min / contains / length / get / first / find / each；切片 xs[a:b]
 // sum / max / min 是 Int 族：sum: ([Int]) -> Int，max / min: ([Int]) -> Option<Int>（空表 None）；[Meters] [Id] 靠协变进，牌子掉了回打
@@ -145,7 +147,7 @@ string_index: (s: Str) ~> Str =
 // 字面量 ''：'a'、'\n'、'\t'、'\\'、'\''、'\u{4e2d}'；转义集和 Str 共用（Str 同样有 \u{…}）
 // Char 是 Unicode 标量值，内建，不是 Int 的牌子：'a' + 1 报错，桥只走 Int.from_char / Char.from_int
 //   Int.from_char: (Char) -> Int；to_upper / to_lower: (Char) -> Char，简单映射（ß 不变），不是全映射（ß → SS）
-//   Char.from_int: (Int) -> Result<Char, CharErr>（errors.eko），与 Int.from_str 同为可失败转换：负数、孤代理（D800–DFFF）、> 10FFFF 给 Err (NotChar n)。它是 UTF-8 不变量的源头
+//   Char.from_int: (Int) -> Result<Char, CharErr>（errors.eko），与 Int.from_str 同为可失败转换：负数、孤代理（D800–DFFF）、> 10FFFF 给 Err(NotChar(n))。它是 UTF-8 不变量的源头
 //     不做 ~>：json.eko 的 hex_ch 调它，弯箭头会把整条 dump 染色；区间已验过的调用写 .or('\u{FFFD}')，Float.round(...).or(0) 同款
 //
 // == < > <= >= 按码点序：'0' < '9' < 'A' < 'Z' < 'a' < 'z' < '中'；Char → Str 走 Str.from_char 或插值 "{c}"，不隐式；s ++ [c] 报错
@@ -155,9 +157,9 @@ string_index: (s: Str) ~> Str =
 //   Json.from_str 是构造 JSON 字符串，不是解析 JSON；文法解析仍写 parse_json（json.eko）
 //
 // Str 内建，不是 [Char]，只有码点、没有字素簇：[Char] 语义全对，但 show / 插值、extern 参数位、字面量模式、叶子布局都得为一个泛型实例化特判，内建把特判关进一个类型
-//   代价是 Str 与 [Char] 之间没有边，list 方法接不住（UFCS 第 3 级按第一位查，map 的第一位是 [a]）：所以是桥 + 原生函数
+//   代价是 Str 与 [Char] 之间没有边，List 的方法接不住（第 2 级只查 Str 及其上行闭包，不按自由函数第一个参数扩展）：所以是桥 + Str 原生方法
 //   桥：s.chars() -> [Char]（拷贝不是视图）、Str.from_chars: ([Char]) -> Str
-//   原生函数是自由函数，UFCS 第 3 级接得住：upper / lower = map(Char.to_upper / to_lower)，长度不变；split() 只按空白
+//   Str.upper / lower / split / has / chars 都是 Str 的显式 stdlib 方法：upper / lower = map(Char.to_upper / to_lower)，长度不变；split() 只按空白
 //   has 是子串查找（"abc".has("bc")），不叫 contains——那是 list / dict / set 按元素的；Char 成员测试写 == 链或 chars().contains(c)
 // 语义承诺只有标量值序列与码点索引（core.eko Str 节）；要知道"到头没"用孪生 s.get(i) -> Option<Char>，EOF 是 None；json.eko 全程如此
 is_digit: (c: Char) -> Bool = c >= '0' && c <= '9'
@@ -196,15 +198,15 @@ describe: (v: Int) -> Str =
 show_option: (mv: Option<Int>) -> Str =
     case mv:
         None   -> "none"
-        Some v -> "some {v}"
+        Some(v) -> "some {v}"
 
 // Result。分支是多行块时，最后一行是分支的值
 div_or_log: (o: Out, a: Int, b: Int, fallback: Int) !-> Int =
     case Int.div(a, b):
-        Err e ->
+        Err(e) ->
             o.println("error: {e}")
             fallback
-        Ok v -> v
+        Ok(v) -> v
 
 // ---- 可变绑定与闭包
 // 绑定可变、数据不可变；#{} 裸标识符是计算键
@@ -228,6 +230,12 @@ counter_demo: (o: Out) !-> () =
 //   错误（效应，filter 回调处）：% 可能中止。用孪生 Int.rem(n, 2)，或声明 ~>
 // char_demo 里写 c: Char = s[1]，函数声明 ->
 //   错误（效应，s[1] 处）：[] 可能中止。用 s.get(1)，或声明 ~>
+// p.norm()
+//   错误（UFCS，norm 处）：Point 的上行闭包没有声明 norm 方法；norm 是自由函数，写 norm(p)
+// Some 3
+//   错误（语法，构造器实参处）：位置载荷统一写 Some(3)，不提供 C x 前缀应用
+// pair: Result<(Int, Int), IntErr> = Ok(1, 2)
+//   错误（元数，实参处）：Ok 只有一个 tuple 载荷，写 Ok((1, 2))
 // nothing: Option Int = None
 //   错误（语法，类型位）：静态参数统一写 <>；写 Option<Int>
 // Tree: type a = ...
@@ -243,7 +251,7 @@ counter_demo: (o: Out) !-> () =
 // 只留测试覆盖不到的：容器与变体的打印格式、块体 lambda、?-> 实参、Result 分支、闭包写 var
 main: (o: Out) !-> () =
     o.println("{lst}, {tup[0]}, {tup[2]}, {dct}, {st}")
-    o.println("{Circle 1.0}, {dog}")
+    o.println("{Circle(1.0)}, {dog}")
 
     // 块体 lambda 是最后实参；0..3 半开，0..=3 闭
     Range.each(0..3, (i):
@@ -286,10 +294,10 @@ test_string_ops: test =
     assert(Str.from_char('中') == "中")
 test_string_index: test = assert(string_index(intro) == "A, d, Alice")
 test_char: test =
-    assert(char_demo("abc") == "b, 98, 中, Ok 中, ß, None")
-    assert(char_demo("") == "?, 63, 中, Ok 中, ß, None")   // get 的 fallback：空串不中止
-    assert(Char.from_int(55296) == Err (NotChar 55296))              // 孤代理
-    assert(Char.from_int(1114112) == Err (NotChar 1114112))          // > 10FFFF
+    assert(char_demo("abc") == "b, 98, 中, Ok(中), ß, None")
+    assert(char_demo("") == "?, 63, 中, Ok(中), ß, None")   // get 的 fallback：空串不中止
+    assert(Char.from_int(55296) == Err(NotChar(55296)))              // 孤代理
+    assert(Char.from_int(1114112) == Err(NotChar(1114112)))          // > 10FFFF
     assert('a'.to_upper() == 'A' && 'ß'.to_upper() == 'ß')   // 简单映射
     assert(is_digit('7'))
     assert(is_digit('a').not())
@@ -300,11 +308,11 @@ test_char: test =
 test_rebind: test =
     nums, person := rebind("city")
     assert(nums == [1, 2, 3, 4])
-    assert(person.get("name") == Some "bob")
-    assert(person.get("city") == Some "Beijing")
+    assert(person.get("name") == Some("bob"))
+    assert(person.get("city") == Some("Beijing"))
 test_get: test =
     assert(lst[1] == 2)                   // [] 中止，.get() 是 total 孪生（见 core.eko）；test 允许 ~
-    assert(lst.get(1) == Some 2)
+    assert(lst.get(1) == Some(2))
     assert(lst.get(10) == None)
 test_drop_third: test = assert(drop_third(tup) == (1, 2))
 
@@ -313,7 +321,7 @@ test_list_fns: test = assert(list_fns(lst) == "[2, 4, 6], [2], [3, 2, 1], True, 
 test_total: test =
     assert(total(lst) == 6)
     assert(lst.sum() == 6)
-    assert(peaks(lst) == (Some 3, Some 1))
+    assert(peaks(lst) == (Some(3), Some(1)))
     assert(peaks([]) == (None, None))         // [] 在检查位，由参数类型定
 test_dict_fns: test =
     ks, vs, slim := dict_fns(#{"b": 2, "a": 1, "c": 3})
@@ -334,17 +342,16 @@ test_contains: test =
 // 结构体 / 和类型 / 泛型
 test_norm: test =
     assert(norm(p) == 5.0)
-    assert(p.norm() == 5.0)
     assert(norm({x: 3.0, y: 4.0}) == 5.0)
 test_point_with: test =
     assert(p.with(x: 5.0).x == 5.0)
     assert(p.x == 3.0)   // 数据不可变：with 返回新值
 test_area: test =
     assert(sh.area() == 12.0)
-    assert(Shape.area(Circle 1.0) == 3.14159)
+    assert(Shape.area(Circle(1.0)) == 3.14159)
 test_speak: test =
     assert(dog.speak() == "Woof")
-    assert(Animal.speak(Cat "Kitty") == "Meow")
+    assert(Animal.speak(Cat("Kitty")) == "Meow")
     assert(Animal.speak(Horse) == "Neigh")
 test_tree_size: test = assert(t.size() == 2)
 
@@ -361,9 +368,10 @@ test_describe: test =
     assert(describe(7) == "big: 7")
     assert(describe(5) == "other")
 test_find: test =
-    assert(lst.find((n): n > 1) == Some 2)
+    assert(lst.find((n): n > 1) == Some(2))
     assert(lst.find((n): n > 9) == None)
 test_show_option: test =
     assert(show_option(nothing) == "none")
-    assert(show_option(Some 3) == "some 3")
-test_int_div: test = assert(Int.div(7, 2) == Ok 3)   // 结构相等；Err 消息未知，不断言
+    assert(show_option(Some(3)) == "some 3")
+test_ctor_value: test = assert([1, 2].map(Some) == [Some(1), Some(2)])
+test_int_div: test = assert(Int.div(7, 2) == Ok(3))   // 结构相等；Err 消息未知，不断言

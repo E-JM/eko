@@ -35,7 +35,7 @@ leg_avg: (legs: [Leg]) -> Float<Km> = legs.fold(0.0, (acc, leg): acc + leg.km) /
 
 // ---- 换算
 // 标签代数：Km / Mi 不归一为 1，常数带量纲，乘一次；换算不做边：Float<Mi> 不因此 <: Float<Km>
-km_per_mi: Float<Km / Mi> = Km 1.609344 / Mi 1.0
+km_per_mi: Float<Km / Mi> = Km(1.609344) / Mi(1.0)
 to_mi: (km: Float<Km>) -> Float<Mi> = km / km_per_mi
 mph_to_kmh: (s: Float<Mi / Hour>) -> Float<Speed> = s * km_per_mi        // (Mi / Hour) * (Km / Mi) = Km / Hour ≡ Speed
 
@@ -67,8 +67,8 @@ pool: (b: Int<Budget>, n: Int<Person>) -> Int<Cent> = b * n                     
 // ---- 叠牌子
 // Odo → Int<Km>（units.eko 叠牌子）
 Odo: type = Int<Km>
-odo_start := Odo 41207                         // 顶层 := 免注解；里程表只记整公里
-odo_end := Odo 41731
+odo_start := Odo(41207)                         // 顶层 := 免注解；里程表只记整公里
+odo_end := Odo(41731)
 odo_delta: (a: Odo, b: Odo) -> Int<Km> = b - a        // 出位是裸 Int<Km>：读数差就是里程，不打回牌子
 
 // ---- 检查器会说
@@ -85,7 +85,7 @@ odo_delta: (a: Odo, b: Odo) -> Int<Km> = b - a        // 出位是裸 Int<Km>：
 // cash + bill                                    bill: Float<Eur>
 //   错误：+ 两边单位不同：Cent、Eur。同是钱、两个底标签，不连算
 // share(cash, n)                                 n: Int
-//   错误：share 要 Int<Person>，得 Int。字面量才取期望单位，变量不跟：写 Person n
+//   错误：share 要 Int<Person>，得 Int。字面量才取期望单位，变量不跟：写 Person(n)
 
 // ---- 入口
 main: (o: Out) !-> () =
@@ -99,17 +99,17 @@ main: (o: Out) !-> () =
         o.println("  {leg.name}: {leg.km} km，{drive_time(leg.km, cruise)} h"))
     o.println("平均每段 {leg_avg(plan)} km")
     case liters.ceil():                                 // Float<Liter> → Option<Int<Liter>>
-        Some whole -> o.println("按整升买 {whole} L")
+        Some(whole) -> o.println("按整升买 {whole} L")
         None       -> o.println("油耗不是数")
     case plan.get(2):                                   // main 是 !->，不中止：走孪生 get（core.eko）
-        Some leg ->
+        Some(leg) ->
             direct: Float<Km> = straight(lyon, nice)
             o.println("尼斯段计划 {leg.km} km，直线 {direct} km，多绕 {leg.km - direct} km")
         None     -> ()
     o.println("限速牌 64 mph = {mph_to_kmh(64.0)} km/h")
     case share(cash, crew):
-        Ok b  -> o.println("现金 {cash} 分，四人各 {b} 分（发出 {pool(b, crew)} 分）")
-        Err e -> o.println("分不动：{e}")
+        Ok(b)  -> o.println("现金 {cash} 分，四人各 {b} 分（发出 {pool(b, crew)} 分）")
+        Err(e) -> o.println("分不动：{e}")
 
 // ---- 测试
 test_drive: test =
@@ -125,10 +125,10 @@ test_geom: test =
     assert(c_hypot(nice.x, nice.y) == 100.0)                  // extern 例：M13 落地前此断言不可运行
 
 test_cash: test =
-    assert(pool(Cent 12000 / Person 4, Person 4) == 12000)          // 注入后相乘，归一成 Int<Cent>：12000 / 4 * 4
+    assert(pool(Cent(12000) / Person(4), Person(4)) == 12000)          // 注入后相乘，归一成 Int<Cent>：12000 / 4 * 4
     case share(cash, crew):
-        Ok b  -> assert(b == 12500)
-        Err _ -> abort("cash / crew 不该分不动")
-    case share(cash, Person 3):
-        Ok b  -> assert(b == 16666)                           // Int.div 截断：量纲对不等于数值除尽
-        Err _ -> abort("cash / 3 不该分不动")
+        Ok(b)  -> assert(b == 12500)
+        Err(_) -> abort("cash / crew 不该分不动")
+    case share(cash, Person(3)):
+        Ok(b)  -> assert(b == 16666)                           // Int.div 截断：量纲对不等于数值除尽
+        Err(_) -> abort("cash / 3 不该分不动")

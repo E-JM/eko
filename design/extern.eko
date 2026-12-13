@@ -24,11 +24,11 @@ c_add: (Int, Int) -> Int = extern "add" pure noabort
 // ---- Str 过边界
 // 去程 (ptr, len)，不是 NUL 结尾——eko 串可含 U+0000；边界上顺手保证 ptr[len] == 0，只是给 C 串 API 行方便
 //   契约：收 (ptr, len) 的 extern 必须尊重 len（Out.println 不能走 printf("%s")）；NUL 是哨兵不是终止符
-//   把串交给 C 串 API 的 stdlib 包装（Fs.open、Env 同理）拒绝含 U+0000 的串：Err (Io)——否则 "a\u{0}b" 到 fopen 打开的是 "a"
+//   把串交给 C 串 API 的 stdlib 包装（Fs.open、Env 同理）拒绝含 U+0000 的串，返回 Io 错误——否则 "a\u{0}b" 到 fopen 打开的是 "a"
 // 回程：C 还回的 char* 是 NUL 结尾，装不下 U+0000——C 的限制，不是 eko 的；运行时在调用期内拷贝并校验 UTF-8，所有权仍在 C（borrow）
 //   坏字节是预期失败，走 Result：收字节的 extern 声明成 -> Result<Str, E>（File.read → BadUtf8，errors.eko）
 //   In.readline 是唯一例外：-> Option<Str> + U+FFFD 替换，终端是对话不是数据，REPL 里看得见
-//   EOF 是 None，同 s.get（core.eko 孪生节）：空行是 Some ""，到头是 None，分得开
+//   EOF 是 None，同 s.get（core.eko 孪生节）：空行是 Some("")，到头是 None，分得开
 
 // ---- 能力
 // 不透明类型由运行时声明：无构造、无模式匹配，类型参数不变
@@ -47,8 +47,8 @@ pub File: type = extern
 pub Out.println: (o: Out, s: Str) !-> () = extern "eko_out_println" noabort
 pub Out.print: (o: Out, s: Str) !-> () = extern "eko_out_print" noabort
 pub In.readline: (i: In) !-> Option<Str> = extern "eko_in_readline" noabort      // EOF 是 None；坏 UTF-8 替换成 U+FFFD，回程校验的唯一例外（借用段）
-pub Fs.open: (fs: Fs, path: Str, mode: Str) !-> Result<File, FsErr> = extern "eko_fs_open" noabort     // FsErr 见 errors.eko；path 含 U+0000 → Err (Io)，不给 fopen 截断
-pub File.read: (f: File) !-> Result<Str, FsErr> = extern "eko_file_read" noabort     // 校验 UTF-8：坏字节 Err (BadUtf8)，预期失败不是 panic
+pub Fs.open: (fs: Fs, path: Str, mode: Str) !-> Result<File, FsErr> = extern "eko_fs_open" noabort     // FsErr 见 errors.eko；path 含 U+0000 返回 Io 错误，不给 fopen 截断
+pub File.read: (f: File) !-> Result<Str, FsErr> = extern "eko_file_read" noabort     // 校验 UTF-8：坏字节返回 BadUtf8，预期失败不是 panic
 pub File.write: (f: File, s: Str) !-> Result<(), FsErr> = extern "eko_file_write" noabort
 pub File.flush: (f: File) !-> Result<(), FsErr> = extern "eko_file_flush" noabort       // flush 失败是 Err，不静默（effects.eko 资源节）
 // File.with 是运行时资源原语（语言信任边界，不是用户 extern）：finally 关闭，所有退出路径语义见 effects.eko

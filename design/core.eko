@@ -16,10 +16,10 @@ sum_to: (n: Int) -> Int = sum_to_from(1, n, 0)
 // ---- Int：任意精度、向零截断
 // 不溢出；+ - * 与合法指数的 ^ 仍是纯的
 // / 与 % 向零截断（不是向下取整），余数符号跟被除数；恒等式 a == b * q + r（q = Int.div(a, b)，r = Int.rem(a, b)，b ≠ 0）
-//   Int.div(7, 2)    = Ok 3      Int.rem(7, 2)    = Ok 1
-//   Int.div(0-7, 2)  = Ok (0-3)  Int.rem(0-7, 2)  = Ok (0-1)   // 向零：商不是 0-4，余数不是 1
-//   Int.div(7, 0-2)  = Ok (0-3)  Int.rem(7, 0-2)  = Ok 1       // 余数符号只看被除数
-// 除零：/ 与 % 中止（~>）；孪生给 Err DivByZero / RemByZero（IntErr 见 errors.eko）
+//   Int.div(7, 2)    = Ok(3)      Int.rem(7, 2)    = Ok(1)
+//   Int.div(0-7, 2)  = Ok(0-3)  Int.rem(0-7, 2)  = Ok(0-1)   // 向零：商不是 0-4，余数不是 1
+//   Int.div(7, 0-2)  = Ok(0-3)  Int.rem(7, 0-2)  = Ok(1)       // 余数符号只看被除数
+// 除零：/ 与 % 中止（~>）；孪生给 Err(DivByZero) / RemByZero（IntErr 见 errors.eko）
 
 big: Int = 9223372036854775807                       // i64 最大值，在这里只是个普通数
 factorial: (n: Int) -> Int = if n <= 1: 1 else: n * factorial(n - 1)
@@ -36,7 +36,7 @@ half_f: (x: Float) -> Float = x / 2.0               // 纯：Float 的 / 不中�
 // x ^ n：右结合、比 * 紧；指数是 Int（次数是计数）；x ^ 0 == 1
 // 非负静态 Int 字面量指数：不中止，不用孪生；静态负字面量对 Int 底在检查期直接拒绝
 // 变量指数分底数：
-//   Int 底：负指数结果不是整数 → 中止（~>）；孪生 Int.pow: (Int, Int) -> Result<Int, IntErr>，负指数给 Err (NegativeExponent k)
+//   Int 底：负指数结果不是整数 → 中止（~>）；孪生 Int.pow: (Int, Int) -> Result<Int, IntErr>，负指数给 Err(NegativeExponent(k))
 //   Float 底：负指数按 IEEE 取倒数，x ^ (0 - n) == 1.0 / (x ^ n)，不中止（pow_f 声明 -> 合法）
 pow_int: (x: Int, k: Int) -> Result<Int, IntErr> = Int.pow(x, k)
 pow_f: (x: Float, k: Int) -> Float = x ^ k
@@ -57,14 +57,14 @@ build: (n: Int, acc: [Int]) -> [Int] =
 // 一个失败整体 Err；效应跟随回调；错误类型就是回调的 e，透传靠协变（types.eko 检查位上行节）
 traverse_from<a, b, e>: (xs: [a], i: Int, acc: [b], f: (a) ?-> Result<b, e>) ?-> Result<[b], e> =
     case xs.get(i):
-        None   -> Ok acc
-        Some x ->
+        None   -> Ok(acc)
+        Some(x) ->
             y <- f(x)
             traverse_from(xs, i + 1, acc ++ [y], f)
 
 traverse<a, b, e>: (xs: [a], f: (a) ?-> Result<b, e>) ?-> Result<[b], e> = traverse_from(xs, 0, [], f)
 
-parse_all: (ss: [Str]) -> Result<[Int], IntErr> = ss.traverse((s): Int.from_str(s))    // IntErr 见 errors.eko
+parse_all: (ss: [Str]) -> Result<[Int], IntErr> = traverse(ss, (s): Int.from_str(s))    // traverse 是自由函数；IntErr 见 errors.eko
 
 // ---- 孪生
 // 规则：每个会中止的 stdlib 函数都有 total 孪生。abort 不在函数边界捕获（effects.eko），恢复只能走孪生
@@ -126,12 +126,12 @@ test_bignum: test =
 
 // 向零截断与余数符号
 test_div_rem_trunc: test =
-    assert(Int.div(7, 2) == Ok 3)
-    assert(Int.rem(7, 2) == Ok 1)
-    assert(Int.div(0 - 7, 2) == Ok (0 - 3))      // 向零：不是 0 - 4
-    assert(Int.rem(0 - 7, 2) == Ok (0 - 1))      // 余数符号跟被除数
-    assert(Int.div(7, 0 - 2) == Ok (0 - 3))
-    assert(Int.rem(7, 0 - 2) == Ok 1)
+    assert(Int.div(7, 2) == Ok(3))
+    assert(Int.rem(7, 2) == Ok(1))
+    assert(Int.div(0 - 7, 2) == Ok(0 - 3))      // 向零：不是 0 - 4
+    assert(Int.rem(0 - 7, 2) == Ok(0 - 1))      // 余数符号跟被除数
+    assert(Int.div(7, 0 - 2) == Ok(0 - 3))
+    assert(Int.rem(7, 0 - 2) == Ok(1))
     assert(0 - 7 == 2 * (0 - 3) + (0 - 1))       // 恒等式 a == b*q + r
 
 // IEEE：除法不中止、NaN、-0.0、负指数取倒数
@@ -144,33 +144,33 @@ test_float_ieee: test =
     assert(pow_f(2.0, 0 - 2) == 0.25)            // Float 底负指数：1.0 / (2.0 ^ 2)
 
 test_pow: test =
-    assert(pow_int(2, 10) == Ok 1024)
+    assert(pow_int(2, 10) == Ok(1024))
     case pow_int(2, 0 - 1):
-        Ok _                    -> abort("负指数应给 Err")
-        Err (NegativeExponent k) -> assert(k == 0 - 1)
-        Err _                   -> abort("错误类别应是 NegativeExponent")
+        Ok(_)                    -> abort("负指数应给 Err")
+        Err(NegativeExponent(k)) -> assert(k == 0 - 1)
+        Err(_)                   -> abort("错误类别应是 NegativeExponent")
 
 test_list: test =
     assert(build(100000, []).length() == 100000)
     assert(build(5, []) == [5, 4, 3, 2, 1])
 
 test_traverse: test =
-    assert(parse_all(["1", "2", "3"]) == Ok [1, 2, 3])
+    assert(parse_all(["1", "2", "3"]) == Ok([1, 2, 3]))
     case parse_all(["1", "x"]):
-        Ok _  -> abort("should be Err")
-        Err _ -> assert(True)
+        Ok(_)  -> abort("should be Err")
+        Err(_) -> assert(True)
 
 test_twins: test =
-    assert(string_twins("eko") == "eko, Some e, None, eko")
+    assert(string_twins("eko") == "eko, Some(e), None, eko")
     assert("eko"[10:20] == "")
-    assert(Int.rem(7, 2) == Ok 1)
+    assert(Int.rem(7, 2) == Ok(1))
     assert(Int.div(7, 0).or(0) == 0)
     assert(Int.rem(7, 0).or(0) == 0)
-    assert([1, 2].first() == Some 1)                // head 的孪生
+    assert([1, 2].first() == Some(1))                // head 的孪生
     assert([1, 2, 3, 4][1:3] == [2, 3])             // 切片给所有 [a]
     assert([1, 2, 3, 4][-2:100] == [3, 4])
-    assert("eko".get(-1) == Some 'o')                // 负下标与 [] 一致
-    assert([1, 2].get(-1) == Some 2)
+    assert("eko".get(-1) == Some('o'))                // 负下标与 [] 一致
+    assert([1, 2].get(-1) == Some(2))
     assert("".get(-1) == None)
 
 // 插入序是迭代序的保证；相等与顺序无关

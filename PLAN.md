@@ -31,6 +31,8 @@ Source → Lexer → Parser → AST → Resolver → Type Checker
 最终语言具备：
 
 - `type` / `alias` / `opaque type` 的明确声明类别；
+- 无载荷 `C`、位置载荷 `C(...)`、命名载荷 `C {...}` 的统一构造器声明、构造、模式与一等值语义；
+- 两级 UFCS：字段与显式 owner 方法；自由函数只写 `f(x)`，标准库方法有明确 owner；
 - 统一 `<...>` 静态类型参数和应用；
 - 公开函数完整签名、显式静态参数和稳定约束；
 - 多父上行图、正确的共同上界可满足性检查；
@@ -101,6 +103,18 @@ BuiltinBound(var, Eq | Hash | Show | Share)
 
 ### 3.3 多上界与公开约束
 
+`where` 是唯一的约束书写位置，目标文法固定为 `design/README.md` 2.2.1 的三种形式：
+
+```text
+NAME "<:" closed_type
+closed_type "<:" NAME
+NAME ":" (Eq | Hash | Show | Share)
+```
+
+静态参数列表只声明名字，不提供 `<a <: Int>`；逗号只分隔完整约束，不提供 `a <: Left, Right` 缩写。
+被约束变量必须来自当前 `<...>`，初版拒绝 `a <: b` 和任意类型表达式作为被约束端。`where` 只用于函数、
+方法和带注解顶层值，不扩展到 lambda、局部绑定或 `type` / `alias` 声明。
+
 上行图是多父 DAG。约束验证必须：
 
 1. 保留每条约束的来源 span；
@@ -135,7 +149,7 @@ infer/                 类型变量、合一、scheme、层级
 subtype/               上行图、方差、上界可满足性
 constraints/           约束来源、传播、公开签名检查
 effects/               固定效应与 ? 实例化
-ufcs/                  字段、方法、自由函数解析
+ufcs/                  字段与显式 owner 方法解析
 ```
 
 拆分本身不应改变旧程序行为。模块边界用于防止 Share 和公开约束继续堆进同一个 `Checker` impl。
@@ -178,14 +192,20 @@ ufcs/                  字段、方法、自由函数解析
 
 ### M9a：公开签名与类型声明
 
-- [ ] 实现 `alias` 与透明同义无环检查。
 - [ ] 实现 `opaque type` 的模块内表示 / 构造器可见、模块外无表示边；opaque 和类型只导出类型身份，不导出内部构造器。
 - [ ] pub 函数要求完整参数、返回、效应、静态参数和约束。
 - [ ] 私有函数保留 HM 推断和可省返回类型。
-- [ ] 显式 `where` 与实现体约束合并验证；公开接口不随后续函数体编辑而暗中变化。
-- [ ] 修复多上界共同实例判断，并加入 `IntErr <: Left, Right` 回归。
+- [ ] 位置变体声明统一为 `| Some(a)` / `| Segment(Point, Point)`，值构造与模式统一为 `Some(x)` / `Segment(a, b)`；无载荷 `None` 与记录形式 `Rect {...}` 保持不变，ADT 变体支持多位置载荷并按元数检查。
+- [ ] 删除构造器的 `C x` 前缀应用和原子参数规则。标量 newtype 写 `Meters(x)`，tuple newtype / 单载荷 tuple 写 `Pair((x, y))` / `Ok((x, y))`，函数 newtype 写 `Op((a, b): a + b)`；不得把单载荷 tuple 错读成多个构造器实参。
+- [ ] 带载荷构造器可作为一等纯函数值（如 `xs.map(Some)`），多参数构造器不自动柯里化；无载荷构造器是值。结构显示同步为 `Some(3)` / `Ok(1)`，opaque 可见性和普通函数不可作模式的边界不变。
+- [ ] 为旧前缀形式、构造器元数、嵌套模式、记录 rest、构造器函数值和 tuple / 多参数区别添加正负例；实现落地后迁移 `examples/`、`spec/grammar.md`、`spec/mvp.md` 与 `spec/support.md`，不以单个 `C(x)` 碰巧可由旧括号原子解析为完成标准。
+- [ ] 将 `where` 收紧到规范三种形式：变量上界、变量下界、内建约束；无体原语也允许在签名末尾携带约束。
+- [ ] 拒绝内联 `<a <: Int>`、缩写 `a <: Left, Right`、变量间 `a <: b` 及规范位置之外的 `where`，并给出针对性诊断。
+- [ ] 显式 `where` 与实现体约束合并验证；公开接口不随后续函数体编辑而暗中变化，缺失约束在定义处报错。
+- [ ] 修复多上界共同实例判断，并加入 `IntErr <: Left` 且 `IntErr <: Right` 的回归。
 - [ ] 自定义泛型 `type` / newtype 的参数一律不变；只保留规范列出的内建结构和函数方差。
 - [ ] 不提供 `in` / `out`；旧实现的自动方差推断在迁移完成后不再影响新版程序。
+- [ ] 最后实现低优先级 `alias`：透明展开、无环检查、展开后参与上行 / 方差，并在诊断中尽量保留源 alias 名。
 
 ### M9b：模块与可见性
 
@@ -194,11 +214,13 @@ ufcs/                  字段、方法、自由函数解析
 - [ ] 支持 `as` 重命名和选择性导入。
 - [ ] opaque 构造器、默认 `Type.make` 智能构造器和方法可见性有跨模块正负例。
 - [ ] 跨模块错误平铺使用明确的类型身份，不依赖裸名碰巧相同。
-- [ ] UFCS 查找在重命名、选择性导入和私有候选下保持稳定。
+- [ ] UFCS 只保留字段与类型上行闭包中的显式 owner 方法；删除自由函数第 3 级候选及 `E3011` 自由函数遮蔽警告。`Type.f(x)`、字段优先、BFS 深度、同深度歧义和类型变量上界规则保持不变。
+- [ ] 标准库 `List` / `Str` / `Option` / `Result` 等组合子登记为明确 owner 方法，不依赖自由函数第一个参数匹配。迁移 `norm(p)`、`traverse(xs, f)`、`each(rows, f)`、`par_map(xs, f)` 等设计示例，跨模块扩展只能显式调用自由函数。
+- [ ] UFCS 查找在重命名、选择性导入和私有候选下保持稳定；新增或导入同名自由函数不得改变 `x.f()` 的解析，字段遮蔽方法时用 `Type.f(x)` 显式选择。
 
 ### M9c：内建约束与 dict / set
 
-- [ ] 建立 Eq / Hash / Show 内建约束及来源诊断。
+- [ ] 建立 Eq / Hash / Show 内建约束及来源诊断，支持 `where a: Eq` / `Hash` / `Show` 的声明与实例化检查。
 - [ ] 实现 dict / set 类型、字面量和持久化操作。
 - [ ] 键 / 元素要求 Hash；函数、能力和 Float 默认拒绝作为 Hash 键。
 - [ ] 迭代保插入序，相等忽略顺序。
@@ -210,6 +232,8 @@ ufcs/                  字段、方法、自由函数解析
 
 - `design/types.eko`、`design/errors.eko` 中不依赖 Float / extern 的部分转成一致性测试。
 - 私有辅助函数不能从其他模块访问；opaque 表示无法在外部构造或上行。
+- 构造器声明、构造、嵌套模式与一等值使用统一 `C(...)`；`C x` 明确拒绝，`Ok((n, p))` 与多参数 `C(n, p)`、记录 `C {..}`、opaque 构造器边界及显示形式都有回归。
+- UFCS 不再接收自由函数兜底；`p.norm()` 拒绝并建议 `norm(p)`，标准库 `xs.map` / `s.upper`、上行方法、字段优先、显式 `Type.f(x)` 和导入稳定性均有回归。
 - 多上界、内建容器协变、自定义泛型不变和可变 cell 不变都有正反例。
 - dict / set 的顺序、相等、重复键和 Hash 负例全部覆盖。
 - 旧泛型双读删除，支持矩阵只列新版规范语法。
@@ -227,7 +251,7 @@ ufcs/                  字段、方法、自由函数解析
 - [ ] `Float.from_int` 使用规定舍入，超出有限范围得到 inf；round / floor / ceil 对 NaN / inf 给 None。
 - [ ] Float `/` 按 IEEE 产生 inf / NaN，属于纯运算；Int `/` 除零 panic。
 - [ ] Int `/` / `%` 向零截断，固定负数真值表和 `(a / b) * b + a % b == a`（除数非零）。
-- [ ] Int 变量负指数走 panic，total 孪生返回 `Err (NegativeExponent k)`；非负静态字面量指数保持纯，Int 底的静态负字面量指数在检查期拒绝。
+- [ ] Int 变量负指数走 panic，total 孪生返回 `Err(NegativeExponent(k))`；非负静态字面量指数保持纯，Int 底的静态负字面量指数在检查期拒绝。
 - [ ] Float 整数指数幂的负指数和零底数按明确 IEEE 规则处理。
 - [ ] 实现 `^` 的解析、类型检查、求值、右结合和优先级；静态负字面量与普通一元 / 二元减法有明确区分。
 - [ ] 修正所有设计示例中 `->` 使用 `%` 或 list / Str 动态索引的矛盾；需要安全版本时使用 get / Int.rem 等孪生，tuple 静态索引按专门规则检查。
@@ -280,7 +304,7 @@ ufcs/                  字段、方法、自由函数解析
 
 ### 任务
 
-- [ ] 实现深层 Share：递归穿过 list / dict / set / tuple / record / newtype / sum / 泛型实例。
+- [ ] 实现深层 Share：递归穿过 list / dict / set / tuple / record / newtype / sum / 泛型实例，并支持 `where a: Share` 的公开泛型边界。
 - [ ] 闭包 Share 同时检查函数效应、捕获环境和 cell 来源；不接受只看最外层类型的检查。
 - [ ] 泛型捕获在定义处要求 Share 或拒绝，不能等实例化到能力后绕过。
 - [ ] 纯 par_map 只允许纯回调；仅对可证明 reentrant 的调用链并行，否则串行 fallback，结果始终与 map 一致。
@@ -326,8 +350,9 @@ ufcs/                  字段、方法、自由函数解析
 
 | 层 | 必测内容 |
 |---|---|
-| Lexer / parser | 新静态参数、where、尾随逗号、显式插值、Span、错误恢复 |
+| Lexer / parser | 新静态参数、统一构造器声明 / 调用 / 模式、构造器元数、where、尾随逗号、显式插值、Span、错误恢复 |
 | Resolver / modules | pub、opaque、目录路径、选择性导入、重命名、环和方法归属 |
+| UFCS | 字段优先、显式 owner 方法、上行 BFS、同深度歧义、自由函数不参与、导入不影响解析 |
 | HM / subtype | infer/check 分离、SCC、多上界共同实例、内建方差、自定义泛型与 cell 不变、错误平铺 |
 | Numeric | Int 负数除余、Float 特殊值、转换、负指数、JSON number |
 | Effects / resources | 固定箭头、?、var cell、所有资源退出路径、close 错误 |
@@ -338,7 +363,10 @@ ufcs/                  字段、方法、自由函数解析
 
 ### 5.2 必备最小反例
 
-- `a <: Left` 且 `a <: Right`，共同实例 `IntErr` 可行。
+- `a <: Left` 且 `a <: Right`，共同实例 `IntErr` 可行；必须写 `where a <: Left, a <: Right`，缩写 `a <: Left, Right` 报语法错误。
+- `Some x` 报语法错误并建议 `Some(x)`；`Ok((n, p))` 是一个 tuple 载荷，`Ok(n, p)` 对单载荷 `Ok` 报元数错误；多位置变体 `Segment(a, b)` 与 `xs.map(Some)` 均通过。
+- 自由函数 `norm` 不能通过 `p.norm()` 调用，诊断建议 `norm(p)`；导入同名自由函数不改变方法候选，标准库 `xs.map` 与显式 owner 方法仍可用。
+- `FsErr <: e` 能约束泛型错误下界；`a <: b`、内联 `<a <: Int>` 与规范位置之外的 `where` 被明确拒绝。
 - 不透明 phantom 参数保持不变，自定义泛型不能借声明体自动获得协变。
 - 纯函数示例使用 `%` / `[]` 必须被拒绝或改用孪生。
 - `Pair<Meters>` 不能上行到 `Pair<Int>`；内建 `[Meters]` 仍可按规则上行到 `[Int]`。

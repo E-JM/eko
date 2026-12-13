@@ -45,7 +45,7 @@ greet: (o: Out, name: Str) !-> () = o.println("hi {name}")
 each<a>: (xs: [a], f: (a) ?-> ()) ?-> () =
     Range.each(0..xs.length(), (i):
         case xs.get(i):
-            Some x -> f(x)
+            Some(x) -> f(x)
             None   -> ())
 
 // pass 不调用 f，只是转手，所以是 ->：持有不染色，调用才染色
@@ -67,7 +67,7 @@ each_then_print<a>: (xs: [a], f: (a) ?-> (), o: Out) !?-> () =
 
 // 嵌套 HOF：each 的 ? := fmt 的 ? ∪ 世界；? 的实参可以是效应表达式，不限四种具体箭头
 print_table<a>: (o: Out, rows: [a], fmt: (a) ?-> Str) !?-> () =
-    rows.each((row): o.println(fmt(row)))
+    each(rows, (row): o.println(fmt(row)))
 
 // fmt 纯，调用点 ? := 空，print_table 是 !->；noabort 的调用方不必跟着升级
 print_numbers: (o: Out) !-> () = print_table(o, [1, 2], (n): "{n}")
@@ -134,12 +134,12 @@ nicks: #{Str: Str} = #{"Alice": "Al"}
 adult_nick: (xs: [Person]) -> Option<Str> =
     p <- xs.find((p): p.age >= 18)
     n <- nicks.get(p.name)
-    Some "{n} ({p.age})"
+    Some("{n} ({p.age})")
 
 // 混用要显式转：Option 进 Result 用 ok_or
 age_of: (xs: [Person], name: Str) -> Result<Int, MsgErr> =
-    p <- xs.find((p): p.name == name).ok_or(Msg "no such person: {name}")     // MsgErr 见 errors.eko
-    Ok p.age
+    p <- xs.find((p): p.name == name).ok_or(Msg("no such person: {name}"))     // MsgErr 见 errors.eko
+    Ok(p.age)
 
 // fallback 用 or，不用 <-
 div_fallback: (a: Int, b: Int, fallback: Int) -> Int = Int.div(a, b).or(fallback)
@@ -154,7 +154,7 @@ Event: type =
 Event.sender: (e: Event) -> Option<Str> =
     case e:
         Tick               -> None
-        Message {from, ..} -> Some from
+        Message {from, ..} -> Some(from)
 
 // ---- 资源：callback 形式
 // File.with 是运行时资源原语，Fs.with_open 是 open + with 的 stdlib 包装；二者与 File / Fs 同模块声明（extern.eko）
@@ -172,13 +172,13 @@ file_demo: (fs: Fs) !-> Result<Str, FsErr> =
     _ <- fs.with_open("demo.txt", "w", (f): f.write("hello\n"))
     fs.with_open("demo.txt", "r", (f):
         s <- f.read()
-        Ok s.strip())
+        Ok(s.strip()))
 
 // body 带 /：? := ! ∪ ~，调用点整个是 !~>；panic 路径 close 照跑
 read_half_len: (fs: Fs, path: Str) !~> Result<Int, FsErr> =
     fs.with_open(path, "r", (f):
         s <- f.read()
-        Ok s.length() / 2)
+        Ok(s.length() / 2))
 
 // ---- 检查器会说（把声明改成下面这样再编译）
 // half: (x: Int) -> Int = x / 2
@@ -241,15 +241,15 @@ main: (o: Out, fs: Fs) !-> () =
     pr()
 
     case file_demo(fs):
-        Ok s  -> o.println(s)
-        Err e -> o.println("error: {e}")
+        Ok(s)  -> o.println(s)
+        Err(e) -> o.println("error: {e}")
 
 // ---- 测试
 // test 允许世界效应与 panic，能力从 t 拿（Test，见 thread.eko）
 
 test_sigils: test =
     assert(inc(1) == 2)
-    assert(safe_half(5) == Ok 2)
+    assert(safe_half(5) == Ok(2))
     assert(half(4) == 2)
 
 test_pass: test =
@@ -292,18 +292,18 @@ test_closures: test =
     assert(sum_fold([1, 2, 3]) == 6)
 
 test_arrow: test =
-    assert(adult_nick(people) == Some "Al (30)")
-    assert(age_of(people, "Bob") == Ok 15)
-    assert(age_of(people, "Zoe") == Err (Msg "no such person: Zoe"))
+    assert(adult_nick(people) == Some("Al (30)"))
+    assert(age_of(people, "Bob") == Ok(15))
+    assert(age_of(people, "Zoe") == Err(Msg("no such person: Zoe")))
     assert(div_fallback(7, 0, 0) == 0)
     assert(div_fallback(7, 2, 0) == 3)
 
 test_rest: test =
     m: Event = Message {from: "eko", text: "hi", urgent: False}
-    assert(m.sender() == Some "eko")
+    assert(m.sender() == Some("eko"))
     assert(Tick.sender() == None)
 
 test_file: test =
     case file_demo(t.fs):          // Test.fs：内存实现（thread.eko）
-        Ok s  -> assert(s == "hello")
-        Err _ -> abort("should be Ok")
+        Ok(s)  -> assert(s == "hello")
+        Err(_) -> abort("should be Ok")

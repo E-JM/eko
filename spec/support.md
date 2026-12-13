@@ -40,7 +40,7 @@
 | lambda 捕获外层 `var` / 共享 cell | 已支持 | M7c：reader 创建纯、调用为 `!->`，writer 创建与调用都为 `!->`；`demo` 验证捕获后续写可见，快照版保持纯。resolver 保留捕获来源供 M14 spawn / Share 检查；初版 RC 容忍环泄漏并有自环回归 |
 | 可变参数 `...args` | 未支持 | 词法认识 `..`，`E4001` |
 | 记录字段读取 `x.f` | 已支持 | 字段是 UFCS 第 1 级；record newtype 沿表示边读字段；字段不存在时可继续找同名 UFCS 方法 |
-| 方法声明 `Type.name`、方法调用 / UFCS | 已支持 | M6：字段 → 上行闭包 BFS → 自由函数；近处候选优先，同深度歧义报错，自由函数遮蔽产生 `E3011` 警告；`Type.f(x)` 可显式限定 |
+| 方法声明 `Type.name`、方法调用 / UFCS | 已支持 | 当前 M6：字段 → 上行闭包 BFS → 自由函数；近处候选优先，同深度歧义报错，自由函数遮蔽产生 `E3011` 警告；`Type.f(x)` 可显式限定。`design/` 已收敛为字段 + 显式 owner 方法的两级规则，删除自由函数兜底和 `E3011` 属于 M9，当前行为不变 |
 | `test_x: test` | 部分支持 | M7a 会从入口可达模块收集普通函数形式的 `test_*`，且这些名字不导出；`test_x: test` 糖仍报 `E4001`，`eko test` 子命令与 Test 能力尚未提供 |
 | `x, y: Int = t` 元组解构绑定 | 未支持 | `E4001`；`case` 里的 tuple 模式 `(a, b)` 自 M4 起可用 |
 | 表达式语句与赋值块项 | 部分支持 | 块里只有最后一个表达式是值；前面的表达式语句允许类型为 `()`（如 `assert(…)`），其他类型报 `E3001`；`x = v` / `x += v` 是产生 `()` 的独立块项，不能链式赋值或作为块的值 |
@@ -130,7 +130,7 @@
 |---|---|---|
 | 单文件 | 已支持 | 支持 LF / CRLF；文件开头 UTF-8 BOM 被跳过 |
 | 源码嵌套防护 | 已支持 | 表达式 / 类型 / 绑定块深度上限 200，插值预算逐级减半；超过报 `E1009`，不发生进程栈溢出 |
-| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `Str` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；和类型值与构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（design/tour.eko：`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
+| 值显示 | 已支持 | 入口返回值与插值共用显示规则；顶层 `Str` / `Char` 不加引号，容器内部加引号并转义，record 字段按名字排序；当前和类型值与 M4 构造器写法同形：`Horse`、`Some 3`、`Ok [1, 2]`、`Rect {h: 4, w: 3}`，载荷按顶层规则显示（`Ok 中`、`Some e`），载荷本身是构造器应用时加括号（`Err (Msg x)`）；`design/` 的 `Some(3)` / `Ok(1)` 新显示形式随 M9 构造器迁移，不以当前显示回写设计；入口直接返回闭包时的 `<closure>` 仅是开发期占位 |
 | panic（中止） | 已支持 | M4：`/ 0`、`% 0`、正 / 负越界、`assert(False)`、`abort(msg)` 在运行时以 `panic[E5002]` 用户诊断结束：退出码 1、带出错表达式的 span，不是 `I0001` 内部错误，不是 `Ok` / `Err`，也不在函数边界被捕获（任务边界吸收在 M14）；`<-` 只接 `Option` / `Result`，接不住 panic |
 | `import`、限定名、模块系统 | 已支持 | M7a：文件 stem 即模块名，`import a, b` 相对当前文件加载 sibling `.eko`；本模块声明优先，直接 import 的顶层名可裸用，也可用 `a.name` / `a.Type` / `a.Ctor`（含模式与构造器原子实参）；两个来源的裸名只在实际使用时报 `E2005`；不再导出，`main` / `test_*` 不导出；导入环 `E2004`，钻石依赖只加载一次；类型与方法必须同模块，跨模块自由函数可参与 UFCS |
 | `pub` 可见性修饰 | 部分支持 | M8：可写在任意顶层声明前并记录进 AST（`Visibility`）；模块导出仍保持 M7a 旧行为（除 `main` / `test_*` 外默认导出），默认私有、`pub` 导出过滤、目录模块路径与选择性导入 / `as` 改名在 M9b |
@@ -146,4 +146,4 @@
 |---|---|---|
 | `examples/mvp.eko`、`examples/bignum.eko`、`examples/functions.eko`、`examples/data.eko`、`examples/m4.eko`、`examples/m5.eko`、`examples/m6.eko`、`examples/m7a/`、`examples/m7b/`、`examples/m7c.eko`、`examples/m7d.eko` 与既有 `tests/*.rs` | 通过并可运行 | 已全部迁移到 M8 表面语法（`Str`、`Type<A, B>`、`Name<A>: type`、`fn<A>: ...`、字面 `{` 写 `\{`），保持原有运行时结果：functions.eko 演示函数值、闭包与 TCO；data.eko 演示结构数据、字段读取、Char、插值与持久化 `++`；m4.eko 演示和类型、模式匹配、`Option` / `Result` 与 `<-`、`~>`、索引 / 切片与容器自由函数；m5.eko 演示 HM、多态高阶函数、递归与用户泛型；m6.eko 演示 newtype、方差、约束、错误平铺、类型分组、UFCS 与 with；m7a 演示模块，m7b 演示固定效应与能力，m7c 演示局部 var、共享 cell、纯局部状态与不可变快照，m7d 演示效应多态与嵌套 HOF |
 | `tests/m8.rs`（M8 专项验收） | 通过 | 覆盖新版静态参数与嵌套类型实参的运行结果、`where` 约束的实例化诊断与定义处 Span、`alias` / `opaque type` 的 AST 解析与 `E4001`、`dim` / `in` / `out` 的 `E4001`、尾随逗号、`"{ name }"` 与 `\{`、旧语法 `warning[E1010]` 双读及上下文关键字 |
-| `design/` 下 9 个核心 `.eko` 设计文件 | 不通过 | 当前编译器已接受统一 `<...>` 静态参数、`Str`、尾随逗号与新插值等 M8 表面语法，但这些设计文件仍依赖未落地的语义与特性：`alias` / `opaque type` 语义、`pub` 默认私有导出、Float、dict / set、extern、结构化并发等。逐条“检查器会说”和 `test_*` 登记在 `tests/conformance/README.md`，按 `PLAN.md` 转成一致性测试，不用旧语法回写设计。`design/proposals/` 中的量纲示例不属于当前验收目标 |
+| `design/` 下 9 个核心 `.eko` 设计文件 | 不通过 | 当前编译器已接受统一 `<...>` 静态参数、`Str`、尾随逗号与新插值等 M8 表面语法，但这些设计文件仍依赖未落地的语义与特性：统一构造器声明 / 多位置载荷 / 一等构造器与旧前缀拒绝、两级 UFCS 与自由函数兜底删除、`alias` / `opaque type` 语义、`pub` 默认私有导出、Float、dict / set、extern、结构化并发等。单个 `C(x)` 可被旧括号原子规则接受不代表新版构造器迁移完成。逐条“检查器会说”和 `test_*` 登记在 `tests/conformance/README.md`，按 `PLAN.md` 转成一致性测试，不用旧语法回写设计。`design/proposals/` 中的量纲示例不属于当前验收目标 |

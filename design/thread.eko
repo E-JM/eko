@@ -3,7 +3,7 @@
 // 结构：纯并行 -> 能力与结构化作用域 -> Share -> 作用域语义 -> 检查器会说 -> Test -> 入口 -> 测试
 
 // ---- 第一层：纯并行求值
-// -> 表达式可重排；只有可证明 reentrant 的纯求值才并行，否则运行时退化为串行，xs.par_map(f) == xs.map(f) 始终成立
+// -> 表达式可重排；只有可证明 reentrant 的纯求值才并行，否则运行时退化为串行，par_map(xs, f) == xs.map(f) 始终成立
 // par_map 不引入世界效应。回调必须固定为 ->：不能 panic、不能捕获 cell、不能调用能力
 // hold / return 不纯闭包不等于调用它；pure 不自动等于 reentrant，非 reentrant extern 的串行 fallback 见 extern.eko
 pub par_map<a, b>: (xs: [a], f: (a) -> b) -> [b] = extern "eko_par_map" pure noabort reentrant
@@ -54,7 +54,7 @@ parallel_sum: (sp: Spawn, xs: [Int], ys: [Int]) !~> Result<Int, ThreadErr> =
         jy: Join<Int> = spawn(scope, (_): ys.sum())
         x <- join(jx)
         y <- join(jy)
-        Ok (x + y))
+        Ok(x + y))
 
 snapshot_before_spawn: (sp: Spawn) !~> Result<Int, ThreadErr> =
     var i: Int = 0
@@ -97,18 +97,18 @@ pub Test.spawn: (t: Test) !-> Spawn = extern "eko_test_spawn" noabort
 // ---- 入口
 main: (o: Out, sp: Spawn) !~> () =
     case parallel_sum(sp, [1, 2, 3], [4, 5]):
-        Ok n  -> o.println("{n}")
-        Err e -> o.println("{e}")
+        Ok(n)  -> o.println("{n}")
+        Err(e) -> o.println("{e}")
 
 // ---- 测试
 
-test_par_map: test = assert([1, 2, 3].par_map((x): x * 2) == [2, 4, 6])
+test_par_map: test = assert(par_map([1, 2, 3], (x): x * 2) == [2, 4, 6])
 
 test_spawn: test =
     sp: Spawn = t.spawn()
     case parallel_sum(sp, [1, 2, 3], [4, 5]):
-        Ok n  -> assert(n == 15)
-        Err _ -> abort("should be Ok")
+        Ok(n)  -> assert(n == 15)
+        Err(_) -> abort("should be Ok")
 
 test_join_idempotent: test =
     sp: Spawn = t.spawn()
@@ -116,11 +116,11 @@ test_join_idempotent: test =
         j: Join<Int> = spawn(scope, (_): 21 * 2)
         a <- join(j)
         b <- join(j)                 // 同一缓存结果，不重跑、不重复输出
-        Ok (a + b))
-    assert(r == Ok 84)
+        Ok(a + b))
+    assert(r == Ok(84))
 
 test_spawn_snapshot: test =
     sp: Spawn = t.spawn()
     case snapshot_before_spawn(sp):
-        Ok n  -> assert(n == 0)
-        Err _ -> abort("should be Ok")
+        Ok(n)  -> assert(n == 0)
+        Err(_) -> abort("should be Ok")

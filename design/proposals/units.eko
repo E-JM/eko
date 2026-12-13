@@ -37,7 +37,7 @@ Joule: dim = Kg * Meter ^ 2 / Second ^ 2
 //   4 := 的右边本身是裸字面量                               恒为 1——推断位没有期望可传；右边是运算时按行 2 / 行 3
 // 推论的四个例子：
 //   m: Float<Meter> = 3.0        行 1：3.0 取 Meter
-//   x := 3.0                     行 4：x 是 Float；要量纲就写源 x := Meter 3.0，或加注解
+//   x := 3.0                     行 4：x 是 Float；要量纲就写源 x := Meter(3.0)，或加注解
 //   x: Float<Meter> = 3.0 + 4.0  行 1 的期望经行 2 传进 + 的两边，和是 Float<Meter>
 //   e: Float<Joule> = 0.5 * mass * v   行 3：0.5 恒为 1，积是 Kg * Meter / Second，少乘一个 v 就报（F# 的洞堵在这里）
 m: Float<Meter> = 3.0
@@ -46,11 +46,11 @@ mass: Float<Kg> = 1.5
 v: Float<Speed> = 10.0
 
 // ---- 源与 raw
-// 源：量纲名放构造器位（Meter 3.0 或 Meter(raw)），恒等注入，只收无量纲数，载体跟参数走——给 extern / parse 出来的裸数用；
-//   注解过的字面量也是源（m: Float<Meter> = 3.0）；应用吃一个原子，带运算才括（types.eko newtype 节同款）
-far: Float<Meter> = Meter 1000000000.0
+// 源：量纲名放构造器位（Meter(3.0) 或 Meter(raw)），恒等注入，只收无量纲数，载体跟参数走——给 extern / parse 出来的裸数用；
+//   注解过的字面量也是源（m: Float<Meter> = 3.0）；位置参数统一用括号，没有前缀应用或原子参数规则
+far: Float<Meter> = Meter(1000000000.0)
 whole: Int<Meter> = 7                            // 载体写出来：还是 Meter
-count: Int<Meter> = Meter 7                      // 注入的载体跟参数：7 是 Int
+count: Int<Meter> = Meter(7)                      // 注入的载体跟参数：7 是 Int
 // raw：Float.raw / Int.raw 是直接把 Float<u> / Int<u> 变回裸数的显式出口——唯一不经算术的出口
 strip<u: dim>: (x: Float<u>) -> Float = Float.raw(x)
 // 但别说"算术绝对去不掉量纲"：标签代数自己就会产生 Float<1>——x / x、(a - b) / (a - b)、配平的 v * t / s，
@@ -97,7 +97,7 @@ pow_k: (x: Float, k: Int) -> Float = x ^ k                        // k 变量：
 
 // ---- 换算
 // 标签代数：Meter / Foot 不自动归一为 1，换算只能显式乘常数；常数本身带量纲，裸常数换不了单位
-m_per_ft: Float<Meter / Foot> = Meter 0.3048 / Foot 1.0
+m_per_ft: Float<Meter / Foot> = Meter(0.3048) / Foot(1.0)
 to_meters: (ft: Float<Foot>) -> Float<Meter> = ft * m_per_ft
 // 换算不做边：Float<Foot> 不因此 <: Float<Meter>——量纲没有子类型；带因子的边会让 [Float<Foot>] 混进 [Float<Meter>]
 
@@ -136,7 +136,7 @@ Share: dim
 Price: dim = Cent / Share
 
 c: Int<Cent> = 1500
-price: Int<Price> = Int.div(Cent 1500, Share 100).or(Price 0)       // 15：顶层值保持纯，Int.div 显式处理除零；Price 0 是同义量纲源
+price: Int<Price> = Int.div(Cent(1500), Share(100)).or(Price(0))       // 15：顶层值保持纯，Int.div 显式处理除零；Price(0) 是同义量纲源
 cost: (p: Int<Price>, qty: Int<Share>) -> Int<Cent> = p * qty
 
 // ---- 叠牌子
@@ -145,11 +145,11 @@ cost: (p: Int<Price>, qty: Int<Share>) -> Int<Cent> = p * qty
 //   b + 5 得 Int<Cent>（二元回表示）
 Balance: type = Int<Cent>
 Tax: type = Int<Cent>
-net: (b: Balance, t: Tax) -> Balance = Balance (b - t)       // 算在 Cent 上，出位打回牌子
+net: (b: Balance, t: Tax) -> Balance = Balance(b - t)       // 算在 Cent 上，出位打回牌子
 // b == t                错：互不上行。b == c（c: Int<Cent>）、b == 5 过：5 跟另一边上行后的 Int<Cent>
 // Float.raw(b)          错：Int<Cent> 不是 Float<u>，raw 换不了族；Int.raw(b) 过
-// b: Balance = 500      错：字面量不过牌子，要 Balance 500——牌子的纪律，量纲不动它
-// Balance 5 + Tax 3     过，得 Int<Cent>：+ 回表示不分兄弟牌子，这是 newtype 本来的洞（types.eko），要别混就声明两个底量纲
+// b: Balance = 500      错：字面量不过牌子，要 Balance(500)——牌子的纪律，量纲不动它
+// Balance(5) + Tax(3)     过，得 Int<Cent>：+ 回表示不分兄弟牌子，这是 newtype 本来的洞（types.eko），要别混就声明两个底量纲
 
 // ---- 擦除与单位显示
 // 量纲没有运行时字典：类型检查完量纲全部擦掉，运行时是裸数，extern 拿到裸 double
@@ -157,12 +157,12 @@ net: (b: Balance, t: Tax) -> Balance = Balance (b - t)       // 算在 Cent 上�
 show_m: (x: Float<Meter>) -> Str = "{x} m"
 
 // ---- 检查器会说
-// Meter (v * t)
-//   错误：Meter (...) 给无量纲数注入量纲，源只收 Int / Float；v * t 已是 Meter，直接用
+// Meter(v * t)
+//   错误：Meter(...) 给无量纲数注入量纲，源只收 Int / Float；v * t 已是 Meter，直接用
 // x: Meter = 3.0
 //   错误：Meter 是量纲，不是值的类型；写 Float<Meter>
 // case x:
-//     Meter raw -> raw + 1.0                         x: Float<Meter>
+//     Meter(raw) -> raw + 1.0                         x: Float<Meter>
 //   错误：Meter 是量纲名，不是模式；量纲只在源的位置当构造器，直接去标签用 Float.raw(x)
 // px: Float<Pt> = 1.0                                Pt: type = {x: Int, y: Int}（types.eko）
 //   错误：<> 这一槽是 Dim，Pt 是 Type
@@ -180,7 +180,7 @@ show_m: (x: Float<Meter>) -> Str = "{x} m"
 //   错误：+ 两边单位不同：Meter、无单位。字面量才跟另一边，变量不跟
 // x := 3.0
 // dist(x, t, 0.5)
-//   错误：x 是 Float，推自 3.0（字面量表行 4）；dist 要 Float<Speed>。写 x := Speed 3.0，或 x: Float<Speed> = 3.0
+//   错误：x 是 Float，推自 3.0（字面量表行 4）；dist 要 Float<Speed>。写 x := Speed(3.0)，或 x: Float<Speed> = 3.0
 // e: Float<Joule> = 0.5 * mass * v
 //   错误：声明 Joule，得到 Kg * Meter / Second。少了因子 v
 // w: Float<Meter> = 0.3048 * ft                        ft: Float<Foot>
@@ -189,8 +189,8 @@ show_m: (x: Float<Meter>) -> Str = "{x} m"
 //   错误：Foot 与 Meter 是不同底标签，Meter / Foot 不归一为 1；换算写显式常数（to_meters）
 // m ^ k                                          k: Int
 //   错误：指数是变量，量纲展开不了；写字面量 m ^ 2，或 1 / m
-// price: Int<Price> = Cent 1500 / Share 100
-//   错误：顶层值必须是 ->；Int / 可能 panic。用 Int.div(...).or(Price 0)，或把计算放进 ~> 函数
+// price: Int<Price> = Cent(1500) / Share(100)
+//   错误：顶层值必须是 ->；Int / 可能 panic。用 Int.div(...).or(Price(0))，或把计算放进 ~> 函数
 // whole ^ -1
 //   错误：Int 底数的指数不能为负；负指数是除法，先 Float.from_int(whole)
 // 2 ^ 10.0
@@ -225,7 +225,7 @@ test_lit: test =
     assert(c == 1500)                                   // 1500 是 Int，跟左边
     assert(whole == 7)                                  // Int<Meter>：换载体，还是 Meter
     assert(count == 7)                                  // 注入跟参数
-    assert(cost(price, Share 3) == 45)
+    assert(cost(price, Share(3)) == 45)
     assert(inv(t) == 0.5)
     assert(freq(t) == 0.5)                              // Second ^ -1 ≡ Hz
 
@@ -241,16 +241,16 @@ test_num: test =
     assert(average == 1.5)
     assert(avg([m, 10.0]) == 6.5)                       // u := Meter；from_int 保 u
     rounded: Option<Int> = Float.round(2.5)
-    assert(rounded == Some 3)                           // half-away-from-zero
+    assert(rounded == Some(3))                           // half-away-from-zero
     neg: Float = 0 - 2.5
-    assert(neg.round() == Some (0 - 3))
+    assert(neg.round() == Some(0 - 3))
     floored: Option<Int> = Float.floor(2.4)
     ceiled: Option<Int> = Float.ceil(2.1)
-    assert(floored == Some 2)
-    assert(ceiled == Some 3)
+    assert(floored == Some(2))
+    assert(ceiled == Some(3))
     whole_value: Int = to_whole(3.0)                    // 期望 Int<1> 定 u := 1
     assert(whole_value == 3)
-    assert(m.round() == Some 3)                         // Float<Meter> → Int<Meter>
+    assert(m.round() == Some(3))                         // Float<Meter> → Int<Meter>
 
 test_generic: test =
     assert(lerp(m, 10.0, 0.5) == 6.5)                   // u := Meter 由 m 定，10.0 在检查位跟 u
@@ -266,8 +266,8 @@ test_convert: test =
     assert(c_max(m, 1.0) == 3.0)                        // extern 例：M13 落地前此断言不可运行
 
 test_brand: test =
-    assert(net(Balance 500, Tax 100) == 400)            // 400 跟左边上行到 Int<Cent>
-    assert(net(Balance 500, Tax 100) == Balance 400)
-    short: Balance = net(Balance 0, Tax 500).abs()      // 一元保牌子：abs 是 (a) -> a，注解 Balance 接得住；不是 Int<Cent>
+    assert(net(Balance(500), Tax(100)) == 400)            // 400 跟左边上行到 Int<Cent>
+    assert(net(Balance(500), Tax(100)) == Balance(400))
+    short: Balance = net(Balance(0), Tax(500)).abs()      // 一元保牌子：abs 是 (a) -> a，注解 Balance 接得住；不是 Int<Cent>
     assert(short == 500)
     assert(Int.raw(short) == 500)                       // Balance 先上行到 Int<Cent>，raw 再直接去掉 Cent
